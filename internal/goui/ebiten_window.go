@@ -281,7 +281,7 @@ func (w *EbitengineWindow) syncEchoWait(c *WorkspaceClient) {
 	// The owned test fixture runs without window focus; the wait itself only
 	// depends on frame timing, so it stays measurable there.
 	focused := ebiten.IsFocused() || w.testUnfocused()
-	if !echoWaitAllowed(focused, windowChromeVisible(w), w.catchingUp, w.closing) {
+	if !echoWaitAllowed(focused, windowChromeVisible(w), w.catchingUp || w.rasterPending, w.closing) {
 		countNativeWork("count.echo_wait_skip_focus", 1)
 		return
 	}
@@ -849,13 +849,11 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 	}
 	w.wasInvisible = false
 	w.rasterPending = false
-	if w.catchingUp && len(w.shots) == 0 {
-		w.rasterDeadline = time.Now().Add(12 * time.Millisecond)
+	if len(w.shots) == 0 {
+		w.rasterDeadline = time.Now().Add(min(w.frameInterval()/2, 8*time.Millisecond))
 	} else {
 		w.rasterDeadline = time.Time{}
-		if len(w.shots) > 0 {
-			w.catchingUp = false
-		}
+		w.catchingUp = false
 	}
 	w.drawnRevision = revision
 	if end := traceNativeWork("native.present"); end != nil {
@@ -882,7 +880,7 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 	}
 	w.rasterDeadline = time.Time{}
 	if w.rasterPending {
-		w.Invalidate()
+		w.invalidateOutput()
 	} else {
 		w.catchingUp = false
 	}

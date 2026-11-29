@@ -44,6 +44,7 @@ func (w *EbitengineWindow) terminalFaces(c *WorkspaceClient) []text.Face {
 type nativeRowTexture struct {
 	hash  uint64
 	image *ebiten.Image
+	dirty bool
 }
 type nativeTerminalStyle struct {
 	fontFamily     string
@@ -61,6 +62,7 @@ type nativeTerminalTexture struct {
 	images  map[uint64]*ebiten.Image
 	style   nativeTerminalStyle
 	surface *ebiten.Image
+	nextRow int
 }
 
 // Match content before recycling any texture: scrolling moves unchanged rows
@@ -68,6 +70,9 @@ type nativeTerminalTexture struct {
 func matchNativeRows(rows []govt.Row, old map[int]nativeRowTexture) ([]int, []int) {
 	byHash := make(map[uint64][]int, len(old))
 	for y, row := range old {
+		if row.dirty {
+			continue
+		}
 		byHash[row.hash] = append(byHash[row.hash], y)
 	}
 	matches := make([]int, len(rows))
@@ -96,7 +101,7 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 	if len(cache.rows) == len(rows) {
 		unchanged := true
 		for y, row := range rows {
-			if cached, ok := cache.rows[y]; !ok || cached.hash != row.Hash {
+			if cached, ok := cache.rows[y]; !ok || cached.dirty || cached.hash != row.Hash {
 				unchanged = false
 				break
 			}
@@ -117,7 +122,9 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 		} else if len(unused) > 0 {
 			index, unused = unused[len(unused)-1], unused[:len(unused)-1]
 			// The image can be overwritten, but its old content cannot be used.
-			next[y] = cache.rows[index]
+			texture := cache.rows[index]
+			texture.dirty = true
+			next[y] = texture
 			if row, ok := v.cache[index]; ok {
 				row.hash = ^rows[y].Hash
 				prepared[y] = row
@@ -246,6 +253,13 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		// glyph atlas to the next power-of-two size when its rows are sampled.
 		cache.surface = ebiten.NewImageWithOptions(image.Rect(0, 0, width, height), &ebiten.NewImageOptions{Unmanaged: true})
 		cache.rows = map[int]nativeRowTexture{}
+		for y := 0; y < rowCount; y++ {
+			cache.rows[y] = nativeRowTexture{
+				image: cache.surface.SubImage(image.Rect(0, y*lh, width, (y+1)*lh)).(*ebiten.Image),
+				dirty: true,
+			}
+		}
+		cache.nextRow = max(0, min(snap.CursorY, rowCount-1))
 		v.cache = map[int]preparedRow{}
 		cache.style = style
 	}
@@ -258,22 +272,28 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 	preparedRows, rasterRows, textRuns := 0, 0, 0
 	// All row slots share a render target. Finish its updates before reading
 	// any slot into the window, avoiding one Metal pass switch per row.
-	for y, row := range snap.RowsData[:rowCount] {
+	startRow := cache.nextRow
+	for offset := 0; offset < rowCount; offset++ {
+		y := (startRow + offset) % rowCount
+		row := snap.RowsData[y]
+		rendered := cache.rows[y]
+		if !rendered.dirty {
+			continue
+		}
+		if !w.rasterDeadline.IsZero() && rasterRows > 0 && time.Now().After(w.rasterDeadline) {
+			cache.nextRow = y
+			w.rasterPending = true
+			break
+		}
 		prepared, ok := v.cache[y]
 		if !ok || prepared.hash != row.Hash {
 			preparedRows++
 			prepared = v.prepareRowInto(row, prepared)
 			v.cache[y] = prepared
 		}
-		rendered, ok := cache.rows[y]
-		if !ok || rendered.hash != row.Hash {
+		{
 			rasterRows++
-			var target *ebiten.Image
-			if ok {
-				target = rendered.image
-			} else {
-				target = cache.surface.SubImage(image.Rect(0, y*lh, width, (y+1)*lh)).(*ebiten.Image)
-			}
+			target := rendered.image
 			top := target.Bounds().Min.Y
 			target.Fill(v.Theme.Background)
 			for _, bg := range prepared.backgrounds {
@@ -319,12 +339,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 					nativeRect(target, image.Rect(bounds.Min.X, top+lh/2, bounds.Max.X, top+lh/2+1), fg)
 				}
 			}
-			rendered = nativeRowTexture{row.Hash, target}
-			cache.rows[y] = rendered
-		}
-		if !w.rasterDeadline.IsZero() && rasterRows > 0 && time.Now().After(w.rasterDeadline) {
-			w.rasterPending = true
-			break
+			cache.rows[y] = nativeRowTexture{hash: row.Hash, image: target}
 		}
 	}
 	if endRaster != nil {
@@ -341,7 +356,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 	nativeRect(dst, r, v.Theme.Background)
 	for y := 0; y < rowCount; y++ {
 		rendered := cache.rows[y]
-		if rendered.image == nil {
+		if rendered.dirty || rendered.image == nil {
 			continue
 		}
 		op := &ebiten.DrawImageOptions{}

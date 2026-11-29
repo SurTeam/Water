@@ -22,6 +22,20 @@ func TestNativeRowsConsumeDuplicateHashesOnce(t *testing.T) {
 	}
 }
 
+func TestNativeRowsKeepDeferredSlotsWithoutMatchingStaleContent(t *testing.T) {
+	cache := nativeTerminalTexture{rows: map[int]nativeRowTexture{
+		0: {hash: 10},
+		1: {hash: 0, dirty: true},
+		2: {hash: 20},
+	}}
+	view := &TerminalView{}
+	rows := []govt.Row{{Hash: 20}, {Hash: 10}, {Hash: 0}}
+	recycleNativeRows(&cache, view, rows)
+	if len(cache.rows) != len(rows) || cache.rows[0].dirty || cache.rows[1].dirty || !cache.rows[2].dirty {
+		t.Fatalf("unexpected slots after scrolling with deferred rasterization: %+v", cache.rows)
+	}
+}
+
 func TestRecycleNativeRowsUnchanged(t *testing.T) {
 	// Duplicate hashes must retain their original slots on an unchanged draw.
 	cache := nativeTerminalTexture{rows: map[int]nativeRowTexture{0: {hash: 10}, 1: {hash: 10}, 2: {hash: 0}}}
