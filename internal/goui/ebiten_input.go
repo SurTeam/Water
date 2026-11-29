@@ -1168,17 +1168,7 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 	}
 	if shortcutMatches(pressed, bindings.Paste) {
 		if w.clipboardReady {
-			// File copies may include a TIFF icon. Only image file references
-			// should use image paste; other files retain their path paste behavior.
 			if paths := clipboardFileURLs(); len(paths) > 0 {
-				imagesOnly := true
-				for _, path := range paths {
-					imagesOnly = imagesOnly && clipboardImagePath(path)
-				}
-				if imagesOnly && clipboardHasImage() {
-					term.input.emit([]byte{0x16})
-					return true
-				}
 				data := []byte(c.fileDropText(paths))
 				if snap.BracketedPaste && c.currentConfig().Features.BracketedPaste {
 					data = append(append([]byte("\x1b[200~"), data...), []byte("\x1b[201~")...)

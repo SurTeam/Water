@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -109,6 +110,16 @@ try:
     fixture=root/"scripts/clipboard-fixture.swift"
     subprocess.run(["swift",str(fixture),"save",str(directory/"clipboard.json")],check=True,timeout=20)
     saved=True
+    image_file = directory / ("复制的图片 '原图'" + image.suffix)
+    shutil.copyfile(image, image_file)
+    subprocess.run(["swift",str(fixture),"image-file",str(image_file)],check=True,timeout=20)
+    ctl("ui","key","text:water_pasted_file=")
+    ctl("ui","key","cmd-v")
+    ctl("ui","key","text:; [[ $water_pasted_file == /* && -f $water_pasted_file ]] && printf 'FILE_PATH_%s\\n' OK")
+    ctl("ui","key","Return")
+    wait(lambda s:"FILE_PATH_OK" in content(),"quoted image file path")
+    print("PASS copied image file with TIFF data pastes its quoted absolute path",flush=True)
+
     subprocess.run(["swift",str(fixture),"image",str(image)],check=True,timeout=20)
     # A raw PTY receiver verifies exactly the event coding agents need, with
     # no bracketed text wrapper or PNG bytes pasted as text.

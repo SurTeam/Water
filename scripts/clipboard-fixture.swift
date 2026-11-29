@@ -24,6 +24,13 @@ case "image":
     let image = NSImage(contentsOfFile: args[2])!
     board.clearContents()
     board.writeObjects([image])
+case "image-file":
+    let url = URL(fileURLWithPath: args[2])
+    let item = NSPasteboardItem()
+    item.setString(url.absoluteString, forType: .fileURL)
+    item.setData(NSImage(contentsOf: url)!.tiffRepresentation!, forType: .tiff)
+    board.clearContents()
+    precondition(board.writeObjects([item]))
 default:
     fatalError("unknown fixture action")
 }

@@ -85,7 +85,8 @@ animation and relative placements are not implemented.
 
 On macOS, the configured paste shortcut recognizes native PNG, TIFF and other image
 clipboard types and sends Ctrl+V to the foreground agent, preserving the clipboard
-for its own image reader. This is verified with Codex and Claude Code. Text uses
+for its own image reader. This is verified with Codex and Claude Code. Native file
+URLs take precedence and paste shell-quoted paths even when accompanied by TIFF data. Text uses
 the usual bracketed-paste path. Remote agents need their own clipboard integration;
 the local clipboard is not uploaded automatically.
 

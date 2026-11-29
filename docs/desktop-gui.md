@@ -35,7 +35,7 @@ macOS 标题栏与侧栏空白区域共用同一命中：单击拖动窗口，�
 
 Cmd+C 只复制，无选区不发送字节；Ctrl+C 才是中断，Command/Super 不隐式编码成 Control。Cmd+D 不隐式发送 EOF。文本粘贴走终端 bracketed-paste 状态；macOS 图片粘贴交给前台 Agent 的图像读取路径，不自动上传本地剪贴板到远端。普通大粘贴（未带 `\x1b[200~`）离开帧线程进入所属终端的 FIFO pending，按换行优先切成不超过 512 字节的块并短间隔泵出，避免 cooked/ICANON 的 `MAX_CANON`/`MAX_INPUT`（1024）截断；bracketed paste 与短按键在队列空闲时仍可直接写入。会话背压继续排队重试，输入错误只归属该 pane。
 
-Cmd+V 对 Excel 等同时提供文本和图片的富剪贴板优先读取纯文本，保留 Tab 与换行。图片数据同时带有绝对图片路径或 `file://` URL 时仍优先图片；纯图片同样通过 Ctrl+V 交给应用读取。文件 URL 全部指向受支持的图片扩展名且剪贴板提供图片数据时走图片分支，其他文件或混合文件引用继续转成 shell 引用的路径文本，避免把 PDF 等文件的 TIFF 图标误当成图片粘贴。图片路径识别要求单个绝对路径、无 Tab 或换行，并匹配 PNG、TIFF、JPEG、HEIC、HEIF、GIF、BMP 或 WebP 扩展名；它不解码文件内容，也不保证接收端支持系统剪贴板。
+Cmd+V 优先处理剪贴板中的原生文件 URL，转成 shell 引用的路径文本，包括同时附带 TIFF 数据的图片文件。其余富剪贴板内容通常优先读取纯文本，保留 Tab 与换行；纯图片，以及同时带有单个图片路径或 `file://` URL 纯文本的图片数据，通过 Ctrl+V 交给前台应用。纯文本图片路径识别要求绝对路径、无 Tab 或换行，并匹配 PNG、TIFF、JPEG、HEIC、HEIF、GIF、BMP 或 WebP 扩展名。
 
 IME composition/caret 使用统一坐标变换，平台缩放只应用一次。控制 API 注入用于验证共享处理器，真实系统键盘、IME 候选窗口仍需人工验收。
 
