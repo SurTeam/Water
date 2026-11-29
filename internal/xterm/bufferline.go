@@ -328,6 +328,7 @@ func (bl *BufferLine) InsertCells(pos, n int, fillCell *CellData) {
 	// Handle fullwidth at pos: reset cell to the left if pos is second cell of a wide char
 	if pos > 0 && bl.GetWidth(pos-1) == 2 {
 		bl.SetCellFromCodepoint(pos-1, 0, 1, &fillCell.AttributeData)
+		bl.SetCell(pos, fillCell)
 	}
 	if n < bl.Len-pos {
 		var tmp CellData

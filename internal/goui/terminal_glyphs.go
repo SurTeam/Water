@@ -64,8 +64,9 @@ func terminalEmoji(value string) bool {
 }
 
 func terminalCellGlyph(value string) bool {
-	r, n := utf8.DecodeRuneInString(value)
-	return n == len(value) && (r >= 0x2500 && r <= 0x259f || r >= 0x2800 && r <= 0x28ff || r >= 0x1fb00 && r <= 0x1fb3b) || terminalEmoji(value) || terminalPrivateIcon(value)
+	r, _ := utf8.DecodeRuneInString(value)
+	return r >= utf8.RuneSelf && (unicode.IsSymbol(r) || r >= 0x2800 && r <= 0x28ff) ||
+		terminalEmoji(value) || terminalPrivateIcon(value)
 }
 
 func terminalPrivateIcon(value string) bool {

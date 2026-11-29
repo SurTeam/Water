@@ -24,6 +24,22 @@ func selectionBoundaryAt(pane nativePane, p image.Point) (col, row int) {
 	col = min(max(0, col), pane.rect.Dx()/max(1, pane.cw))
 	row = int(math.Floor(float64(p.Y-pane.rect.Min.Y) / float64(max(1, pane.lh))))
 	row = min(max(0, row), max(0, pane.rect.Dy()/max(1, pane.lh)-1))
+	if pane.term != nil && col > 0 {
+		pane.term.mu.RLock()
+		rows := pane.term.snapshot.RowsData
+		if row < len(rows) {
+			cells := rows[row].Cells
+			if col < len(cells) && cells[col-1].Width == 2 && cells[col].Width == 0 {
+				midpoint := pane.rect.Min.X + col*pane.cw
+				if p.X < midpoint {
+					col--
+				} else {
+					col++
+				}
+			}
+		}
+		pane.term.mu.RUnlock()
+	}
 	return
 }
 

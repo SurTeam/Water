@@ -44,6 +44,21 @@ func TestBoundarySelectionCopyAndHighlight(t *testing.T) {
 	}
 }
 
+func TestSelectionBoundaryUsesWholeWideGlyph(t *testing.T) {
+	e := govt.New(8, 2, 0)
+	defer e.Close()
+	e.Write([]byte("A界🔎B"))
+	pane := nativePane{
+		rect: image.Rect(10, 20, 90, 60), cw: 10, lh: 20,
+		term: &terminalClient{snapshot: e.FrameSnapshot()},
+	}
+	for _, point := range []struct{ x, column int }{{25, 1}, {29, 1}, {30, 3}, {34, 3}, {49, 3}, {50, 5}} {
+		if column, _ := selectionBoundaryAt(pane, image.Pt(point.x, 25)); column != point.column {
+			t.Fatalf("x=%d: got boundary %d, want %d", point.x, column, point.column)
+		}
+	}
+}
+
 func TestShiftSelectionPreservesAnchorAndCrossesIt(t *testing.T) {
 	_, term := attachedScrollTestTerminal(t)
 	term.mu.Lock()
