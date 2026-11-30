@@ -18,11 +18,20 @@ type foregroundIdentity struct {
 	started string
 }
 
+type notificationTarget struct {
+	Connection uuid.UUID `json:"connection_id,omitempty"`
+	Workspace  uuid.UUID `json:"workspace_id,omitempty"`
+	Tab        uuid.UUID `json:"tab_id,omitempty"`
+	Pane       uuid.UUID `json:"pane_id,omitempty"`
+}
+
 type notificationRun struct {
 	identity  foregroundIdentity
 	name      string
 	startedAt time.Time
 	notified  bool
+	workspace uuid.UUID
+	tab       uuid.UUID
 	pane      uuid.UUID
 }
 
@@ -75,16 +84,21 @@ func (w *EbitengineWindow) processNotificationsAt(c *WorkspaceClient, windowFocu
 		}
 	}
 	config := c.currentConfig().UI
-	notify := func(body string) bool {
+	notify := func(body string, target notificationTarget) bool {
 		if !config.SystemNotifications {
 			return false
 		}
-		platform, ok := w.platform.(interface{ Notify(string, string) })
-		if !ok {
-			return false
+		if platform, ok := w.platform.(interface {
+			Notify(string, string, notificationTarget)
+		}); ok {
+			platform.Notify("Water", body, target)
+			return true
 		}
-		platform.Notify("Water", body)
-		return true
+		if platform, ok := w.platform.(interface{ Notify(string, string) }); ok {
+			platform.Notify("Water", body)
+			return true
+		}
+		return false
 	}
 	baseline := w.notificationAgents != nil
 	if baseline && config.SystemNotifications {
@@ -95,7 +109,7 @@ func (w *EbitengineWindow) processNotificationsAt(c *WorkspaceClient, windowFocu
 			connection, _, _ := strings.Cut(key, ":")
 			connectionID := nativeUUID(connection)
 			if connections[connectionID] == "connected" && w.notificationConnections[connectionID] == "connected" {
-				notify(c.trf("Agent started: %s", current.label))
+				notify(c.trf("Agent started: %s", current.label), agentNotificationTarget(connectionID, current))
 			}
 		}
 		for key, old := range w.notificationAgents {
@@ -110,31 +124,32 @@ func (w *EbitengineWindow) processNotificationsAt(c *WorkspaceClient, windowFocu
 			}
 			if !exists {
 				if old.status != "Error" && old.status != "Completed" && old.status != "Idle" {
-					notify(c.trf("Agent completed: %s", old.label))
+					notify(c.trf("Agent completed: %s", old.label), agentNotificationTarget(connectionID, old))
 				}
 				continue
 			}
 			if current.status == old.status {
 				continue
 			}
+			target := agentNotificationTarget(connectionID, current)
 			switch current.status {
 			case "Idle", "Completed":
 				if old.status != "Error" && old.status != "Completed" {
-					notify(c.trf("Agent completed: %s", current.label))
+					notify(c.trf("Agent completed: %s", current.label), target)
 				}
 			case "Paused":
-				notify(c.trf("Agent paused; it may need your attention: %s", current.label))
+				notify(c.trf("Agent paused; it may need your attention: %s", current.label), target)
 			case "Error":
-				notify(c.trf("Agent reported an error: %s", current.label))
+				notify(c.trf("Agent reported an error: %s", current.label), target)
 			}
 		}
 		for id, status := range connections {
 			old, exists := w.notificationConnections[id]
 			if exists && old == "connected" && status != "connected" {
-				notify(c.tr("Remote connection lost. Reconnecting."))
+				notify(c.tr("Remote connection lost. Reconnecting."), notificationTarget{Connection: id})
 			}
 			if exists && old != "connected" && status == "connected" {
-				notify(c.tr("Remote connection restored."))
+				notify(c.tr("Remote connection restored."), notificationTarget{Connection: id})
 			}
 		}
 	}
@@ -147,7 +162,7 @@ func (w *EbitengineWindow) processNotificationsAt(c *WorkspaceClient, windowFocu
 	w.notificationConnections = connections
 }
 
-func updateShellLongRunNotifications(w *EbitengineWindow, c *WorkspaceClient, hosts []nativeHost, agents map[uuid.UUID]nativeAgent, activeConnection uuid.UUID, windowFocused bool, now time.Time, thresholdSeconds int, notify func(string) bool) map[string]notificationRun {
+func updateShellLongRunNotifications(w *EbitengineWindow, c *WorkspaceClient, hosts []nativeHost, agents map[uuid.UUID]nativeAgent, activeConnection uuid.UUID, windowFocused bool, now time.Time, thresholdSeconds int, notify func(string, notificationTarget) bool) map[string]notificationRun {
 	next := make(map[string]notificationRun)
 	currentKeys := make(map[string]bool)
 	for _, host := range hosts {
@@ -166,11 +181,11 @@ func updateShellLongRunNotifications(w *EbitengineWindow, c *WorkspaceClient, ho
 				// Preserve the completed run before replacing the current record.
 				completed := run
 				previous = &completed
-				run = notificationRun{name: command.name, identity: command.identity, startedAt: now, pane: command.pane}
+				run = notificationRun{name: command.name, identity: command.identity, startedAt: now, workspace: command.workspace, tab: command.tab, pane: command.pane}
 			} else if run.startedAt.IsZero() {
 				// First observation of this terminal's foreground command:
 				// establish the baseline; no state change yet.
-				run = notificationRun{name: command.name, identity: command.identity, startedAt: now, pane: command.pane}
+				run = notificationRun{name: command.name, identity: command.identity, startedAt: now, workspace: command.workspace, tab: command.tab, pane: command.pane}
 			}
 			next[key] = run
 			// Notify only when the shell's foreground state actually changed
@@ -185,7 +200,12 @@ func updateShellLongRunNotifications(w *EbitengineWindow, c *WorkspaceClient, ho
 				windowFocused || paneIsFocused(hosts, host.entry.ID, command.pane, activeConnection) {
 				continue
 			}
-			notify(c.trf("Long-running command: %s", previous.name))
+			notify(c.trf("Long-running command: %s", previous.name), notificationTarget{
+				Connection: host.entry.ID,
+				Workspace:  previous.workspace,
+				Tab:        previous.tab,
+				Pane:       previous.pane,
+			})
 		}
 	}
 	// Detect commands that disappeared (exited back to the shell prompt or a
@@ -208,9 +228,93 @@ func updateShellLongRunNotifications(w *EbitengineWindow, c *WorkspaceClient, ho
 		if !agentConnectionConnected(hosts, connectionID) || windowFocused || paneIsFocused(hosts, connectionID, run.pane, activeConnection) {
 			continue
 		}
-		notify(c.trf("Long-running command: %s", run.name))
+		notify(c.trf("Long-running command: %s", run.name), notificationTarget{
+			Connection: connectionID,
+			Workspace:  run.workspace,
+			Tab:        run.tab,
+			Pane:       run.pane,
+		})
 	}
 	return next
+}
+
+func agentNotificationTarget(connection uuid.UUID, agent nativeAgent) notificationTarget {
+	return notificationTarget{
+		Connection: connection,
+		Workspace:  agent.workspace,
+		Tab:        agent.tab,
+		Pane:       agent.pane,
+	}
+}
+
+func (w *EbitengineWindow) activateNotificationTarget(target notificationTarget) {
+	w.menuAction("show-window")
+	if target.Connection == uuid.Nil || w.multi == nil {
+		return
+	}
+	view := w.connectionView(target.Connection)
+	if view == nil {
+		return
+	}
+	w.multi.ActivateConnection(target.Connection)
+	if w.views != nil {
+		w.view(view).remoteFocused = false
+	}
+	if view.session == nil {
+		return
+	}
+	view.mu.RLock()
+	state := view.state
+	view.mu.RUnlock()
+	switch {
+	case target.Pane != uuid.Nil && stateHasPane(state, target.Pane):
+		_ = view.session.DispatchAsync(map[string]any{"type": "pane.focus", "pane_id": target.Pane})
+	case target.Tab != uuid.Nil && stateHasTab(state, target.Tab):
+		_ = view.session.DispatchAsync(map[string]any{"type": "tab.activate", "tab_id": target.Tab})
+	case target.Workspace != uuid.Nil && stateHasWorkspace(state, target.Workspace):
+		_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": target.Workspace})
+	}
+}
+
+func stateHasPane(state gomodel.StateDump, pane uuid.UUID) bool {
+	if pane == uuid.Nil {
+		return false
+	}
+	for _, workspace := range state.Workspaces {
+		for _, tab := range workspace.Tabs {
+			var root paneTree
+			if json.Unmarshal(tab.Tree, &root) == nil && treeHasPane(&root, pane) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stateHasTab(state gomodel.StateDump, tabID uuid.UUID) bool {
+	if tabID == uuid.Nil {
+		return false
+	}
+	for _, workspace := range state.Workspaces {
+		for _, tab := range workspace.Tabs {
+			if tab.ID == tabID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stateHasWorkspace(state gomodel.StateDump, workspaceID uuid.UUID) bool {
+	if workspaceID == uuid.Nil {
+		return false
+	}
+	for _, workspace := range state.Workspaces {
+		if workspace.ID == workspaceID {
+			return true
+		}
+	}
+	return false
 }
 
 func agentConnectionConnected(hosts []nativeHost, connection uuid.UUID) bool {

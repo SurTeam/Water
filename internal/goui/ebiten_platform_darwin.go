@@ -183,6 +183,7 @@ func (p *macNativePlatform) install() {
 		p.add("show-window", "Show Water", windowMenu)
 	}
 	p.installed = true
+	p.ensureNotificationDelegate()
 	p.menuTitles = map[objc.ID]string{}
 	var collect func(objc.ID)
 	collect = func(menu objc.ID) {
@@ -392,6 +393,31 @@ func (p *macNativePlatform) Snapshot() map[string]any {
 	return map[string]any{"ready": false, "hidden": false}
 }
 
+func (p *macNativePlatform) mainWindow() objc.ID {
+	if p.window != 0 {
+		return p.window
+	}
+	app := macApplication()
+	if win := macSend(app, "keyWindow"); win != 0 {
+		return win
+	}
+	if win := macSend(app, "mainWindow"); win != 0 {
+		return win
+	}
+	windows := macSend(app, "windows")
+	if windows == 0 {
+		return 0
+	}
+	count := int(macSend(windows, "count"))
+	for i := 0; i < count; i++ {
+		win := macSend(windows, "objectAtIndex:", uintptr(i))
+		if win != 0 && macSend(win, "canBecomeMainWindow") != 0 {
+			return win
+		}
+	}
+	return 0
+}
+
 func (p *macNativePlatform) Hide() {
 	p.onMain(func() { macSend(macApplication(), "hide:", objc.ID(0)); p.publish() })
 }
@@ -400,8 +426,11 @@ func (p *macNativePlatform) Show(activate bool) {
 		macSend(macApplication(), "unhide:", objc.ID(0))
 		if activate {
 			macSend(macApplication(), "activateIgnoringOtherApps:", true)
-			if p.window != 0 {
-				macSend(p.window, "makeKeyAndOrderFront:", objc.ID(0))
+			if win := p.mainWindow(); win != 0 {
+				if macSend(win, "isMiniaturized") != 0 {
+					macSend(win, "deminiaturize:", objc.ID(0))
+				}
+				macSend(win, "makeKeyAndOrderFront:", objc.ID(0))
 			}
 		}
 		p.publish()

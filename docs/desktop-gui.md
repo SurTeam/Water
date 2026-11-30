@@ -43,7 +43,7 @@ IME composition/caret 使用统一坐标变换，平台缩放只应用一次。�
 
 字体按配置的逗号分隔 family 顺序逐字形 fallback；字体元数据和 collection index 由实际字体文件读取。普通 Unicode 字形在绘制区内时保留字体原点与共同基线，越界时等比适配；emoji 和私用图标走专用适配。字形与选择的列宽语义由 [终端输出与渲染](terminal-rendering.md) 维护。
 
-系统通知中的 Agent 注意提示来自已识别 Agent 的 OSC 状态变化，普通 BEL 不触发通知。Agent 持续运行不再产生“仍在运行”通知；长时间 shell 命令仍在完成或切换前台命令时按原规则通知。
+系统通知中的 Agent 注意提示来自已识别 Agent 的 OSC 状态变化，普通 BEL 不触发通知。Agent 持续运行不再产生“仍在运行”通知；长时间 shell 命令仍在完成或切换前台命令时按原规则通知。macOS 系统通知附带触发事件的 connection、workspace、tab 与 pane 标识；点击通知（`UNNotificationDefaultActionIdentifier`，忽略关闭/划掉动作）时恢复并前置窗口，切换到所属连接并聚焦该 pane，若原 pane 或 tab 已关闭则依次回退至所属 tab 或 workspace。
 
 ## Settings 与配置生效
 
@@ -100,5 +100,5 @@ water --ssh build-box
 
 - stale 视图恢复、几何、颜色和光标同步先尝试取得 pane 解析锁，忙时保留旧状态由后续 layout 重试；取得锁后仍同步制作快照。鼠标报告、滚动、选择和复制回调遇到忙 pane 时直接返回，不是全部排队重试；复制未取得文本时保留原剪贴板。不能保证洪泛 pane 的每次交互都被处理，也不能据此宣称全部帧路径无等待。后台快照构建已移出视图锁，使绘制和 pane 命中测试可以读取上一帧；构建仍持有解析/生命周期锁，不消除上述同步快照与忙时跳过交互的限制。
 - GUI 必须有原生显示环境；交叉编译/headless 不证明窗口行为，隐藏测试不证明真实锁屏行为。
-- 系统通知需要 bundle 身份及授权；拒绝权限时不崩溃不证明通知可见。完整 ZWJ emoji 与缺失字体覆盖也不能由位置测试证明。
+- 系统通知需要 bundle 身份及授权；拒绝权限时不崩溃不证明通知可见，直接调用 Objective-C 委托的测试也不证明通过 macOS 通知中心横幅点击的端到端投递。完整 ZWJ emoji 与缺失字体覆盖也不能由位置测试证明。
 - 模态滚轮拦截与剪贴板测试保全的已知边界分别见 [界面布局与交互](ui-design.md) 和 [测试与验证](testing.md)。

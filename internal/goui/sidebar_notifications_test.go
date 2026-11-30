@@ -20,10 +20,17 @@ import (
 type recordingNotifications struct {
 	nativePlatform
 	messages []string
+	targets  []notificationTarget
+	shows    []bool
 }
 
-func (p *recordingNotifications) Notify(title, body string) {
+func (p *recordingNotifications) Notify(title, body string, target notificationTarget) {
 	p.messages = append(p.messages, title+": "+body)
+	p.targets = append(p.targets, target)
+}
+
+func (p *recordingNotifications) Show(activate bool) {
+	p.shows = append(p.shows, activate)
 }
 
 func TestSidebarModesKeepAllAgentPaneAndConnectionTargets(t *testing.T) {
@@ -130,14 +137,14 @@ func TestAgentProgressNotificationsDistinguishAttentionCompletionAndErrors(t *te
 	manager := NewMultiWorkspaceClient(nil)
 	defer manager.Close()
 	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
-	connection, pane, terminal := uuid.New(), uuid.New(), uuid.New()
+	connection, workspace, tab, pane, terminal := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	emu := govt.New(80, 24, 10)
 	defer func() {
 		delete(view.terminals, terminal)
 		emu.Close()
 	}()
 	view.terminals[terminal] = &terminalClient{id: terminal, emu: emu}
-	view.state.Agents = []any{map[string]any{"kind": "codex", "label": "Codex", "pane_id": pane, "terminal_id": terminal, "status": "running"}}
+	view.state.Agents = []any{map[string]any{"kind": "codex", "label": "Codex", "workspace_id": workspace, "tab_id": tab, "pane_id": pane, "terminal_id": terminal, "status": "running"}}
 	if err := manager.AddConnection(ConnectionEntry{ID: connection, Kind: "remote", Status: "connected"}, view, nil, true); err != nil {
 		t.Fatal(err)
 	}
@@ -154,6 +161,7 @@ func TestAgentProgressNotificationsDistinguishAttentionCompletionAndErrors(t *te
 		{"4", "Water: Agent paused; it may need your attention: Codex"},
 		{"2", "Water: Agent reported an error: Codex"},
 	}
+	wantTarget := notificationTarget{Connection: connection, Workspace: workspace, Tab: tab, Pane: pane}
 	for _, transition := range transitions {
 		emu.Write([]byte("\x1b]9;4;" + transition.osc + "\x07"))
 		window.processNotifications(view)
@@ -166,6 +174,9 @@ func TestAgentProgressNotificationsDistinguishAttentionCompletionAndErrors(t *te
 		}
 		if len(platform.messages) == 0 || platform.messages[len(platform.messages)-1] != transition.message {
 			t.Fatalf("transition %s notifications=%v", transition.osc, platform.messages)
+		}
+		if got := platform.targets[len(platform.targets)-1]; got != wantTarget {
+			t.Fatalf("transition %s target=%+v want %+v", transition.osc, got, wantTarget)
 		}
 	}
 	manager.markDisconnected(connection)
@@ -347,7 +358,7 @@ func TestBackgroundShellCommandNotificationRequiresUnfocusedPaneAndWindow(t *tes
 	manager := NewMultiWorkspaceClient(nil)
 	defer manager.Close()
 	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
-	connection, workspace, pane, terminal := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	connection, workspace, tab, pane, terminal := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	focused := uuid.New()
 	tree, err := json.Marshal(map[string]any{
 		"type": "leaf", "pane_id": pane,
@@ -357,7 +368,7 @@ func TestBackgroundShellCommandNotificationRequiresUnfocusedPaneAndWindow(t *tes
 		t.Fatal(err)
 	}
 	view.state = gomodel.StateDump{
-		Workspaces:  []gomodel.WorkspaceDump{{ID: workspace, Title: "test", Tabs: []gomodel.TabDump{{ID: uuid.New(), Tree: tree}}}},
+		Workspaces:  []gomodel.WorkspaceDump{{ID: workspace, Title: "test", Tabs: []gomodel.TabDump{{ID: tab, Tree: tree}}}},
 		FocusedPane: &focused,
 	}
 	if err := manager.AddConnection(ConnectionEntry{ID: connection, Kind: "local", Status: "connected"}, view, nil, true); err != nil {
@@ -400,6 +411,10 @@ func TestBackgroundShellCommandNotificationRequiresUnfocusedPaneAndWindow(t *tes
 	window.processNotificationsAt(view, false, start.Add(6*time.Second))
 	if len(platform.messages) != 1 || platform.messages[0] != "Water: Long-running command: sleep" {
 		t.Fatalf("shell state change notifications=%v", platform.messages)
+	}
+	wantTarget := notificationTarget{Connection: connection, Workspace: workspace, Tab: tab, Pane: pane}
+	if len(platform.targets) != 1 || platform.targets[0] != wantTarget {
+		t.Fatalf("shell state change target=%+v want %+v", platform.targets, wantTarget)
 	}
 }
 
@@ -481,7 +496,12 @@ func TestShellRunIdentitySuccessiveCompletionsAndDisconnect(t *testing.T) {
 	window := &EbitengineWindow{}
 	start := time.Unix(100, 0)
 	messages := []string{}
-	notify := func(s string) bool { messages = append(messages, s); return true }
+	targets := []notificationTarget{}
+	notify := func(s string, target notificationTarget) bool {
+		messages = append(messages, s)
+		targets = append(targets, target)
+		return true
+	}
 	set := func(name string, pid int, started string) {
 		tree, err := json.Marshal(map[string]any{"type": "leaf", "pane_id": pane, "terminal": map[string]any{"summary": map[string]any{"terminal_id": terminal, "process": "running", "process_name": name, "process_pid": pid, "process_started": started}}})
 		if err != nil {
@@ -529,9 +549,12 @@ func TestShellRunIdentitySuccessiveCompletionsAndDisconnect(t *testing.T) {
 			t.Fatalf("disconnect completed command: %v", messages)
 		}
 	}
-	for _, message := range messages {
+	for i, message := range messages {
 		if message != "Long-running command: sleep" {
 			t.Fatalf("identity leaked into label: %q", message)
+		}
+		if targets[i] != (notificationTarget{Connection: connection, Workspace: workspace, Tab: tab, Pane: pane}) {
+			t.Fatalf("unexpected shell run notification target[%d]: %+v", i, targets[i])
 		}
 	}
 }
@@ -550,7 +573,7 @@ func TestShellLongRunRecognitionRetiresWithoutCompletion(t *testing.T) {
 	for _, status := range []string{"Running", "Idle", "Unknown", "Paused", "Completed", "Error"} {
 		t.Run(status, func(t *testing.T) {
 			agents := map[uuid.UUID]nativeAgent{terminal: {terminal: terminal, pane: pane, kind: "pi", status: status}}
-			next := updateShellLongRunNotifications(window, view, hosts, agents, uuid.Nil, false, now, 1, func(message string) bool {
+			next := updateShellLongRunNotifications(window, view, hosts, agents, uuid.Nil, false, now, 1, func(message string, _ notificationTarget) bool {
 				t.Errorf("recognized agent emitted shell notification: %s", message)
 				return true
 			})
@@ -558,5 +581,136 @@ func TestShellLongRunRecognitionRetiresWithoutCompletion(t *testing.T) {
 				t.Fatal("recognized agent retained shell timer")
 			}
 		})
+	}
+}
+
+func TestNotificationClickWakesWindowAndFocusesTargetPane(t *testing.T) {
+	cfg := goconfig.Default()
+	cfg.UI.SystemNotifications = true
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	// Create a real server + session for the target connection so pane.focus
+	// and tab.activate go through the actual server dispatcher and push.selection.
+	targetView, _, _ := webPanelFixture(t, "")
+	targetView.invalidate = func() {}
+	runDone := make(chan struct{})
+	go func() {
+		targetView.Run()
+		close(runDone)
+	}()
+	t.Cleanup(func() {
+		_ = targetView.session.Close()
+		targetView.Close()
+		<-runDone
+	})
+
+	dispatch := func(command map[string]any) map[string]any {
+		t.Helper()
+		var res map[string]any
+		if err := targetView.session.Dispatch(command, &res); err != nil {
+			t.Fatalf("dispatch %v: %v", command["type"], err)
+		}
+		return res
+	}
+	ws1 := nativeUUID(dispatch(map[string]any{"type": "workspace.new"})["workspace_id"])
+	tab1 := nativeUUID(dispatch(map[string]any{"type": "tab.new", "workspace_id": ws1})["tab_id"])
+	splitRes := dispatch(map[string]any{"type": "pane.split", "direction": "right"})
+	targetPane := nativeUUID(splitRes["pane_id"])
+
+	ws2 := nativeUUID(dispatch(map[string]any{"type": "workspace.new"})["workspace_id"])
+	dispatch(map[string]any{"type": "workspace.activate", "workspace_id": ws2})
+
+	waitState := func(desc string, pred func(gomodel.StateDump) bool) gomodel.StateDump {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			targetView.mu.RLock()
+			state := targetView.state
+			targetView.mu.RUnlock()
+			if pred(state) {
+				return state
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for %s", desc)
+		return gomodel.StateDump{}
+	}
+
+	waitState("ws2 active with ws1/tab1/targetPane present", func(s gomodel.StateDump) bool {
+		return s.ActiveWorkspace != nil && *s.ActiveWorkspace == ws2 && stateHasPane(s, targetPane) && stateHasTab(s, tab1)
+	})
+
+	otherView := NewWorkspaceClientWithConnection(nil, nil, cfg, "other")
+	defer otherView.Close()
+	otherID := uuid.New()
+	targetID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: otherID, Kind: "remote", Status: "connected"}, otherView, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddConnection(ConnectionEntry{ID: targetID, Kind: "local", Status: "connected"}, targetView, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	platform := &recordingNotifications{}
+	window := &EbitengineWindow{
+		multi:    manager,
+		platform: platform,
+		views:    map[*WorkspaceClient]*nativeView{targetView: {remoteFocused: true}},
+	}
+
+	// 1. Click notification pointing to targetPane in ws1/tab1 on non-active connection.
+	payload, err := json.Marshal(notificationTarget{
+		Connection: targetID,
+		Workspace:  ws1,
+		Tab:        tab1,
+		Pane:       targetPane,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	window.menuAction("notification-click:" + string(payload))
+	if len(platform.shows) != 1 {
+		t.Fatalf("expected window show on notification click, got %v", platform.shows)
+	}
+	if manager.ActiveConnectionID() != targetID {
+		t.Fatalf("active connection=%v want %v", manager.ActiveConnectionID(), targetID)
+	}
+	if window.view(targetView).remoteFocused {
+		t.Fatal("remote input remained focused after notification click")
+	}
+	waitState("targetPane focused in ws1", func(s gomodel.StateDump) bool {
+		return s.ActiveWorkspace != nil && *s.ActiveWorkspace == ws1 &&
+			s.FocusedPane != nil && *s.FocusedPane == targetPane
+	})
+
+	// 2. If the target pane was closed before the click, fall back to its tab.
+	dispatch(map[string]any{"type": "pane.close", "pane_id": targetPane})
+	dispatch(map[string]any{"type": "workspace.activate", "workspace_id": ws2})
+	waitState("ws2 active and targetPane gone", func(s gomodel.StateDump) bool {
+		return s.ActiveWorkspace != nil && *s.ActiveWorkspace == ws2 && !stateHasPane(s, targetPane)
+	})
+	window.menuAction("notification-click:" + string(payload))
+	waitState("fallback to tab1 in ws1", func(s gomodel.StateDump) bool {
+		return s.ActiveWorkspace != nil && *s.ActiveWorkspace == ws1 &&
+			s.Workspace != nil && s.Workspace.ActiveTab != nil && *s.Workspace.ActiveTab == tab1
+	})
+
+	// 3. If the target tab was also closed, fall back to its workspace.
+	dispatch(map[string]any{"type": "tab.close", "tab_id": tab1})
+	dispatch(map[string]any{"type": "workspace.activate", "workspace_id": ws2})
+	waitState("ws2 active and tab1 gone", func(s gomodel.StateDump) bool {
+		return s.ActiveWorkspace != nil && *s.ActiveWorkspace == ws2 && !stateHasTab(s, tab1)
+	})
+	window.menuAction("notification-click:" + string(payload))
+	waitState("fallback to ws1", func(s gomodel.StateDump) bool {
+		return s.ActiveWorkspace != nil && *s.ActiveWorkspace == ws1
+	})
+
+	// 4. Empty or invalid payload still wakes the window without error.
+	window.menuAction("notification-click:")
+	window.menuAction("notification-click:{bad-json")
+	if len(platform.shows) != 5 {
+		t.Fatalf("expected 5 show calls total, got %d", len(platform.shows))
 	}
 }

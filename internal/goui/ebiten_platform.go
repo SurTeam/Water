@@ -1,6 +1,7 @@
 package goui
 
 import (
+	"encoding/json"
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/goupdate"
 	"github.com/hajimehoshi/ebiten/v2"
@@ -22,6 +23,15 @@ type nativePlatform interface {
 func (w *EbitengineWindow) SetQuitServerHandler(handler func() error) { w.quitServer = handler }
 
 func (w *EbitengineWindow) menuAction(action string) {
+	if strings.HasPrefix(action, "notification-click:") {
+		payload := strings.TrimPrefix(action, "notification-click:")
+		var target notificationTarget
+		if payload != "" {
+			_ = json.Unmarshal([]byte(payload), &target)
+		}
+		w.activateNotificationTarget(target)
+		return
+	}
 	if strings.HasPrefix(action, "open-folder:") {
 		directory := strings.TrimPrefix(action, "open-folder:")
 		info, err := os.Stat(directory)
@@ -55,14 +65,16 @@ func (w *EbitengineWindow) menuAction(action string) {
 	case "hide-window":
 		w.platform.Hide()
 	case "show-window":
-		if ebiten.IsWindowMinimized() {
+		if w.windowConfigured && ebiten.IsWindowMinimized() {
 			ebiten.RestoreWindow()
 		}
-		// In unfocused-test mode the regression runner keeps every GUI
-		// InitUnfocused so no test window steals the user's key window.
-		// Showing without activating lets tests assert the peer's
-		// window_focused=false transition.
-		w.platform.Show(!w.testUnfocused())
+		if w.platform != nil {
+			// In unfocused-test mode the regression runner keeps every GUI
+			// InitUnfocused so no test window steals the user's key window.
+			// Showing without activating lets tests assert the peer's
+			// window_focused=false transition.
+			w.platform.Show(!w.testUnfocused())
+		}
 	case "minimize-window":
 		w.minimize()
 	case "quit-gui":
