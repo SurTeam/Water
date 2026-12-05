@@ -33,21 +33,32 @@ type nativeFontRecord struct {
 	family, style string
 	names         []string
 }
+type faceCacheKey struct {
+	family    string
+	size      float64
+	mono      bool
+	bold      bool
+	italic    bool
+	request   bool
+	ligatures bool
+}
 type nativeFonts struct {
-	generation  atomic.Uint64
-	mu          sync.RWMutex
-	records     []nativeFontRecord
-	resolved    map[fontKey]nativeFontRecord
-	fileSources map[string]*text.GoTextFaceSource
-	loaded      map[fontKey]*text.GoTextFaceSource
-	pending     map[fontKey]bool
-	requests    chan fontKey
-	done        chan struct{}
-	ui          *text.GoTextFaceSource
-	mono        [4]*text.GoTextFaceSource
-	fallback    *text.GoTextFaceSource
-	emoji       *text.GoTextFaceSource
-	emojiFamily string
+	generation   atomic.Uint64
+	mu           sync.RWMutex
+	records      []nativeFontRecord
+	resolved     map[fontKey]nativeFontRecord
+	fileSources  map[string]*text.GoTextFaceSource
+	loaded       map[fontKey]*text.GoTextFaceSource
+	pending      map[fontKey]bool
+	faceCache    map[faceCacheKey]text.Face
+	faceCacheGen uint64
+	requests     chan fontKey
+	done         chan struct{}
+	ui           *text.GoTextFaceSource
+	mono         [4]*text.GoTextFaceSource
+	fallback     *text.GoTextFaceSource
+	emoji        *text.GoTextFaceSource
+	emojiFamily  string
 }
 
 func fontName(s string) string {
@@ -359,6 +370,21 @@ func (f *nativeFonts) cachedFace(family string, size float64, mono, bold, italic
 }
 
 func (f *nativeFonts) faceWithRequest(family string, size float64, mono, bold, italic, request bool, ligatures ...bool) text.Face {
+	lig := len(ligatures) == 0 || ligatures[0]
+	gen := f.generation.Load()
+	cacheKey := faceCacheKey{
+		family: family, size: size, mono: mono, bold: bold, italic: italic,
+		request: request, ligatures: lig,
+	}
+	f.mu.RLock()
+	if f.faceCacheGen == gen && f.faceCache != nil {
+		if cached, ok := f.faceCache[cacheKey]; ok {
+			f.mu.RUnlock()
+			return cached
+		}
+	}
+	f.mu.RUnlock()
+
 	var faces []text.Face
 	seen := map[*text.GoTextFaceSource]bool{}
 	makeFace := func(source *text.GoTextFaceSource) {
@@ -367,7 +393,7 @@ func (f *nativeFonts) faceWithRequest(family string, size float64, mono, bold, i
 		}
 		seen[source] = true
 		face := &text.GoTextFace{Source: source, Size: size}
-		if len(ligatures) > 0 && !ligatures[0] {
+		if !lig {
 			face.SetFeature(text.MustParseTag("liga"), 0)
 			face.SetFeature(text.MustParseTag("calt"), 0)
 		}
@@ -404,14 +430,24 @@ func (f *nativeFonts) faceWithRequest(family string, size float64, mono, bold, i
 	} else {
 		makeFace(f.emoji)
 	}
+	var result text.Face
 	if len(faces) == 1 {
-		return faces[0]
+		result = faces[0]
+	} else if combined, err := text.NewMultiFace(faces...); err == nil {
+		result = combined
+	} else {
+		result = faces[0]
 	}
-	combined, err := text.NewMultiFace(faces...)
-	if err != nil {
-		return faces[0]
+	f.mu.Lock()
+	if f.faceCache == nil || f.faceCacheGen != gen || len(f.faceCache) >= 128 {
+		f.faceCache = make(map[faceCacheKey]text.Face, 32)
+		f.faceCacheGen = gen
 	}
-	return combined
+	if f.generation.Load() == gen {
+		f.faceCache[cacheKey] = result
+	}
+	f.mu.Unlock()
+	return result
 }
 
 // Small UI/terminal sizes share the 32px strike; larger fonts and display-scale

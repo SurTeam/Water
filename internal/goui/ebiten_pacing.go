@@ -1,6 +1,8 @@
 package goui
 
 import (
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/SurTeam/Water/internal/govt"
@@ -94,6 +96,35 @@ func terminalCursorVisible(snap govt.Snapshot) bool {
 	return !snap.CursorHide && snap.CursorX >= 0 && snap.CursorX < snap.Cols && snap.CursorY >= 0 && snap.CursorY < snap.Rows
 }
 
+type terminalAppearance struct {
+	title            string
+	progress         int
+	hasProgress      bool
+	programState     string
+	programName      string
+	hasProgramStatus bool
+}
+
+// A terminal can rewrite the same cells on every output tick. Compare the
+// row hashes already used by the texture cache, even when the cells had to be
+// rebuilt. Input modes and other nonvisual state still reach the live snapshot.
+func terminalFrameChanged(before, after govt.Snapshot) bool {
+	if before.Cols != after.Cols || before.Rows != after.Rows || before.YDisp != after.YDisp ||
+		before.AltScreen != after.AltScreen || len(before.Images) != 0 || len(after.Images) != 0 ||
+		!maps.Equal(before.ColorOverrides, after.ColorOverrides) {
+		return true
+	}
+	visible := terminalCursorVisible(after)
+	if terminalCursorVisible(before) != visible || visible &&
+		(before.CursorX != after.CursorX || before.CursorY != after.CursorY ||
+			before.CursorStyle != after.CursorStyle || before.CursorBlink != after.CursorBlink) {
+		return true
+	}
+	return !slices.EqualFunc(before.RowsData, after.RowsData, func(a, b govt.Row) bool {
+		return a.Hash == b.Hash
+	})
+}
+
 func (w *EbitengineWindow) focusedCursorBlinks(c *WorkspaceClient) bool {
 	if c == nil || !ebiten.IsFocused() || !windowChromeVisible(w) {
 		return false
@@ -146,22 +177,23 @@ func (w *EbitengineWindow) fieldCursorBlinks(c *WorkspaceClient) bool {
 	return remoteVisible && v.remoteFocused
 }
 
-func ensureTerminalView(term *terminalClient) {
+func ensureTerminalView(term *terminalClient) bool {
 	if term == nil || !term.viewStale.Load() {
-		return
+		return false
 	}
 	// A hidden terminal may still be parsing a large output event. Keep the
 	// last immutable view and retry next frame instead of blocking the GUI.
 	if !term.parseMu.TryLock() {
-		return
+		return false
 	}
 	defer term.parseMu.Unlock()
 	term.mu.Lock()
 	defer term.mu.Unlock()
 	if term.emu == nil || !term.viewStale.Swap(false) {
-		return
+		return false
 	}
 	term.snapshot = term.emu.FrameSnapshot()
+	return true
 }
 
 // Active input/output follows display presentation rather than two free-running

@@ -5,8 +5,53 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SurTeam/Water/internal/goclient"
+	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/SurTeam/Water/internal/govt"
 )
+
+func TestSnapshotPublicationRedrawsOnlyForPresentationChanges(t *testing.T) {
+	emu := govt.New(20, 4, 100)
+	defer emu.Close()
+	term := &terminalClient{emu: emu}
+
+	update := func(sequence string, redraw bool) {
+		t.Helper()
+		emu.Write([]byte(sequence))
+		if got := term.publishSnapshot(); got != redraw {
+			t.Fatalf("sequence %q: redraw = %t, want %t", sequence, got, redraw)
+		}
+	}
+	update("\x1b[?1049h\x1b[?25lwater", true)
+	update("\x1b[Hwater\x1b[2;1H", false)
+	update("\x1b[?2004h", false)
+	if !term.snapshot.BracketedPaste || term.snapshot.CursorY != 1 {
+		t.Fatal("publication skipped current nonvisual state")
+	}
+	update("\x1b[H\x1b[31mwater", true)
+	update("\x1b]4;1;rgb:aa/bb/cc\x07", true)
+	update("\x1b]2;Water test\x07", true)
+	update("\x1b]9;4;1;50\x07", true)
+	update("\x1b]7501;state=working:app=pi\x1b\\", true)
+	update("\x1b]7501;state=working:app=pi\x1b\\", false)
+	update("\x1b[?25h", true)
+	update("\x1b[2;1H", true)
+
+	term.selection = Selection{Active: true}
+	c := &WorkspaceClient{}
+	c.applyTerminalEventFor(term, goclient.TerminalPush{Event: goprotocol.TerminalEvent{
+		Seq: 1, Kind: goprotocol.ResizeEvent, Size: goprotocol.TerminalSize{Columns: 20, Lines: 4},
+	}})
+	update("", true)
+	update("", false)
+
+	term.selection = Selection{Active: true}
+	term.inputPending.Store(true)
+	update("", true)
+	if term.selection.Active {
+		t.Fatal("input follow did not clear selection")
+	}
+}
 
 func TestSnapshotConstructionDoesNotBlockViewOrLoseConcurrentInput(t *testing.T) {
 	emu := govt.New(20, 4, 100)

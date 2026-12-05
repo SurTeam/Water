@@ -21,19 +21,35 @@ type longRunObservation struct {
 // Presentation has its own current-run state: notification records may retain
 // commands that have finished, and disabling notifications must not hide work.
 func (w *EbitengineWindow) updateLongRunIndicators(hosts []nativeHost, now time.Time) {
+	w.updateLongRunIndicatorsWithData(hosts, nil, nil, now)
+}
+
+func (w *EbitengineWindow) updateLongRunIndicatorsWithData(hosts []nativeHost, hostAgents [][]nativeAgent, hostCommands [][]foregroundCommand, now time.Time) {
 	next := make(map[longRunKey]longRunObservation)
 	tabs := make(map[longRunLocation]int)
 	workspaces := make(map[longRunLocation]int)
-	for _, host := range hosts {
+	for i, host := range hosts {
 		if !agentConnectionConnected(hosts, host.entry.ID) {
 			continue
 		}
-		agents := make(map[uuid.UUID]nativeAgent)
-		for _, agent := range host.view.sidebarAgents(host.state) {
+		var list []nativeAgent
+		if i < len(hostAgents) {
+			list = hostAgents[i]
+		} else {
+			list = host.view.sidebarAgents(host.state)
+		}
+		agents := make(map[uuid.UUID]nativeAgent, len(list))
+		for _, agent := range list {
 			agents[agent.terminal] = agent
 		}
+		var commands []foregroundCommand
+		if i < len(hostCommands) {
+			commands = hostCommands[i]
+		} else {
+			commands = host.view.cachedForegroundCommands(host.state)
+		}
 		cfg := host.view.currentConfig().UI
-		for _, command := range foregroundCommands(host.state) {
+		for _, command := range commands {
 			name := command.name
 			identity := command.identity
 			threshold := cfg.ShellLongRunNotificationSeconds

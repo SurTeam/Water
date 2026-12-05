@@ -1,6 +1,7 @@
 package goui
 
 import (
+	"bytes"
 	"encoding/json"
 	"github.com/hajimehoshi/ebiten/v2"
 	"path/filepath"
@@ -71,18 +72,23 @@ func (w *EbitengineWindow) processNotifications(c *WorkspaceClient) {
 
 func (w *EbitengineWindow) processNotificationsAt(c *WorkspaceClient, windowFocused bool, now time.Time) {
 	hosts := w.hosts()
-	w.updateLongRunIndicators(hosts, now)
+	hostAgents := make([][]nativeAgent, len(hosts))
+	hostCommands := make([][]foregroundCommand, len(hosts))
 	agents := map[string]nativeAgent{}
 	agentsByTerminal := map[uuid.UUID]nativeAgent{}
 	connections := map[uuid.UUID]string{}
-	for _, host := range hosts {
+	for i, host := range hosts {
 		connections[host.entry.ID] = host.entry.Status
-		for _, a := range host.view.sidebarAgents(host.state) {
+		list := host.view.sidebarAgents(host.state)
+		hostAgents[i] = list
+		hostCommands[i] = host.view.cachedForegroundCommands(host.state)
+		for _, a := range list {
 			key := host.entry.ID.String() + ":" + a.pane.String()
 			agents[key] = a
 			agentsByTerminal[a.terminal] = a
 		}
 	}
+	w.updateLongRunIndicatorsWithData(hosts, hostAgents, hostCommands, now)
 	config := c.currentConfig().UI
 	notify := func(body string, target notificationTarget) bool {
 		if !config.SystemNotifications {
@@ -155,21 +161,31 @@ func (w *EbitengineWindow) processNotificationsAt(c *WorkspaceClient, windowFocu
 	}
 
 	activeConnection := w.multi.ActiveConnectionID()
-	w.notificationShellRuns = updateShellLongRunNotifications(
-		w, c, hosts, agentsByTerminal, activeConnection, windowFocused, now, config.ShellLongRunNotificationSeconds, notify,
+	w.notificationShellRuns = updateShellLongRunNotificationsWithData(
+		w, c, hosts, hostCommands, agentsByTerminal, activeConnection, windowFocused, now, config.ShellLongRunNotificationSeconds, notify,
 	)
 	w.notificationAgents = agents
 	w.notificationConnections = connections
 }
 
 func updateShellLongRunNotifications(w *EbitengineWindow, c *WorkspaceClient, hosts []nativeHost, agents map[uuid.UUID]nativeAgent, activeConnection uuid.UUID, windowFocused bool, now time.Time, thresholdSeconds int, notify func(string, notificationTarget) bool) map[string]notificationRun {
+	return updateShellLongRunNotificationsWithData(w, c, hosts, nil, agents, activeConnection, windowFocused, now, thresholdSeconds, notify)
+}
+
+func updateShellLongRunNotificationsWithData(w *EbitengineWindow, c *WorkspaceClient, hosts []nativeHost, hostCommands [][]foregroundCommand, agents map[uuid.UUID]nativeAgent, activeConnection uuid.UUID, windowFocused bool, now time.Time, thresholdSeconds int, notify func(string, notificationTarget) bool) map[string]notificationRun {
 	next := make(map[string]notificationRun)
 	currentKeys := make(map[string]bool)
-	for _, host := range hosts {
+	for i, host := range hosts {
 		if host.entry.Status != "" && host.entry.Status != "connected" && host.entry.Status != "online" {
 			continue
 		}
-		for _, command := range foregroundCommands(host.state) {
+		var commands []foregroundCommand
+		if i < len(hostCommands) {
+			commands = hostCommands[i]
+		} else {
+			commands = host.view.cachedForegroundCommands(host.state)
+		}
+		for _, command := range commands {
 			if _, isAgent := agents[command.terminal]; isAgent || isInteractiveShell(command.name) {
 				continue
 			}
@@ -380,11 +396,7 @@ func collectForegroundCommands(node *paneTree, commands map[uuid.UUID]foreground
 }
 
 func terminalProcessRunning(raw json.RawMessage) bool {
-	var status any
-	if len(raw) == 0 || json.Unmarshal(raw, &status) != nil {
-		return false
-	}
-	return status == "running"
+	return bytes.Equal(bytes.TrimSpace(raw), []byte(`"running"`))
 }
 
 func isInteractiveShell(name string) bool {

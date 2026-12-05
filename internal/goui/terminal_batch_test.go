@@ -76,9 +76,38 @@ func TestTerminalViewsCoalesceUntilDisplayConsumptionAndPublicationDeadline(t *t
 	c.snapshotWake <- struct{}{}
 	awaitView()
 	term.mu.RLock()
-	defer term.mu.RUnlock()
-	if term.snapshot.RowsData[0].Cells[2].Text != "c" {
+	cell := term.snapshot.RowsData[0].Cells[2].Text
+	term.mu.RUnlock()
+	if cell != "c" {
 		t.Fatal("display request did not publish latest complete view")
+	}
+
+	c.snapshotWake <- struct{}{}
+	push(4, "\x1b[?2004h")
+	for {
+		term.mu.RLock()
+		published := term.snapshot.BracketedPaste
+		term.mu.RUnlock()
+		if published {
+			break
+		}
+		select {
+		case <-poll.C:
+		case <-deadline.C:
+			t.Fatal("input mode was not published")
+		}
+	}
+	select {
+	case <-invalidated:
+		t.Fatal("input mode change requested a redraw")
+	default:
+	}
+	push(5, "d")
+	awaitView()
+	term.mu.RLock()
+	defer term.mu.RUnlock()
+	if term.snapshot.RowsData[0].Cells[3].Text != "d" {
+		t.Fatal("output after unchanged frame was not published without a draw")
 	}
 }
 

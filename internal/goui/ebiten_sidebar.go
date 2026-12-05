@@ -66,17 +66,11 @@ func sidebarAgents(state gomodel.StateDump) []nativeAgent {
 // OSC 0/2 titles are parsed by the client emulator, including inactive panes
 // and remote replay/live streams. They never mutate server-owned model state.
 func (c *WorkspaceClient) sidebarAgents(state gomodel.StateDump) []nativeAgent {
-	agents := sidebarAgents(state)
+	agents := c.cachedBaseAgents(state)
 	for i := range agents {
 		a := &agents[i]
 		if a.running && a.profile != nil && a.profile.StatusSource == "osc" {
 			a.status = "Unknown"
-		}
-		for _, ws := range state.Workspaces {
-			if ws.ID == a.workspace {
-				a.workspaceName = ws.Title
-				break
-			}
 		}
 		c.mu.RLock()
 		term := c.terminals[a.terminal]

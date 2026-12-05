@@ -136,7 +136,7 @@ def check_tabs_and_settings():
     # Compare stable pixels in the window framebuffer (interior scrim and
     # below the modal). Avoid framebuffer-edge pixels, which can include
     # transparent/rounded corners on an unfocused window.
-    card_height = min(round(540*scale), height-round(96*scale))
+    card_height = min(round(660*scale), height-round(96*scale))
     bottom = (height+card_height)//2
     # The app is intentionally never activated. AppKit may composite inactive
     # transparent-window pixels differently when a modal is shown, so assert

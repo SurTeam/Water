@@ -147,6 +147,7 @@ type terminalClient struct {
 	// sidebar falls back to Unknown and notifications re-fire Completed.
 	lastOSCStatus           string
 	snapshot                govt.Snapshot
+	publishedAppearance     terminalAppearance
 	lastSeq                 uint64
 	cols                    int
 	rows                    int
@@ -156,6 +157,7 @@ type terminalClient struct {
 	view                    *TerminalView
 	input                   *TerminalInput
 	selection               Selection
+	outputSelectionChanged  bool
 	scrollbackOnClearScreen bool
 	imePreedit              string
 	imeComposing            bool
@@ -317,6 +319,8 @@ type WorkspaceClient struct {
 
 	mu              sync.RWMutex
 	state           gomodel.StateDump
+	stateCacheMu    sync.Mutex
+	stateCache      *parsedStateCache
 	selection       windowSelection
 	nativeFocused   bool // Owned by the native frame loop.
 	focusKnown      bool
@@ -1323,6 +1327,7 @@ func (c *WorkspaceClient) applyState(state gomodel.StateDump) {
 		}
 	}
 	c.mu.Unlock()
+	c.invalidateStateCache()
 
 	for _, term := range remove {
 		term.stopWorker()
@@ -1917,17 +1922,20 @@ func (c *WorkspaceClient) publishTerminalSnapshots(changed map[*terminalClient]b
 		}
 		delete(changed, term)
 		go func(term *terminalClient) {
+			redraw := false
 			defer func() {
 				term.publishing.Store(false)
-				if (term.dirty.Load() || term.inputPending.Load()) && !term.closed.Load() {
+				// A publication that changes no pixels has no Draw to
+				// acknowledge it. Release the pump to consume later output.
+				if (!redraw || term.dirty.Load() || term.inputPending.Load()) && !term.closed.Load() {
 					select {
 					case c.snapshotWake <- struct{}{}:
 					default:
 					}
 				}
 			}()
-			term.publishSnapshot()
-			if term.closed.Load() {
+			redraw = term.publishSnapshot()
+			if !redraw || term.closed.Load() {
 				return
 			}
 			if window != nil {
@@ -1954,38 +1962,45 @@ func (c *WorkspaceClient) publishTerminalSnapshots(changed map[*terminalClient]b
 // publishSnapshot keeps emulator lifetime and viewport mutations ordered with
 // parseMu. Only the state handoff takes mu; constructing the immutable frame
 // must not block Draw or pane hit testing.
-func (term *terminalClient) publishSnapshot() {
+func (term *terminalClient) publishSnapshot() bool {
 	term.parseMu.Lock()
 	defer term.parseMu.Unlock()
-	term.publishSnapshotLocked()
-}
-
-func (term *terminalClient) publishSnapshotLocked() {
-	term.publishSnapshotWith((*govt.Emulator).FrameSnapshot)
+	return term.publishSnapshotWith((*govt.Emulator).FrameSnapshot)
 }
 
 // The caller holds parseMu throughout construction and publication.
-func (term *terminalClient) publishSnapshotWith(build func(*govt.Emulator) govt.Snapshot) {
+func (term *terminalClient) publishSnapshotWith(build func(*govt.Emulator) govt.Snapshot) bool {
 	term.mu.Lock()
 	emu := term.emu
 	if emu == nil {
 		term.mu.Unlock()
-		return
+		return false
 	}
-	if term.inputPending.Swap(false) {
+	followInput := term.inputPending.Swap(false)
+	if followInput {
 		term.selection = Selection{}
 		emu.ScrollToBottom()
 	}
 	term.mu.Unlock()
 
 	snapshot := build(emu)
+	appearance := terminalAppearance{title: emu.Title()}
+	appearance.progress, appearance.hasProgress = emu.ProgressState()
+	appearance.programState, appearance.programName, appearance.hasProgramStatus = emu.ProgramStatus()
 
 	term.mu.Lock()
+	redraw := followInput || term.outputSelectionChanged ||
+		appearance != term.publishedAppearance || terminalFrameChanged(term.snapshot, snapshot)
+	term.outputSelectionChanged = false
+	term.publishedAppearance = appearance
 	term.snapshot = snapshot
 	term.viewStale.Store(false)
-	term.publishedAt.Store(time.Now().UnixNano())
+	if redraw {
+		term.publishedAt.Store(time.Now().UnixNano())
+	}
 	// Preserve selection changes and new input arriving during construction.
 	term.mu.Unlock()
+	return redraw
 }
 
 func (c *WorkspaceClient) applyTerminalEventDeferred(push goclient.TerminalPush) *terminalClient {
@@ -2047,8 +2062,10 @@ func (c *WorkspaceClient) applyTerminalEventFor(term *terminalClient, push gocli
 		term.mu.Lock()
 		afterTrim, afterAlt := emu.HistoryState()
 		if beforeAlt != afterAlt {
+			term.outputSelectionChanged = term.outputSelectionChanged || term.selection.Active
 			term.selection = Selection{}
 		} else if term.selection.Active && term.selection.Absolute && afterTrim > beforeTrim {
+			term.outputSelectionChanged = true
 			trim := int(afterTrim - beforeTrim)
 			term.selection.AnchorRow -= trim
 			term.selection.FocusRow -= trim
@@ -2063,6 +2080,7 @@ func (c *WorkspaceClient) applyTerminalEventFor(term *terminalClient, push gocli
 		term.mu.Lock()
 		term.cols = push.Event.Size.Columns
 		term.rows = push.Event.Size.Lines
+		term.outputSelectionChanged = term.outputSelectionChanged || term.selection.Active
 		term.selection = Selection{}
 		term.mu.Unlock()
 	}
@@ -2081,6 +2099,10 @@ func (c *WorkspaceClient) flushVTResponses(term *terminalClient) {
 		c.oscClipboardMu.Lock()
 		c.oscClipboardWrite = data
 		c.oscClipboardMu.Unlock()
+		if window := c.native.Load(); window != nil {
+			// Deliver copy requests even when they produce no screen changes.
+			window.invalidateOutput()
+		}
 	}
 	term.mu.RUnlock()
 	for _, data := range responses {

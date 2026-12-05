@@ -48,9 +48,17 @@ type nativePane struct {
 	id     uuid.UUID
 	cw, lh int
 }
+type tabMeasureKey struct {
+	fontFamily     string
+	fontSize       float32
+	scale          float64
+	fontGeneration uint64
+}
 type nativeView struct {
 	tabTitles                                      map[uuid.UUID]string
 	tabTitleRevision                               uint64
+	tabMeasureKey                                  tabMeasureKey
+	tabTextWidths                                  map[string]int
 	panes                                          map[uuid.UUID]nativePane
 	splits                                         map[string]nativeSplit
 	settingsScroll, sidebarScroll, tabScroll       int

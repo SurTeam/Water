@@ -272,7 +272,7 @@ func (p *macNativePlatform) Update(cfg goconfig.AppConfig) {
 }
 func (p *macNativePlatform) updateCorners(radius float64) {
 	if p.window == 0 {
-		p.window = macSend(macApplication(), "keyWindow")
+		p.window = p.mainWindow()
 		if p.window == 0 {
 			return
 		}

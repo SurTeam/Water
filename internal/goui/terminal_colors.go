@@ -41,22 +41,23 @@ func syncTerminalColors(term *terminalClient) bool {
 	return false
 }
 
-func syncTerminalCursor(term *terminalClient, cfg goconfig.AppConfig) {
+func syncTerminalCursor(term *terminalClient, cfg goconfig.AppConfig) bool {
 	style, blink := cfg.Terminal.CursorStyle, cfg.Terminal.CursorBlink
 	// Defaults are reconciled each layout; a busy parser can use the old
 	// defaults until the next frame without blocking other windows.
 	if !term.parseMu.TryLock() {
-		return
+		return false
 	}
 	defer term.parseMu.Unlock()
 	term.mu.Lock()
 	defer term.mu.Unlock()
 	if term.emu == nil || (term.cursorStyle == style && term.cursorBlink == blink) {
-		return
+		return false
 	}
 	term.cursorStyle, term.cursorBlink = style, blink
 	term.emu.SetCursorDefaults(style, blink)
 	term.snapshot = term.emu.FrameSnapshot()
+	return true
 }
 
 func applyTerminalColors(v *TerminalView, snap govt.Snapshot) {

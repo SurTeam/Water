@@ -58,11 +58,12 @@ type nativeTerminalStyle struct {
 }
 
 type nativeTerminalTexture struct {
-	rows    map[int]nativeRowTexture
-	images  map[uint64]*ebiten.Image
-	style   nativeTerminalStyle
-	surface *ebiten.Image
-	nextRow int
+	rows        map[int]nativeRowTexture
+	images      map[uint64]*ebiten.Image
+	style       nativeTerminalStyle
+	surface     *ebiten.Image
+	nextRow     int
+	asciiGlyphs [4]asciiGlyphTable
 }
 
 // Match content before recycling any texture: scrolling moves unchanged rows
@@ -134,18 +135,18 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 	cache.rows, v.cache = next, prepared
 }
 
-func (w *EbitengineWindow) resizeTerminal(c *WorkspaceClient, term *terminalClient, r image.Rectangle, cw, lh int) {
+func (w *EbitengineWindow) resizeTerminal(c *WorkspaceClient, term *terminalClient, r image.Rectangle, cw, lh int) bool {
 	cols, rows := min(512, max(2, r.Dx()/cw)), min(256, max(1, r.Dy()/lh))
 	// Parsing and terminal lifetime changes must not stall the frame loop.
 	// Leave geometry uncommitted when busy so the next layout retries it.
 	if !term.parseMu.TryLock() {
-		return
+		return false
 	}
 	defer term.parseMu.Unlock()
 	term.mu.Lock()
 	if term.emu == nil {
 		term.mu.Unlock()
-		return
+		return false
 	}
 	cellChanged := cw != term.cellWidth || lh != term.cellHeight
 	// Pixel metrics belong to this client's renderer, including before native
@@ -168,11 +169,11 @@ func (w *EbitengineWindow) resizeTerminal(c *WorkspaceClient, term *terminalClie
 		if cellChanged && sameGrid && c.session != nil {
 			_ = c.session.DispatchAsync(map[string]any{"type": "terminal.resize", "terminal_id": id, "columns": cols, "lines": rows, "cell_width": cw, "cell_height": lh})
 		}
-		return
+		return cellChanged
 	}
 	if cols == term.cols && rows == term.rows && !cellChanged && term.resizeGeneration == c.focusGeneration {
 		term.mu.Unlock()
-		return
+		return false
 	}
 	if cols != term.cols || rows != term.rows {
 		term.emu.Resize(cols, rows)
@@ -182,6 +183,7 @@ func (w *EbitengineWindow) resizeTerminal(c *WorkspaceClient, term *terminalClie
 	term.snapshot = term.emu.FrameSnapshot()
 	term.mu.Unlock()
 	_ = c.session.DispatchAsync(map[string]any{"type": "terminal.resize", "terminal_id": term.id, "columns": cols, "lines": rows, "cell_width": cw, "cell_height": lh})
+	return true
 }
 
 func (c *WorkspaceClient) updateWindowFocus(focused bool) {
@@ -260,6 +262,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			}
 		}
 		cache.nextRow = max(0, min(snap.CursorY, rowCount-1))
+		cache.asciiGlyphs = [4]asciiGlyphTable{}
 		v.cache = map[int]preparedRow{}
 		cache.style = style
 	}
@@ -326,7 +329,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 						nativeRect(target, rect.Add(bounds.Min), fg)
 					}
 				} else {
-					drawTerminalGlyph(target, run.text, face, glyphBounds, cell, fg)
+					drawTerminalGlyphCached(target, run.text, face, glyphBounds, cell, fg, &cache.asciiGlyphs[styleIndex])
 				}
 				if run.style.underline {
 					underline := bounds

@@ -1,7 +1,6 @@
 package goui
 
 import (
-	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -209,14 +208,13 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 	}
 	if workspace != nil {
 		if tab := activeTab(*workspace); tab != nil {
-			var root paneTree
-			if json.Unmarshal(tab.Tree, &root) == nil {
+			if root := c.cachedTabTree(state, *tab); root != nil {
 				pad := w.dp(float64(cfg.UI.WindowPadding))
 				left := pad
 				if sideWidth > 0 {
 					left = sideWidth - pad + w.dp(float64(cfg.UI.SidebarResizeHandleWidth))
 				}
-				w.layoutNativePane(c, dst, &root, *tab, image.Rect(left, titleHeight+pad, w.size.X-pad, w.size.Y-pad), nil)
+				w.layoutNativePane(c, dst, root, *tab, image.Rect(left, titleHeight+pad, w.size.X-pad, w.size.Y-pad), nil)
 			}
 		}
 		x := w.dp(float64(cfg.UI.WindowPadding))
@@ -234,20 +232,35 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 			}
 			v.tabTitleRevision = state.StateRevision
 		}
+		measureKey := tabMeasureKey{
+			fontFamily:     cfg.UI.UIFontFamily,
+			fontSize:       cfg.UI.TabFontSize,
+			scale:          w.scale,
+			fontGeneration: w.fonts.generation.Load(),
+		}
+		if v.tabMeasureKey != measureKey || v.tabTextWidths == nil || len(v.tabTextWidths) > 256 {
+			v.tabMeasureKey = measureKey
+			v.tabTextWidths = map[string]int{}
+		}
 		tabWidths := make([]int, len(workspace.Tabs))
 		tabOffsets := make([]int, len(workspace.Tabs)+1)
 		for i, tab := range workspace.Tabs {
 			title := boundedTabTitle(v.tabTitles[tab.ID], cfg.UI.TabMaxTitleLength)
-			// Measure both weights so selecting a tab cannot move its neighbors.
-			width := 0.0
-			space := 0.0
-			for _, bold := range []bool{false, true} {
-				face := w.fonts.face(cfg.UI.UIFontFamily, float64(w.dp(float64(cfg.UI.TabFontSize))), false, bold, false)
-				tw, _ := text.Measure(title, face, 0)
-				sw, _ := text.Measure(" ", face, 0)
-				width, space = max(width, tw), max(space, sw)
+			textWidth, ok := v.tabTextWidths[title]
+			if !ok {
+				// Measure both weights so selecting a tab cannot move its neighbors.
+				width := 0.0
+				space := 0.0
+				for _, bold := range []bool{false, true} {
+					face := w.fonts.face(cfg.UI.UIFontFamily, float64(w.dp(float64(cfg.UI.TabFontSize))), false, bold, false)
+					tw, _ := text.Measure(title, face, 0)
+					sw, _ := text.Measure(" ", face, 0)
+					width, space = max(width, tw), max(space, sw)
+				}
+				textWidth = int(math.Ceil(width + 2*space))
+				v.tabTextWidths[title] = textWidth
 			}
-			tabWidths[i] = min(max(1, available), int(math.Ceil(width+2*space))+2*w.dp(float64(cfg.UI.TabPadding)))
+			tabWidths[i] = min(max(1, available), textWidth+2*w.dp(float64(cfg.UI.TabPadding)))
 			tabOffsets[i+1] = tabOffsets[i] + tabWidths[i] + w.dp(float64(cfg.UI.TabGap))
 		}
 		tabHeight := min(baseHeight, w.dp(float64(cfg.UI.TabHeight)))
@@ -473,11 +486,11 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 		return
 	}
 	applyViewConfig(term.view, cfg)
-	syncTerminalCursor(term, cfg)
+	cursorChanged := syncTerminalCursor(term, cfg)
 	if syncTerminalColors(term) {
 		go c.flushVTResponses(term)
 	}
-	ensureTerminalView(term)
+	viewRefreshed := ensureTerminalView(term)
 	cell := measureNativeCell(w.terminalFaces(c), w.dp(float64(cfg.Terminal.LineHeight)))
 	cw, lh := cell.width, cell.height
 	// Keep the terminal grid centered within the remaining fraction of a cell.
@@ -486,7 +499,12 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 	v.panes[node.PaneID] = nativePane{content, term, node.PaneID, cw, lh}
 	w.updateTerminalMetrics(term, content)
 	w.hit(c, content, hitPane, node.PaneID, "")
-	w.resizeTerminal(c, term, content, cw, lh)
+	resized := w.resizeTerminal(c, term, content, cw, lh)
+	if dst == nil && (cursorChanged || viewRefreshed || resized) {
+		// Maintenance can finish a deferred snapshot refresh without drawing.
+		// Request a frame now, even if the next output has the same content.
+		w.invalidateOutput()
+	}
 	if dst != nil {
 		w.drawTerminal(c, dst, term, content, cw, lh, tab.ActivePane == node.PaneID && ebiten.IsFocused())
 		term.mu.RLock()
@@ -652,11 +670,7 @@ func (w *EbitengineWindow) field(c *WorkspaceClient, dst *ebiten.Image, r image.
 }
 func (w *EbitengineWindow) drawSettings(c *WorkspaceClient, dst *ebiten.Image) {
 	s := &c.settings
-	width, height := 680., 540.
-	if s.group == 6 {
-		width, height = 820, 660
-	}
-	r := w.overlayPanel(c, dst, w.dp(width), w.dp(height), true)
+	r := w.overlayPanel(c, dst, w.dp(820), w.dp(660), true)
 	cfg := c.currentConfig()
 	fg := configColor(cfg.Theme.UIForeground, 0xe6eaea)
 	muted := mixColor(configColor(cfg.Theme.ChromeBackground, 0x171b20), fg, .52)
