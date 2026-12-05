@@ -92,6 +92,12 @@ if [[ ! -f "$template" ]]; then
   echo "error: missing $template" >&2
   exit 1
 fi
+entitlements="$root_dir/assets/macos/entitlements.plist"
+if [[ ! -f "$entitlements" ]]; then
+  echo "error: missing $entitlements" >&2
+  exit 1
+fi
+plutil -lint "$entitlements" >/dev/null
 sed -e "s/__WATER_VERSION__/$version/g"     -e "s/__BUNDLE_ID__/$bundle_id/g"     -e "s/__APP_NAME__/$app_name/g"     -e "s/__EXECUTABLE__/$gui_installed_name/g"     "$template" > "$contents_dir/Info.plist"
 
 plutil -lint "$contents_dir/Info.plist" >/dev/null
@@ -112,13 +118,19 @@ elif [[ "$codesign_required" != "0" && "$codesign_identity" == "-" ]]; then
   echo "error: CODESIGN_REQUIRED is set but CODESIGN_IDENTITY is ad-hoc" >&2
   exit 1
 elif [[ "$codesign_identity" == "-" ]]; then
-  codesign --force --deep --sign - "$app_dir" >/dev/null
+  # Detached server/PTY helpers disclaim LaunchServices ownership, so they must
+  # carry the app bundle identifier and TCC entitlements to match System Settings.
+  codesign --force --sign - "$macos_dir/$updater_installed_name" >/dev/null
+  codesign --force --sign - --identifier "$bundle_id" --entitlements "$entitlements" "$macos_dir/$server_installed_name" >/dev/null
+  codesign --force --sign - --identifier "$bundle_id" --entitlements "$entitlements" "$macos_dir/$supervisor_installed_name" >/dev/null
+  codesign --force --sign - --identifier "$bundle_id" --entitlements "$entitlements" "$macos_dir/$gui_installed_name" >/dev/null
+  codesign --force --sign - --entitlements "$entitlements" "$app_dir" >/dev/null
 else
   codesign --force --options runtime --timestamp --sign "$codesign_identity" "$macos_dir/$updater_installed_name" >/dev/null
-  codesign --force --options runtime --timestamp --sign "$codesign_identity"     "$macos_dir/$server_installed_name" >/dev/null
-  codesign --force --options runtime --timestamp --sign "$codesign_identity"     "$macos_dir/$supervisor_installed_name" >/dev/null
-  codesign --force --options runtime --timestamp --sign "$codesign_identity"     "$macos_dir/$gui_installed_name" >/dev/null
-  codesign --force --options runtime --timestamp --sign "$codesign_identity"     "$app_dir" >/dev/null
+  codesign --force --options runtime --timestamp --identifier "$bundle_id" --entitlements "$entitlements" --sign "$codesign_identity" "$macos_dir/$server_installed_name" >/dev/null
+  codesign --force --options runtime --timestamp --identifier "$bundle_id" --entitlements "$entitlements" --sign "$codesign_identity" "$macos_dir/$supervisor_installed_name" >/dev/null
+  codesign --force --options runtime --timestamp --identifier "$bundle_id" --entitlements "$entitlements" --sign "$codesign_identity" "$macos_dir/$gui_installed_name" >/dev/null
+  codesign --force --options runtime --timestamp --entitlements "$entitlements" --sign "$codesign_identity" "$app_dir" >/dev/null
 fi
 
 if [[ "$codesign_skip" != "1" ]]; then

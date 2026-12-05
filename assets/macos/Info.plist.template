@@ -59,5 +59,43 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to control other applications via AppleEvents.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to use Bluetooth.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access your calendars.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access your calendars.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to use the camera.</string>
+    <key>NSContactsUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access your contacts.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access files in your Desktop folder.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access files in your Documents folder.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access files in your Downloads folder.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access devices on your local network.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access your location.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to use the microphone.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access files on a network volume.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access your Photos library.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access your reminders.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access your reminders.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to access files on a removable volume.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to use speech recognition.</string>
+    <key>NSSystemAdministrationUsageDescription</key>
+    <string>A command running in __APP_NAME__ wants to perform system administration tasks.</string>
 </dict>
 </plist>
