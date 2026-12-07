@@ -15,6 +15,7 @@ type agentRulesEditor struct {
 	message         string
 	previousFocus   int
 	sampling        bool
+	sampledOSCApp   string
 }
 
 // agentRuleConditionPage reserves room for the heading, paging controls,
@@ -122,8 +123,12 @@ func (s *settingsPanel) agentRuleAction(action string) {
 			e.message = err.Error()
 			return
 		}
+		sampledOSCApp := e.sampledOSCApp
 		s.agents.rules = cloneAgentRules(e.rules)
 		s.closeAgentRules()
+		if sampledOSCApp != "" {
+			s.setAgentField("OSCApp", sampledOSCApp)
+		}
 		s.agents.message = "Changes are not saved"
 		return
 	case "add-rule":

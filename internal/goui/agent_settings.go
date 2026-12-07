@@ -12,28 +12,33 @@ import (
 )
 
 type agentPanelResult struct {
-	revision    uint64
-	instance    uuid.UUID
-	config      *goagent.Config
-	diagnostic  *goagent.Diagnostic
-	rulesEditor *agentRulesEditor
-	samplePane  uuid.UUID
-	message     string
-	err         error
+	revision      uint64
+	instance      uuid.UUID
+	config        *goagent.Config
+	diagnostic    *goagent.Diagnostic
+	rulesEditor   *agentRulesEditor
+	sampleProfile bool
+	samplePane    uuid.UUID
+	oscState      string
+	oscApp        string
+	message       string
+	err           error
 }
 type agentPanel struct {
-	revision        uint64
-	instance        uuid.UUID
-	config, initial goagent.Config
-	selected        goagent.Kind
-	loaded, busy    bool
-	result          chan agentPanelResult
-	message         string
-	diagnostic      *goagent.Diagnostic
-	page            int
-	pageSize        int
-	rulesEditor     *agentRulesEditor
-	rules           []goagent.Rule
+	revision           uint64
+	instance           uuid.UUID
+	config, initial    goagent.Config
+	selected           goagent.Kind
+	loaded, busy       bool
+	result             chan agentPanelResult
+	message            string
+	diagnostic         *goagent.Diagnostic
+	diagnosticOSCState string
+	diagnosticOSCApp   string
+	page               int
+	pageSize           int
+	rulesEditor        *agentRulesEditor
+	rules              []goagent.Rule
 }
 
 // agentListPage clamps the list viewport independently of the editor selection.
@@ -105,6 +110,8 @@ func (s *settingsPanel) agentProfile() (goagent.Profile, error) {
 			p.Color = value
 		case "StatusSource":
 			p.StatusSource = value
+		case "OSCApp":
+			p.OSCApp = value
 		case "OSC":
 			if value == "" {
 				p.OSC = goagent.DefaultOSC()
@@ -151,6 +158,26 @@ func (s *settingsPanel) stageAgent() error {
 	}
 	return err
 }
+func (s *settingsPanel) setAgentField(name, value string) {
+	for i := range s.fields {
+		f := &s.fields[i]
+		if f.group == "Agents" && f.name == name {
+			f.editor.SetText(value)
+			return
+		}
+	}
+}
+
+func (s *settingsPanel) agentFieldText(name string) string {
+	for i := range s.fields {
+		f := &s.fields[i]
+		if f.group == "Agents" && f.name == name {
+			return strings.TrimSpace(f.editor.Text())
+		}
+	}
+	return ""
+}
+
 func (s *settingsPanel) agentFields(id goagent.Kind) {
 	fields := s.fields[:0]
 	for _, f := range s.fields {
@@ -183,6 +210,7 @@ func (s *settingsPanel) agentFields(id goagent.Kind) {
 		{"Color", "Color (#RRGGBB or inherit)", p.Color, false, false},
 		{"Rules", "Recognition rules", "", false, false},
 		{"StatusSource", "Status source", p.StatusSource, false, false},
+		{"OSCApp", "OSC 7501 app ID", p.OSCApp, false, false},
 		{"OSC", "OSC states 0,1,2,3,4", strings.Join(p.OSC, ","), false, false},
 		{"PreserveClear", "Keep history on clear", "", true, p.ScrollbackOnClearScreen},
 		{"LongRunSeconds", "Long-run seconds (0 = global)", strconv.Itoa(p.LongRunSeconds), false, false},
@@ -245,6 +273,10 @@ func (c *WorkspaceClient) pollAgentSettings() {
 			c.applyAgentRuleSample(result)
 			return
 		}
+		if result.sampleProfile {
+			c.applyAgentProfileSample(result)
+			return
+		}
 		if result.err != nil {
 			a.message = result.err.Error()
 			return
@@ -262,6 +294,8 @@ func (c *WorkspaceClient) pollAgentSettings() {
 		}
 		if result.diagnostic != nil {
 			a.diagnostic = result.diagnostic
+			a.diagnosticOSCState = result.oscState
+			a.diagnosticOSCApp = result.oscApp
 		}
 		a.message = result.message
 	default:
@@ -348,11 +382,17 @@ func (c *WorkspaceClient) agentSettingsAction(action string) {
 			err := c.session.Dispatch(map[string]any{"type": "agents.configure", "config": cfg, "expected_revision": revision, "expected_instance": instance}, &out)
 			return agentPanelResult{config: &out.Config, revision: out.Revision, instance: out.Instance, message: "Agent settings saved", err: err}
 		})
+	case action == "sample":
+		c.sampleAgentProfile()
 	case action == "test":
 		cfg := goagent.Clone(a.config)
 		c.mu.RLock()
 		pane := c.state.FocusedPane
 		c.mu.RUnlock()
+		var oscState, oscApp string
+		if pane != nil {
+			oscState, oscApp, _ = c.focusedPaneProgramStatus(*pane)
+		}
 		c.agentWork(func() agentPanelResult {
 			var out goagent.Diagnostic
 			err := c.session.Dispatch(map[string]any{"type": "agents.test", "config": cfg, "pane_id": pane}, &out)
@@ -360,16 +400,23 @@ func (c *WorkspaceClient) agentSettingsAction(action string) {
 			if out.Selected != nil {
 				message = "Matched: " + out.Selected.Name
 			}
-			return agentPanelResult{diagnostic: &out, message: message, err: err}
+			return agentPanelResult{diagnostic: &out, oscState: oscState, oscApp: oscApp, message: message, err: err}
 		})
 	}
 }
 
 // A status belongs to the emitting application, not another program in the pane.
-// For built-in agents the app identity is fixed; for a custom profile the
-// kind is a UUID, so the report is also accepted when the normalized app
-// matches the profile's display name (e.g. app=firstrule for "FirstRule Go").
-func agentProgramStatusApp(kind, name, app string) bool {
+// An explicit profile osc_app identity takes precedence and decouples the
+// display name from the OSC 7501 app value. Otherwise built-in agents match
+// their fixed app identity, and custom profiles (UUID kind) fall back to
+// matching the normalized app against the profile's display name.
+func agentProgramStatusApp(kind, name, oscApp, app string) bool {
+	if app == "" {
+		return false
+	}
+	if oscApp != "" {
+		return strings.EqualFold(app, oscApp)
+	}
 	switch goagent.Kind(kind) {
 	case goagent.Pi:
 		return app == "pi"
@@ -380,9 +427,6 @@ func agentProgramStatusApp(kind, name, app string) bool {
 	case goagent.ClaudeCode:
 		return app == "claude" || app == "claude-code"
 	default:
-		if app == "" {
-			return false
-		}
 		if app == kind {
 			return true
 		}

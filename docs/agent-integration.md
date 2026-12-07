@@ -44,17 +44,24 @@ page has no raw JSON editor. Saving uses standard JSON serialization, preserving
 quotes, backslashes and literal text. Rule values are compared as data and are
 never evaluated as shell commands.
 
-**Fill from current pane** samples the foreground process in the focused
-terminal on this connection. It replaces the selected rule, or creates the
-first rule when none exists; other rules remain unchanged. The executable name
-becomes an `executable` / `exact` condition, and each sampled argument after
-argv[0] becomes an `argument` / `exact` condition. All programs use the same
-mapping, without interpreter-specific inference. PID and start time are not
-recognition conditions. Review the filled conditions and remove parameters
-that should not constrain future runs before applying. The existing limits
-are eight conditions per rule and 512 bytes per value; samples exceeding those
-limits report an error and preserve the draft. Sampling is asynchronous, and
-results from a canceled popup or a changed focused pane are ignored.
+**Fill from current pane** is available both on the main Agent Settings page
+(next to **Test recognition**) and inside **Edit recognition rules…**. It
+samples the foreground process in the focused terminal on this connection and
+reads any OSC 7501 `app` identity already reported by that terminal's client
+emulator. Direct executables produce an `executable` / `exact` condition so
+transient CLI flags do not break future runs; generic runtimes and launchers
+(such as `node`, `python`/`python3`, `bun`, `deno`, `env`, `uv`, `npx`, `java`,
+or shells) skip leading flags and also include the identifying script path,
+`-m` module, `-jar` target, or launcher subcommand. PID and start time are not
+recognition conditions. On the main Agent Settings page, sampling updates the
+first rule (or creates one), fills **OSC 7501 app ID** when an OSC 7501 `app`
+was observed, and replaces an empty or default `"My Agent"` display name with
+the executable basename without overwriting a customized name. Inside the rules
+modal, it replaces only the selected rule (or creates the first rule) and
+propagates any sampled OSC 7501 `app` to the profile draft only when **Apply
+rules** is clicked; canceling the modal discards both. Review the filled fields
+before saving. Sampling is asynchronous, and results from a canceled popup or a
+changed focused pane are ignored.
 
 Any matching rule selects the profile; every condition in a rule's `all` array
 must match. Example for a Node-based Agent:
@@ -89,8 +96,9 @@ do not assume identical argument fidelity across platforms.
 Higher numeric priority wins when several enabled profiles match. Equal
 priorities use the stable profile ID as the tie breaker. **Test recognition**
 uses the focused terminal and the current unsaved draft, showing sampled PID,
-command and arguments, all matching profiles and the selected rule. Testing
-does not save the draft or change runtime classification.
+command and arguments, any observed OSC 7501 `app` / `state`, all matching
+profiles and the selected rule. Testing does not save the draft or change
+runtime classification.
 
 ## Status reports
 
@@ -106,13 +114,13 @@ warning; it does not establish that approval is required.
 
 Builtin profiles default to `osc`: without a report the state is Unknown, rather than inferring work from process existence. Explicit saved status-source overrides remain in effect.
 
-Water supports OSC 7501 root program status and answers its `?` capability query before the following Device Attributes response. Reports map `idle` → Idle, `working` → Running, `blocked` → Paused, `done` → Completed and `error` → Error. The app identity must match the recognized Agent; these reports take priority over OSC 9;4. Clear and terminal reset withdraw the report. A foreground-run change invalidates prior status. Replay restores metadata without sending query replies. Messages are bounded and not displayed; job records are unsupported.
+Water supports OSC 7501 root program status and answers its `?` capability query before the following Device Attributes response. Reports map `idle` → Idle, `working` → Running, `blocked` → Paused, `done` → Completed and `error` → Error. The app identity must match the recognized Agent; these reports take priority over OSC 9;4. Profiles accept an optional **OSC 7501 app ID** (`osc_app`, 1–32 bytes of `[A-Za-z0-9_.+-]`) that decouples the profile's display name from the reported `app` identity (matched case-insensitively). When `osc_app` is empty, builtin profiles match their fixed app identities and custom profiles fall back to matching the normalized `app` against the profile's display name. Clear and terminal reset withdraw the report. A foreground-run change invalidates prior status. Replay restores metadata without sending query replies. Messages are bounded and not displayed; job records are unsupported.
 
 Reading OSC / progress state takes the terminal parse lock. When that lock is already held (for example while scrolling), the sidebar reuses the terminal's last OSC-derived status instead of falling back to Unknown. Without that cache, a brief Unknown → Completed churn would look like a new completion and re-fire Agent notifications.
 
 OSC 9;4 is progress metadata: 0 clears progress, 1 is determinate progress, 2 error, 3 indeterminate, and 4 paused. State 0 does not prove successful completion; state 4 does not prove permission approval. Water retains the latest report until updated or cleared.
 
-Verified installed-version behavior: Claude Code 2.1.285 emits progress 3 during work and clears when resting, gated by its supported-terminal detection and `terminalProgressBarEnabled`. Codex 0.162.1 and OpenCode 1.18.34 do not emit built-in structured progress/lifecycle reports; their textual notifications are not parsed as state. Pi 1.2.0 supports negotiated OSC 7501 and separately optional OSC 9;4 (`terminal.showTerminalProgress`). Newer upstream versions may differ; do not infer installed behavior from upstream HEAD. Water does not install hooks or spoof another terminal identity.
+Verified installed-version behavior: Claude Code 2.1.285 emits progress 3 during work and clears when resting, gated by its supported-terminal detection and `terminalProgressBarEnabled`. Codex 0.162.1 and OpenCode 1.18.34 do not emit built-in structured progress/lifecycle reports; their textual notifications are not parsed as state. Pi 1.2.0 supports negotiated OSC 7501 and separately optional OSC 9;4 (`terminal.showTerminalProgress`). Antigravity CLI (`agy` 1.5.25) supports negotiated OSC 7501 with `app=antigravity`. Newer upstream versions may differ; do not infer installed behavior from upstream HEAD. Water does not install hooks or spoof another terminal identity.
 
 **OSC states 0,1,2,3,4** contains five comma-separated presentation states. The
 default is `Idle,Running,Error,Running,Paused`. Supported values are `Idle`,

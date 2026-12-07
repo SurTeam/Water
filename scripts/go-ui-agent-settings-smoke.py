@@ -20,7 +20,7 @@ def click(test, label):
         state = snapshot(test)
         if any(h.get("label") == label for h in state["automation_hits"]):
             return state
-        order = ["Name", "Enabled", "Priority", "Color", "Rules", "StatusSource", "OSC", "PreserveClear", "LongRunSeconds"]
+        order = ["Name", "Enabled", "Priority", "Color", "Rules", "StatusSource", "OSCApp", "OSC", "PreserveClear", "LongRunSeconds"]
         def field_name(value):
             if value == "agent:edit-rules":
                 return "Rules"
@@ -113,7 +113,7 @@ with WaterGUI("water-agent-settings.", config={"startup": {"window_columns": 100
     click(test, "agent:edit-rules")
     click(test, "agent-rules:sample")
     sampled = test.wait(lambda: (lambda e: e if not e["sampling"] and e["rules"][0]["all"][0]["value"] == "sleep" else None)(snapshot(test)["agent_rules_editor"]), "current-pane autofill")
-    expected = [{"all": [{"field": "executable", "op": "exact", "value": "sleep"}, {"field": "argument", "op": "exact", "value": "30"}]}]
+    expected = [{"all": [{"field": "executable", "op": "exact", "value": "sleep"}]}]
     assert sampled["rules"] == expected, sampled
     assert snapshot(test)["agent_settings"]["rules"] == generated, "sample applied before confirmation"
     click(test, "agent-rules:cancel")
@@ -128,8 +128,7 @@ with WaterGUI("water-agent-settings.", config={"startup": {"window_columns": 100
     test.ctl("pane", "input", "--pane", pane, "--text", "\x03")
     test.wait(lambda: not agents(test), "owned sleep interrupted")
     click(test, "agent:edit-rules")
-    click(test, "agent-rules:condition:1")
-    click(test, "agent-rules:remove-condition")
+    click(test, "field:AgentRules.Value")
     test.ctl("ui", "key", "cmd-a")
     test.ctl("ui", "key", "text:water-fixture-agent")
     test.ctl("ui", "screenshot", "--output", str(test.directory / "rules-editor.png"))

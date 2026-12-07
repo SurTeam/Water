@@ -164,25 +164,39 @@ func TestAgentOSCMappingAndSource(t *testing.T) {
 
 func TestAgentProgramStatusAppCustomProfileName(t *testing.T) {
 	// Built-in agents match on their fixed app identity, not the profile name.
-	if !agentProgramStatusApp("pi", "Pi Coding Agent", "pi") {
+	if !agentProgramStatusApp("pi", "Pi Coding Agent", "", "pi") {
 		t.Fatal("builtin pi app match lost")
 	}
-	if agentProgramStatusApp("pi", "Pi Coding Agent", "firstrule") {
+	if agentProgramStatusApp("pi", "Pi Coding Agent", "", "firstrule") {
 		t.Fatal("builtin pi accepted foreign app")
 	}
-	// A custom profile has a UUID kind; the report must still be accepted when
-	// the normalized app matches the profile's display name.
-	profileID := "dca47dd0-98de-4d59-ad40-bb6c498fc4a0"
-	if !agentProgramStatusApp(profileID, "FirstRule Go", "firstrule") {
+	// An explicit osc_app decouples the display name from the OSC 7501 app ID.
+	profileID := "7d9854b7-5dc1-4423-971f-6d1c6031c103"
+	if !agentProgramStatusApp(profileID, "Agy", "antigravity", "antigravity") {
+		t.Fatal("explicit osc_app did not match")
+	}
+	if !agentProgramStatusApp(profileID, "Agy", "Antigravity", "antigravity") {
+		t.Fatal("explicit osc_app should match case-insensitively")
+	}
+	if agentProgramStatusApp(profileID, "Agy", "antigravity", "other") {
+		t.Fatal("explicit osc_app accepted unrelated app")
+	}
+	if agentProgramStatusApp(profileID, "Agy", "", "antigravity") {
+		t.Fatal("unrelated display name without osc_app should not match")
+	}
+	// A custom profile has a UUID kind; without osc_app the report is still
+	// accepted when the normalized app matches the profile's display name.
+	firstRuleID := "dca47dd0-98de-4d59-ad40-bb6c498fc4a0"
+	if !agentProgramStatusApp(firstRuleID, "FirstRule Go", "", "firstrule") {
 		t.Fatal("custom profile name did not accept app=firstrule")
 	}
-	if agentProgramStatusApp(profileID, "FirstRule Go", "other-app") {
+	if agentProgramStatusApp(firstRuleID, "FirstRule Go", "", "other-app") {
 		t.Fatal("custom profile accepted unrelated app")
 	}
-	if agentProgramStatusApp(profileID, "", "firstrule") {
+	if agentProgramStatusApp(firstRuleID, "", "", "firstrule") {
 		t.Fatal("unnamed custom profile accepted app")
 	}
-	if !agentProgramStatusApp("firstrule", "FirstRule Go", "firstrule") {
+	if !agentProgramStatusApp("firstrule", "FirstRule Go", "", "firstrule") {
 		t.Fatal("custom profile kind match lost")
 	}
 }
@@ -240,6 +254,31 @@ func TestSidebarCustomProfileAdoptsFirstRuleStatus(t *testing.T) {
 	emu.Write([]byte("\x1b]7501;state=done:app=firstrule\x1b\\"))
 	if c.sidebarAgents(state)[0].status != "Completed" {
 		t.Fatalf("custom profile did not adopt done report: %s", c.sidebarAgents(state)[0].status)
+	}
+}
+
+func TestSidebarCustomProfileExplicitOSCAppDecouplesDisplayName(t *testing.T) {
+	c := NewWorkspaceClientWithConnection(nil, nil, goconfig.Default(), "")
+	id := uuid.New()
+	emu := govt.New(80, 24, 10)
+	defer emu.Close()
+	c.terminals[id] = &terminalClient{id: id, emu: emu}
+	profile := goagent.Profile{
+		ID:           "7d9854b7-5dc1-4423-971f-6d1c6031c103",
+		Name:         "Agy",
+		Enabled:      true,
+		StatusSource: "osc",
+		OSCApp:       "antigravity",
+	}
+	raw := map[string]any{"kind": profile.ID, "label": profile.Name, "terminal_id": id, "status": "running", "profile": &profile}
+	state := gomodel.StateDump{Agents: []any{raw}}
+	emu.Write([]byte("\x1b]7501;state=working:app=antigravity\x1b\\"))
+	if got := c.sidebarAgents(state)[0].status; got != "Running" {
+		t.Fatalf("explicit osc_app ignored working report: %s", got)
+	}
+	emu.Write([]byte("\x1b]7501;state=done:app=antigravity\x1b\\"))
+	if got := c.sidebarAgents(state)[0].status; got != "Completed" {
+		t.Fatalf("explicit osc_app ignored done report: %s", got)
 	}
 }
 

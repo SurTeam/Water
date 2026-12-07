@@ -33,6 +33,8 @@ type Profile struct {
 	Rules                   []Rule `json:"rules"`
 	ScrollbackOnClearScreen bool   `json:"scrollback_on_clear_screen"`
 	StatusSource            string `json:"status_source"`
+	// Optional explicit OSC 7501 app identity (decoupled from display Name).
+	OSCApp string `json:"osc_app,omitempty"`
 	// Empty mappings use the standard OSC 9;4 interpretation.
 	OSC            []string `json:"osc"`
 	Interrupt      string   `json:"interrupt"`
@@ -48,6 +50,7 @@ type Override struct {
 	Rules                   *[]Rule   `json:"rules,omitempty"`
 	ScrollbackOnClearScreen *bool     `json:"scrollback_on_clear_screen,omitempty"`
 	StatusSource            *string   `json:"status_source,omitempty"`
+	OSCApp                  *string   `json:"osc_app,omitempty"`
 	OSC                     *[]string `json:"osc,omitempty"`
 	Interrupt               *string   `json:"interrupt,omitempty"`
 	Exit                    *string   `json:"exit,omitempty"`
@@ -145,6 +148,9 @@ func Profiles(c Config) []Profile {
 			if o.StatusSource != nil {
 				p.StatusSource = *o.StatusSource
 			}
+			if o.OSCApp != nil {
+				p.OSCApp = *o.OSCApp
+			}
 			if o.OSC != nil {
 				p.OSC = *o.OSC
 			}
@@ -190,6 +196,9 @@ func (c *Config) Put(p Profile) {
 	o := Override{ID: p.ID}
 	if p.StatusSource != base.StatusSource {
 		o.StatusSource = &p.StatusSource
+	}
+	if p.OSCApp != base.OSCApp {
+		o.OSCApp = &p.OSCApp
 	}
 	if p.Name != base.Name {
 		o.Name = &p.Name
@@ -310,6 +319,16 @@ func Validate(p Profile) error {
 	}
 	if p.StatusSource != "" && p.StatusSource != "auto" && p.StatusSource != "osc" && p.StatusSource != "process" {
 		return fmt.Errorf("status source must be auto, osc or process")
+	}
+	if p.OSCApp != "" {
+		if len(p.OSCApp) > 32 {
+			return fmt.Errorf("OSC 7501 app ID must be at most 32 bytes")
+		}
+		for _, c := range []byte(p.OSCApp) {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_.+-", rune(c))) {
+				return fmt.Errorf("OSC 7501 app ID must use letters, digits, _, ., +, or -")
+			}
+		}
 	}
 	if len(p.OSC) != 0 && len(p.OSC) != 5 {
 		return fmt.Errorf("OSC mapping must have five states")

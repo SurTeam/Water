@@ -96,10 +96,12 @@ func (c *WorkspaceClient) sidebarAgents(state gomodel.StateDump) []nativeAgent {
 				oscStatus = agentMappedStatus(a.profile, state)
 			}
 			profileName := ""
+			profileOSCApp := ""
 			if a.profile != nil {
 				profileName = a.profile.Name
+				profileOSCApp = a.profile.OSCApp
 			}
-			if state, app, reported := term.emu.ProgramStatus(); reported && useOSC && agentProgramStatusApp(a.kind, profileName, app) {
+			if state, app, reported := term.emu.ProgramStatus(); reported && useOSC && agentProgramStatusApp(a.kind, profileName, profileOSCApp, app) {
 				oscStatus = agentProgramStatus(state)
 			}
 		}

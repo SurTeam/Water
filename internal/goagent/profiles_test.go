@@ -65,7 +65,7 @@ func TestProfilesRejectInvalidDefinitions(t *testing.T) {
 	base := Builtins()[0]
 	base.ID = Kind(uuid.NewString())
 	for _, mutate := range []func(*Profile){
-		func(p *Profile) { p.ID = "my-agent" }, func(p *Profile) { p.Name = "" }, func(p *Profile) { p.Color = "#zzzzzz" }, func(p *Profile) { p.Interrupt = "script" }, func(p *Profile) { p.Exit = "kill-shell" }, func(p *Profile) { p.OSC = []string{"Waiting"} }, func(p *Profile) { p.Rules = []Rule{{}} }, func(p *Profile) { p.Rules = []Rule{{All: []Condition{{"path", "glob", "["}}}} },
+		func(p *Profile) { p.ID = "my-agent" }, func(p *Profile) { p.Name = "" }, func(p *Profile) { p.Color = "#zzzzzz" }, func(p *Profile) { p.OSCApp = "bad app" }, func(p *Profile) { p.OSCApp = "bad:app" }, func(p *Profile) { p.OSCApp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, func(p *Profile) { p.Interrupt = "script" }, func(p *Profile) { p.Exit = "kill-shell" }, func(p *Profile) { p.OSC = []string{"Waiting"} }, func(p *Profile) { p.Rules = []Rule{{}} }, func(p *Profile) { p.Rules = []Rule{{All: []Condition{{"path", "glob", "["}}}} },
 	} {
 		p := base
 		mutate(&p)
@@ -89,6 +89,22 @@ func TestParseConfigRejectsUnrelatedOrMisspelledFiles(t *testing.T) {
 	}
 	if _, err := ParseConfig([]byte(`{"overrides":[],"custom":[]}`)); err != nil {
 		t.Fatal(err)
+	}
+	parsed, err := ParseConfig([]byte(`{"overrides":[{"id":"codex","osc_app":"my-codex"}],"custom":[{"id":"7d9854b7-5dc1-4423-971f-6d1c6031c103","name":"Agy","enabled":true,"osc_app":"antigravity","status_source":"osc","interrupt":"ctrl-c","exit":"sigterm","rules":[{"all":[{"field":"executable","op":"exact","value":"agy"}]}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCodex, foundAgy := false, false
+	for _, p := range Profiles(parsed) {
+		if p.ID == Codex && p.OSCApp == "my-codex" {
+			foundCodex = true
+		}
+		if p.Name == "Agy" && p.OSCApp == "antigravity" {
+			foundAgy = true
+		}
+	}
+	if !foundCodex || !foundAgy {
+		t.Fatalf("osc_app did not round-trip: %#v", Profiles(parsed))
 	}
 }
 

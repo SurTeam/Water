@@ -113,6 +113,7 @@ func (w *EbitengineWindow) drawAgentSettings(c *WorkspaceClient, dst *ebiten.Ima
 	w.label(dst, c, image.Rect(editorLeft, y, right, y+w.dp(20)), c.tr("When several Agents match, the higher recognition priority wins."), 9, muted, false)
 	y += w.dp(22)
 	button(editorLeft, y, w.dp(120), "Test recognition", "test", false)
+	button(editorLeft+w.dp(128), y, w.dp(170), "Fill from current pane", "sample", false)
 	message := a.message
 	if s.confirmDiscard {
 		message = s.message
@@ -120,6 +121,11 @@ func (w *EbitengineWindow) drawAgentSettings(c *WorkspaceClient, dst *ebiten.Ima
 	if a.diagnostic != nil {
 		d := a.diagnostic
 		details := fmt.Sprintf("PID %d · %s · %s", d.Process.PID, d.Process.Name, strings.Join(d.Process.Args, " "))
+		if a.diagnosticOSCApp != "" {
+			details += fmt.Sprintf(" · OSC 7501 app=%s (%s)", a.diagnosticOSCApp, a.diagnosticOSCState)
+		} else if a.diagnosticOSCState != "" {
+			details += fmt.Sprintf(" · OSC 7501 state=%s", a.diagnosticOSCState)
+		}
 		w.label(dst, c, image.Rect(editorLeft, y+w.dp(34), right, y+w.dp(54)), details, 9, muted, false)
 		var matches []string
 		for _, m := range d.Matches {
