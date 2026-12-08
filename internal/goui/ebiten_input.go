@@ -500,6 +500,14 @@ func (w *EbitengineWindow) reportPointer(c *WorkspaceClient, p image.Point, acti
 	}
 	for _, pane := range w.view(c).panes {
 		if p.In(pane.rect) {
+			if action == govt.MouseMove && button == govt.MouseNone && pane.term != nil {
+				pane.term.mu.RLock()
+				tracking := pane.term.snapshot.MouseTracking
+				pane.term.mu.RUnlock()
+				if tracking != "any" {
+					return
+				}
+			}
 			w.terminalMouse(pane, p, action, button)
 			return
 		}
@@ -525,6 +533,13 @@ func nativeHoverChanged(regions []automationHit, previous, current image.Point) 
 }
 
 func (w *EbitengineWindow) updateCursor(c *WorkspaceClient) {
+	if w.cursorValid && w.mouse == w.cursorMouse && w.size == w.cursorSize && w.layoutRevision == w.cursorLayoutRevision {
+		return
+	}
+	w.cursorValid = true
+	w.cursorMouse = w.mouse
+	w.cursorSize = w.size
+	w.cursorLayoutRevision = w.layoutRevision
 	c.layoutMu.Lock()
 	defer c.layoutMu.Unlock()
 	shape := ebiten.CursorShapeDefault
@@ -1328,6 +1343,9 @@ func editNativeEditor(editor *widget.Editor, spec string) bool {
 }
 
 func (w *EbitengineWindow) nativeKeys(c *WorkspaceClient) {
+	if len(w.pressedKeys) == 0 {
+		return
+	}
 	mods := ""
 	if ebiten.IsKeyPressed(ebiten.KeyControl) {
 		mods += "ctrl-"
@@ -1455,7 +1473,7 @@ func nativeKeyName(k ebiten.Key, mods string) (string, bool) {
 func (w *EbitengineWindow) initComposer() {
 	w.composer.OnNewSession = func() *textinput.SessionOptions {
 		c := w.active()
-		if c == nil || !ebiten.IsFocused() || w.updateVisible {
+		if c == nil || !w.isFocused() || w.updateVisible {
 			return nil
 		}
 		c.layoutMu.Lock()
@@ -1561,20 +1579,22 @@ func (w *EbitengineWindow) updateComposer(c *WorkspaceClient) (bool, error) {
 		return false, nil
 	}
 	c.layoutMu.Lock()
-	target := fmt.Sprintf("%p:%s", c, c.frameActiveTerminal)
+	target := inputTargetID{client: c, kind: 0, id: c.frameActiveTerminal}
 	if w.view(c).rename != nil {
-		target = fmt.Sprintf("%p:rename:%s", c, w.view(c).rename.id)
+		target = inputTargetID{client: c, kind: 1, id: w.view(c).rename.id}
 	} else if c.settings.visible {
-		target = fmt.Sprintf("%p:settings:%d", c, c.settings.focus)
+		target = inputTargetID{client: c, kind: 2, focus: c.settings.focus}
 	} else if w.view(c).remoteFocused {
-		target = fmt.Sprintf("%p:remote", c)
+		target = inputTargetID{client: c, kind: 3}
 	}
 	c.layoutMu.Unlock()
-	if target != w.inputTarget || !ebiten.IsFocused() {
+	focused := w.isFocused()
+	if !w.inputTargetSet || target != w.inputTargetKey || !focused {
 		w.composer.Cancel()
-		w.inputTarget = target
+		w.inputTargetKey = target
+		w.inputTargetSet = true
 	}
-	if !ebiten.IsFocused() {
+	if !focused {
 		return false, nil
 	}
 	// The platform text session is edge-triggered. Cancelling it because the
@@ -1590,9 +1610,9 @@ func (w *EbitengineWindow) updateComposer(c *WorkspaceClient) (bool, error) {
 		return false, err
 	}
 	if !handled {
-		chars := ebiten.AppendInputChars(nil)
-		if len(chars) > 0 && !ebiten.IsKeyPressed(ebiten.KeyMeta) && !ebiten.IsKeyPressed(ebiten.KeyControl) {
-			w.key(c, "text:"+string(chars))
+		w.inputChars = ebiten.AppendInputChars(w.inputChars[:0])
+		if len(w.inputChars) > 0 && !ebiten.IsKeyPressed(ebiten.KeyMeta) && !ebiten.IsKeyPressed(ebiten.KeyControl) {
+			w.key(c, "text:"+string(w.inputChars))
 			handled = true
 		}
 	}

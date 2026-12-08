@@ -52,7 +52,7 @@ type foregroundCommand struct {
 // longer hold its height, for example after a drag from an external display
 // onto the built-in display. Width and horizontal position stay as they are.
 func (w *EbitengineWindow) maybeFitWindowHeight() {
-	if ebiten.IsFullscreen() || ebiten.IsWindowMinimized() {
+	if w.isFullscreen() || w.isMinimized() {
 		return
 	}
 	x, y := ebiten.WindowPosition()
@@ -64,6 +64,79 @@ func (w *EbitengineWindow) maybeFitWindowHeight() {
 	w.fitWindowSeen = true
 	w.fitWindowX, w.fitWindowY, w.fitWindowW, w.fitWindowH, w.fitMonitor = x, y, width, height, monitor
 	fitWindowHeightToScreen()
+}
+
+// notificationStateFingerprint hashes connection count, connection status and
+// state revisions without allocations so idle and pointer-only frames skip
+// scanning agents and shell foreground commands until state changes or 1s passes.
+func (w *EbitengineWindow) notificationStateFingerprint() uint64 {
+	const offset64 = 14695981039346656037
+	const prime64 = 1099511628211
+	h := uint64(offset64)
+	mix := func(v uint64) {
+		h ^= v
+		h *= prime64
+	}
+	w.multi.mu.RLock()
+	mix(uint64(len(w.multi.order)))
+	for _, id := range w.multi.order {
+		conn := w.multi.connections[id]
+		if conn == nil {
+			continue
+		}
+		for i := 0; i < len(id); i++ {
+			mix(uint64(id[i]))
+		}
+		for i := 0; i < len(conn.entry.Status); i++ {
+			mix(uint64(conn.entry.Status[i]))
+		}
+		if conn.view != nil {
+			conn.view.mu.RLock()
+			rev := conn.view.state.StateRevision
+			conn.view.mu.RUnlock()
+			mix(rev)
+		}
+	}
+	w.multi.mu.RUnlock()
+	return h
+}
+
+func (w *EbitengineWindow) syncLiveViews(active *WorkspaceClient, focused bool) {
+	w.multi.mu.RLock()
+	if len(w.views) == 1 && len(w.multi.connections) == 1 {
+		var only *WorkspaceClient
+		for _, conn := range w.multi.connections {
+			only = conn.view
+		}
+		w.multi.mu.RUnlock()
+		for view := range w.views {
+			if view != only {
+				delete(w.views, view)
+				continue
+			}
+			view.updateWindowFocus(focused && view == active)
+		}
+		return
+	}
+	var live []*WorkspaceClient
+	for _, conn := range w.multi.connections {
+		live = append(live, conn.view)
+	}
+	w.multi.mu.RUnlock()
+	for view := range w.views {
+		found := false
+		for _, candidate := range live {
+			if candidate == view {
+				found = true
+				break
+			}
+		}
+		if !found {
+			delete(w.views, view)
+			continue
+		}
+		view.updateWindowFocus(focused && view == active)
+	}
 }
 
 func (w *EbitengineWindow) processNotifications(c *WorkspaceClient) {

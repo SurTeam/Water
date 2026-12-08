@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise macOS application switching while an isolated Go terminal produces output."""
 
-from water_test import hold_gui_lock, water_processes
+from water_test import hold_gui_lock, stop_owned_supervisor, water_processes
 
 import argparse
 import hashlib
@@ -24,7 +24,7 @@ class OwnershipError(RuntimeError):
     """A verified ownership boundary prevents server/window shutdown."""
 
 
-def cleanup_background(directory, socket, gui, server_pid, server_instance, existing_water, ctl, owned_server):
+def cleanup_background(directory, socket, gui, server_pid, server_instance, existing_water, ctl, owned_server, supervisor_socket=None):
     errors = []
     refused = False
     try:
@@ -49,17 +49,19 @@ def cleanup_background(directory, socket, gui, server_pid, server_instance, exis
             except subprocess.TimeoutExpired:
                 gui.kill()
                 gui.wait(timeout=5)
+    supervisor_stopped = stop_owned_supervisor(supervisor_socket)
     deadline = time.monotonic() + 5
     current = water_processes()
     while server_pid in current and time.monotonic() < deadline:
         time.sleep(.025)
         current = water_processes()
     cleanup = {"cleanup_refused": refused, "gui_exited": gui is None or gui.poll() is not None,
-               "server_exited": server_pid not in current, "socket_removed": not Path(socket).exists(),
+               "server_exited": server_pid not in current, "pty_supervisor_stopped": supervisor_stopped,
+               "socket_removed": not Path(socket).exists(),
                "existing_water_preserved": all(current.get(pid) == command for pid, command in existing_water.items()),
                "errors": errors}
     passed = not errors and all(cleanup[key] for key in
-        ("gui_exited", "server_exited", "socket_removed", "existing_water_preserved"))
+        ("gui_exited", "server_exited", "pty_supervisor_stopped", "socket_removed", "existing_water_preserved"))
     (directory / "cleanup.json").write_text(json.dumps(cleanup, indent=2))
     print(f"{'PASS' if passed else 'FAIL'} owned background cleanup; artifacts: {directory}", flush=True)
     if not passed:
@@ -206,6 +208,7 @@ def main():
     water = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water"))
     directory = Path(tempfile.mkdtemp(prefix="water-background.", dir="/tmp"))
     socket = str(directory / "water.sock")
+    supervisor_socket = str(directory / "pty-supervisor.sock")
     config = directory / "config.json"
     shell = next((p for p in ("/opt/homebrew/bin/zsh", "/bin/zsh") if Path(p).is_file()), None)
     if shell is None:
@@ -241,7 +244,9 @@ def main():
             "CFBundlePackageType": "APPL", "NSHighResolutionCapable": True,
         }))
         water = str(executables / "water-dev")
-    environment = dict(os.environ, WATER_CONTROL_SOCKET=socket, WATER_CONFIG=str(config))
+    environment = dict(os.environ, WATER_CONTROL_SOCKET=socket,
+                       WATER_PTY_SUPERVISOR_SOCKET=supervisor_socket,
+                       WATER_CONFIG=str(config))
     environment.pop("WATER_SOCKET", None)
     environment.pop("WATER_GO_DAEMON_CHILD", None)
     environment["WATER_TEST_INSTANCE"] = directory.name
@@ -399,7 +404,7 @@ def main():
         finally:
             finish_background(directory, records, samplers,
                 lambda: cleanup_background(directory, socket, gui, server_pid, server_instance,
-                                           existing_water, ctl, owned_server),
+                                           existing_water, ctl, owned_server, supervisor_socket),
                 primary_error=sys.exc_info()[1])
 
 

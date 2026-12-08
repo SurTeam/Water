@@ -56,7 +56,24 @@ class GUILifetimeLock:
 def hold_gui_lock():
     """Legacy launchers hold the shared lock until their process exits."""
     lock = GUILifetimeLock().acquire()
-    atexit.register(lock.release)
+    # Legacy scripts inherit os.environ without explicitly managing a PTY
+    # supervisor socket. Give the process an isolated supervisor socket and
+    # stop it on exit (before releasing the GUI lock) so no --pty-supervisor
+    # outlives the test.
+    if not os.environ.get("WATER_PTY_SUPERVISOR_SOCKET"):
+        sup_dir = Path(tempfile.mkdtemp(prefix="water-pty-lock.", dir="/tmp"))
+        sup_socket = str(sup_dir / "pty-supervisor.sock")
+        os.environ["WATER_PTY_SUPERVISOR_SOCKET"] = sup_socket
+        def _cleanup_supervisor():
+            try:
+                stop_owned_supervisor(sup_socket)
+            finally:
+                shutil.rmtree(sup_dir, ignore_errors=True)
+        # atexit runs LIFO: stop supervisor before releasing the GUI lock.
+        atexit.register(lock.release)
+        atexit.register(_cleanup_supervisor)
+    else:
+        atexit.register(lock.release)
     # Give legacy launchers' finally blocks a chance to close detached servers.
     if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
         signal.signal(signal.SIGTERM, WaterGUI.interrupted)
@@ -85,6 +102,109 @@ def water_processes():
     arguments = inventory("args")
     return {pid: arguments[pid] for pid, executable in commands.items()
             if Path(executable).name in names and pid in arguments}
+
+
+def stop_owned_supervisor(supervisor_socket):
+    """Stop only the PTY supervisor bound to this test's isolated socket.
+
+    The supervisor outlives its server by design, so every test/diagnostic
+    instance must set WATER_PTY_SUPERVISOR_SOCKET and stop it during cleanup.
+    """
+    if not supervisor_socket:
+        return True
+    socket = str(supervisor_socket)
+    stopped = True
+    for pid, command in water_processes().items():
+        if "--pty-supervisor" in command and socket in command:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                continue
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and pid in water_processes():
+                time.sleep(.025)
+            if pid in water_processes():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and pid in water_processes():
+                    time.sleep(.025)
+                if pid in water_processes():
+                    stopped = False
+    for leftover in Path(socket).parent.glob(Path(socket).name + "*"):
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
+    return stopped
+
+
+def cleanup_owned_gui(water_bin, control_socket, config_path, gui=None,
+                      supervisor_socket=None, env=None, existing_water=None):
+    """Shut down an owned test/diagnostic GUI, its standalone server, and its PTY supervisor.
+
+    Never touches pre-existing Water processes or servers outside control_socket/config_path.
+    """
+    control_socket = str(control_socket)
+    config_path = str(config_path)
+    existing = dict(existing_water or {})
+    owned_server_pids = set()
+    refused = False
+    try:
+        if Path(control_socket).exists():
+            info_res = subprocess.run(
+                [str(water_bin), "ctl", "--socket", control_socket, "server", "info"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            if info_res.returncode == 0 and info_res.stdout.strip():
+                info = json.loads(info_res.stdout)
+                pid = info.get("server_pid")
+                if info.get("socket_path") != control_socket or pid in existing:
+                    refused = True
+                elif pid is not None:
+                    cmd = water_processes().get(pid, "")
+                    if (gui is None or pid != gui.pid) and not (control_socket in cmd and config_path in cmd):
+                        refused = True
+                    else:
+                        owned_server_pids.add(pid)
+            if not refused:
+                subprocess.run(
+                    [str(water_bin), "ctl", "--socket", control_socket, "server", "shutdown"],
+                    env=env, capture_output=True, text=True, timeout=5,
+                )
+    except Exception:
+        pass
+    # Also track any server process explicitly launched with this test's exact socket & config.
+    if not refused:
+        for pid, cmd in water_processes().items():
+            if pid not in existing and control_socket in cmd and config_path in cmd and "--control-socket" in cmd:
+                owned_server_pids.add(pid)
+    if gui is not None and gui.poll() is None:
+        gui.terminate()
+        try:
+            gui.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            gui.kill()
+            gui.wait(timeout=5)
+    supervisor_stopped = stop_owned_supervisor(supervisor_socket)
+    if owned_server_pids:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            current = water_processes()
+            if not any(pid in current for pid in owned_server_pids):
+                break
+            time.sleep(.025)
+    current = water_processes()
+    return {
+        "cleanup_refused": refused,
+        "gui_exited": gui is None or gui.poll() is not None,
+        "owned_servers_exited": not any(pid in current for pid in owned_server_pids),
+        "pty_supervisor_stopped": supervisor_stopped,
+        "socket_removed": not Path(control_socket).exists(),
+        "existing_water_preserved": all(current.get(pid) == cmd for pid, cmd in existing.items()),
+    }
 
 
 class WaterGUI:
@@ -284,37 +404,8 @@ class WaterGUI:
         self.save("ownership.json", self.ownership)
 
     def stop_supervisor(self):
-        """Stop the PTY supervisor this instance started.
-
-        The supervisor outlives its server by design, so a test that leaves it
-        running would leak a long-lived process into later runs. Only the socket
-        this instance owns is touched.
-        """
-        socket = getattr(self, "supervisor_socket", None)
-        if not socket:
-            return True
-        stopped = True
-        for pid, command in water_processes().items():
-            if f"--pty-supervisor" in command and socket in command:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    continue
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and pid in water_processes():
-                    time.sleep(.025)
-                if pid in water_processes():
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-                    stopped = False
-        for leftover in Path(socket).parent.glob(Path(socket).name + "*"):
-            try:
-                leftover.unlink()
-            except OSError:
-                pass
-        return stopped
+        """Stop the PTY supervisor this instance started."""
+        return stop_owned_supervisor(getattr(self, "supervisor_socket", None))
 
     def close(self):
         if self.previous_sigterm is not None:

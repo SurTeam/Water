@@ -80,7 +80,7 @@ func frameScheduleDelay(now time.Time, pending, blinking bool) time.Duration {
 	if pending {
 		return time.Second / 60
 	}
-	delay := 250 * time.Millisecond
+	delay := time.Second
 	if blinking {
 		phase := time.Duration(now.UnixNano() % int64(time.Second))
 		next := time.Second
@@ -126,7 +126,7 @@ func terminalFrameChanged(before, after govt.Snapshot) bool {
 }
 
 func (w *EbitengineWindow) focusedCursorBlinks(c *WorkspaceClient) bool {
-	if c == nil || !ebiten.IsFocused() || !windowChromeVisible(w) {
+	if c == nil || !w.isFocused() || !windowChromeVisible(w) {
 		return false
 	}
 	v := w.views[c]
@@ -219,7 +219,7 @@ func (w *EbitengineWindow) updateFramePacing() {
 }
 
 func windowChromeVisible(w *EbitengineWindow) bool {
-	visible := !ebiten.IsWindowMinimized()
+	visible := !w.isMinimized()
 	if platform, ok := w.platform.(interface{ chromeVisible() bool }); ok {
 		visible = visible && platform.chromeVisible()
 	} else if w.platform != nil {
@@ -263,11 +263,24 @@ func (r *nativeKeyRepeater) useSystemRepeat(initial, interval time.Duration) {
 // Observe releases even on ticks owned by the IME. A consumed press must not
 // become a new physical press on the following tick while it is still held.
 func (r *nativeKeyRepeater) observe(pressed func(ebiten.Key) bool, consume bool) {
+	if !consume {
+		for k := range r.next {
+			if !pressed(k) {
+				delete(r.next, k)
+			}
+		}
+		for k := range r.consumed {
+			if !pressed(k) {
+				delete(r.consumed, k)
+			}
+		}
+		return
+	}
 	for k := ebiten.Key(0); k <= ebiten.KeyMax; k++ {
 		if !pressed(k) {
 			delete(r.next, k)
 			delete(r.consumed, k)
-		} else if consume {
+		} else {
 			if r.consumed == nil {
 				r.consumed = make(map[ebiten.Key]bool)
 			}

@@ -11,7 +11,9 @@
 
 ## 当前调度与队列逻辑
 
-GUI 窗口使用可变期限 timer：空闲时每 250ms 进行维护检查，仅在聚焦且可见窗口的活动终端光标可见并启用闪烁时追加相位期限（600ms 显示、400ms 隐藏）。隐藏、非活动或滚出视口的光标不驱动闪烁重绘。worker invalidation 立即唤醒；排队输入、持续按键或未呈现 revision 保留约 60Hz 重试，光标闪烁资格改变后重新设置期限。窗口失焦时绘制稳定的非活动光标。
+GUI 窗口使用可变期限 timer：空闲时每 1s 进行维护检查，仅在聚焦且可见窗口的活动终端光标可见并启用闪烁时追加相位期限（600ms 显示、400ms 隐藏）。隐藏、非活动或滚出视口的光标不驱动闪烁重绘。worker invalidation 立即唤醒；排队输入、持续按键或未呈现 revision 保留约 60Hz 重试，若重试期限触发时 `Draw` 已呈现最新 revision 则直接转回空闲期限，避免每次失效触发双帧。光标闪烁资格改变后重新设置期限。窗口失焦时绘制稳定的非活动光标。悬停命中变化、焦点/缩放/字体变更走单帧失效（`invalidateOutput`），不再为了悬停切换拉起 120ms 的 `FPSModeVsyncOn` 连续渲染。
+
+每帧在 `Update` 入口集中缓存 `focused`/`minimized`/`fullscreen`（稳态帧每 250ms 或尺寸/焦点变化时刷新 `minimized`/`fullscreen`），避免 `Update`/`Draw`/`layout`/IME 重复跨主线程同步查询；`Layout` 仅在窗口尺寸变化或每 500ms 刷新显示器缩放；`platform.Update` 与 `maybeFitWindowHeight` 在配置/尺寸/焦点变化或每 500ms 运行；通知与长运行扫描按连接状态/`StateRevision` 指纹变化或每 1s 运行；空闲期不再每 250ms 强制执行空 `layout(c, nil)`（设置保存与 Agent 设置完成已主动触发失效）。无按键时跳过全键盘扫描，`nativeKeyRepeater.observe` 非消费帧仅检查已追踪按键；终端未启用 `any` 鼠标追踪时跳过普通 `MouseMove` 的终端鼠标回调；`Draw` 在未修改帧早退时不唤醒 `snapshotWake`。
 
 该策略减少空闲定时唤醒，不保证持续输出 CPU 或 macOS Energy Impact 按固定比例下降。未聚焦隔离窗口的短时 CPU 对照不能替代聚焦交互、长期能耗和系统标签验收；恢复延迟及 Metal 稳定性仍需独立检查。
 
@@ -71,7 +73,7 @@ go build -tags water_cpu_diagnostic -o /tmp/water-profile ./cmd/water
 ~/.venv/bin/python scripts/diagnose-gui-cadence.py --water /tmp/water-profile
 ```
 
-这些脚本隔离 socket/config/进程；诊断端点仅显式 tag 构建存在。`scripts/diagnose-gui-stalls.py` 只读观察指定 GUI，在慢请求时采样；一次未捕获不排除间歇卡顿。`scripts/diagnose-server-cpu.py` 做同录制输入对照，录制内容仅保存在私有目录。
+这些脚本隔离 `WATER_CONTROL_SOCKET`、`WATER_CONFIG`、`WATER_PTY_SUPERVISOR_SOCKET` 与进程，并在退出时通过 `scripts/water_test.py` 显式关闭自有 server、GUI 与 `--pty-supervisor`（记录 `cleanup.json`，不触碰宿主已有 Water 进程）；诊断端点仅显式 tag 构建存在。`scripts/diagnose-gui-stalls.py` 只读观察指定 GUI，在慢请求时采样；一次未捕获不排除间歇卡顿。`scripts/diagnose-server-cpu.py` 做同录制输入对照，录制内容仅保存在私有目录，退出时同样清理自有 server 与 PTY supervisor。
 
 `/debug/latency` 在诊断构建中报告分段计时，包括 `input.send`、`input.ime`、`input.echo_latency`（写 PTY 到快照发布）、`publish.present`、`input.present`（输入到含该回显的帧被绘制）、`present.interval`、`count.present_miss` 与 `count.echo_bypass`。`input.present` 是端到端值，其余是分段值；它们都包含采样间隔与系统调度，不能当成硬件上屏计时。
 

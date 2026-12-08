@@ -21,6 +21,17 @@ mkdir -p "$TMP_ROOT"
 
 current_pid=""
 current_socket=""
+current_supervisor_socket=""
+stop_supervisor() {
+  local sup_socket="$1"
+  [[ -n "$sup_socket" ]] || return 0
+  "$PYTHON" - "$sup_socket" <<'PY' >/dev/null 2>&1 || true
+import sys
+sys.path.insert(0, "scripts")
+from water_test import stop_owned_supervisor
+stop_owned_supervisor(sys.argv[1])
+PY
+}
 cleanup() {
   trap '' INT TERM
   trap - EXIT
@@ -31,6 +42,7 @@ cleanup() {
     kill "$current_pid" >/dev/null 2>&1 || true
     wait "$current_pid" >/dev/null 2>&1 || true
   fi
+  stop_supervisor "$current_supervisor_socket"
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT
@@ -84,12 +96,14 @@ run_one() {
   local name
   name="$(basename "$path" .json)"
   local socket="$TMP_ROOT/$name.sock"
+  local sup_socket="$TMP_ROOT/$name.pty-supervisor.sock"
   local log="$TMP_ROOT/$name.server.log"
 
-  rm -f "$socket"
-  "$WATER_SERVER_BIN"     --control-socket "$socket"     --config "$config"     --empty-workspace     >"$log" 2>&1 &
+  rm -f "$socket" "$sup_socket"
+  WATER_PTY_SUPERVISOR_SOCKET="$sup_socket" "$WATER_SERVER_BIN"     --control-socket "$socket"     --config "$config"     --empty-workspace     >"$log" 2>&1 &
   current_pid=$!
   current_socket="$socket"
+  current_supervisor_socket="$sup_socket"
 
   if ! wait_ready "$socket" "$log"; then
     return 1
@@ -109,9 +123,11 @@ run_one() {
     cat "$log" >&2 || true
     return "$status"
   }
+  stop_supervisor "$sup_socket"
   current_pid=""
   current_socket=""
-  rm -f "$socket"
+  current_supervisor_socket=""
+  rm -f "$socket" "$sup_socket"
 }
 
 require_executable() {

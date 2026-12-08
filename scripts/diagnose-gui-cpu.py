@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure idle and bounded ANSI output CPU in an owned, isolated native GUI."""
 
-from water_test import hold_gui_lock
+from water_test import cleanup_owned_gui, hold_gui_lock, water_processes
 hold_gui_lock()
 import argparse
 import json
@@ -33,15 +33,16 @@ def main():
         parser.error("sustained-seconds must be 0 or 10..45")
     water = str(args.water.resolve())
     root = Path(__file__).resolve().parent.parent
+    existing_water = water_processes()
     directory = Path(tempfile.mkdtemp(prefix="water-cpu.", dir="/tmp"))
     socket = str(directory / "control.sock")
+    supervisor_socket = str(directory / "pty-supervisor.sock")
     config = directory / "config.json"
     shell = next(str(p) for p in (Path("/opt/homebrew/bin/zsh"), Path("/bin/zsh")) if p.exists())
     preferences = json.loads(args.config.read_text()) if args.config else {"startup": {"window_columns": 96, "window_rows": 30}}
-    preferences.setdefault("server", {})["detached"] = False
     preferences["shell"] = {"program": shell, "args": ["-f"]}
     config.write_text(json.dumps(preferences))
-    env = dict(os.environ, WATER_CONTROL_SOCKET=socket, WATER_CONFIG=str(config))
+    env = dict(os.environ, WATER_CONTROL_SOCKET=socket, WATER_PTY_SUPERVISOR_SOCKET=supervisor_socket, WATER_CONFIG=str(config))
     if args.profile or args.memory:
         with network_socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -147,14 +148,10 @@ def main():
         (directory / "report.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(dict(report, directory=str(directory))))
     finally:
-        # Only the process we spawned is signalled; its server is embedded.
-        if gui.poll() is None:
-            gui.terminate()
-            try:
-                gui.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                gui.kill()
-                gui.wait(timeout=5)
+        cleanup = cleanup_owned_gui(water, socket, config, gui=gui,
+                                    supervisor_socket=supervisor_socket,
+                                    env=env, existing_water=existing_water)
+        (directory / "cleanup.json").write_text(json.dumps(cleanup, indent=2))
         log.close()
 
 

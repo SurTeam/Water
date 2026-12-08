@@ -20,6 +20,7 @@ import tempfile
 import termios
 import threading
 import time
+from water_test import stop_owned_supervisor
 
 
 def receive(sock, length):
@@ -136,6 +137,7 @@ def run(args):
     root = Path(args.recording).resolve()
     run_dir = Path(tempfile.mkdtemp(prefix="water-server-cpu.", dir="/tmp"))
     path = run_dir / "control.sock"
+    supervisor_socket = run_dir / "pty-supervisor.sock"
     cfg = run_dir / "config.json"
     zsh = shutil.which("zsh")
     if not zsh:
@@ -156,9 +158,11 @@ def run(args):
     hashes = [hashlib.sha256() for _ in range(6)]
     stop = threading.Event()
     log = (run_dir / "server.log").open("w")
+    env = dict(os.environ, WATER_PTY_SUPERVISOR_SOCKET=str(supervisor_socket))
     server = subprocess.Popen([str(Path(args.server).resolve()), "--control-socket", str(path),
-                               "--config", str(cfg), "--empty-workspace"], stdout=log, stderr=log)
-    (run_dir / "ownership.json").write_text(json.dumps({"server_pid": server.pid, "socket": str(path)}))
+                               "--config", str(cfg), "--empty-workspace"], env=env, stdout=log, stderr=log)
+    (run_dir / "ownership.json").write_text(json.dumps({"server_pid": server.pid, "socket": str(path),
+                                                        "pty_supervisor_socket": str(supervisor_socket)}))
     print(f"evidence: {run_dir}", flush=True)
     try:
         def ready():
@@ -262,9 +266,11 @@ def run(args):
             server.wait(timeout=5)
         for thread in threads:
             thread.join(timeout=2)
+        supervisor_stopped = stop_owned_supervisor(supervisor_socket)
         log.close()
         (run_dir / "cleanup.json").write_text(json.dumps({"server_pid": server.pid,
                                                          "exit_code": server.returncode,
+                                                         "pty_supervisor_stopped": supervisor_stopped,
                                                          "socket_removed": not path.exists()}))
 
 

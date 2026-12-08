@@ -100,6 +100,13 @@ type nativeDrag struct {
 	moved                           bool
 }
 
+type inputTargetID struct {
+	client *WorkspaceClient
+	kind   uint8 // 0: terminal, 1: rename, 2: settings, 3: remote
+	id     uuid.UUID
+	focus  int
+}
+
 // EbitengineWindow owns rendering, input and window chrome. Transport requests
 // enter the bounded queue; GPU and window APIs run only in Update/Draw.
 type EbitengineWindow struct {
@@ -127,7 +134,8 @@ type EbitengineWindow struct {
 	shots                   []nativeRequest
 	composer                textinput.Composer
 	composition             string
-	inputTarget             string
+	inputTargetKey          inputTargetID
+	inputTargetSet          bool
 	inputCaret              image.Rectangle
 	clipboardReady          bool
 	fieldEditor             *widget.Editor
@@ -194,6 +202,48 @@ type EbitengineWindow struct {
 	fitWindowH              int
 	fitMonitor              *ebiten.MonitorType
 	fileDropText            string // pending file-drop text to insert into the terminal
+	frameStateValid         bool
+	frameFocused            bool
+	frameMinimized          bool
+	frameFullscreen         bool
+	lastOutsideWidth        int
+	lastOutsideHeight       int
+	lastScaleCheck          time.Time
+	lastWindowStateCheck    time.Time
+	lastFitCheck            time.Time
+	lastPlatformUpdate      time.Time
+	lastPlatformConfig      goconfig.AppConfig
+	lastPlatformFocused     bool
+	platformUpdated         bool
+	lastNotifyCheck         time.Time
+	notifyFingerprint       uint64
+	cursorLayoutRevision    uint64
+	cursorMouse             image.Point
+	cursorSize              image.Point
+	cursorValid             bool
+	pressedKeys             []ebiten.Key
+	inputChars              []rune
+}
+
+func (w *EbitengineWindow) isFocused() bool {
+	if w.frameStateValid {
+		return w.frameFocused
+	}
+	return ebiten.IsFocused()
+}
+
+func (w *EbitengineWindow) isMinimized() bool {
+	if w.frameStateValid {
+		return w.frameMinimized
+	}
+	return ebiten.IsWindowMinimized()
+}
+
+func (w *EbitengineWindow) isFullscreen() bool {
+	if w.frameStateValid {
+		return w.frameFullscreen
+	}
+	return ebiten.IsFullscreen()
 }
 
 // Invalidate coalesces worker updates without doing graphics work off-thread.
@@ -288,7 +338,7 @@ func (w *EbitengineWindow) syncEchoWait(c *WorkspaceClient) {
 	}
 	// The owned test fixture runs without window focus; the wait itself only
 	// depends on frame timing, so it stays measurable there.
-	focused := ebiten.IsFocused() || w.testUnfocused()
+	focused := w.isFocused() || w.testUnfocused()
 	if !echoWaitAllowed(focused, windowChromeVisible(w), w.catchingUp || w.rasterPending, w.closing) {
 		countNativeWork("count.echo_wait_skip_focus", 1)
 		return
@@ -385,6 +435,7 @@ func NewEbitengineWindow(multi *MultiWorkspaceClient, cfg goconfig.AppConfig) *E
 func (w *EbitengineWindow) scheduleFrames() {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	retrying := false
 	for {
 		select {
 		case <-w.done:
@@ -396,7 +447,16 @@ func (w *EbitengineWindow) scheduleFrames() {
 				default:
 				}
 			}
+			retrying = false
 		case <-timer.C:
+			if retrying {
+				pending := len(w.queue) > 0 || w.continuousInput.Load() || w.frameRevision.Load() != w.presentedRevision.Load()
+				if !pending {
+					retrying = false
+					timer.Reset(frameScheduleDelay(time.Now(), false, w.cursorBlink.Load()))
+					continue
+				}
+			}
 			countNativeWork("count.frame_timer", 1)
 		}
 		ebiten.ScheduleFrame()
@@ -404,6 +464,7 @@ func (w *EbitengineWindow) scheduleFrames() {
 		// retrying pending work at display cadence. Idle windows only need
 		// maintenance and transitions of an actually visible blinking cursor.
 		pending := len(w.queue) > 0 || w.continuousInput.Load() || w.frameRevision.Load() != w.presentedRevision.Load()
+		retrying = pending
 		timer.Reset(frameScheduleDelay(time.Now(), pending, w.cursorBlink.Load()))
 	}
 }
@@ -447,7 +508,12 @@ func (w *EbitengineWindow) view(c *WorkspaceClient) *nativeView {
 }
 func (w *EbitengineWindow) dp(n float64) int { return int(n*w.scale + .5) }
 func (w *EbitengineWindow) Layout(outsideWidth, outsideHeight int) (int, int) {
-	w.refreshDisplayScale()
+	now := time.Now()
+	if w.scale <= 0 || outsideWidth != w.lastOutsideWidth || outsideHeight != w.lastOutsideHeight || now.Sub(w.lastScaleCheck) >= 500*time.Millisecond {
+		w.refreshDisplayScale()
+		w.lastScaleCheck = now
+	}
+	w.lastOutsideWidth, w.lastOutsideHeight = outsideWidth, outsideHeight
 	w.size = image.Pt(max(1, w.dp(float64(outsideWidth))), max(1, w.dp(float64(outsideHeight))))
 	return w.size.X, w.size.Y
 }
@@ -518,7 +584,16 @@ func (w *EbitengineWindow) deliverFileDrop(c *WorkspaceClient) {
 }
 
 func (w *EbitengineWindow) Update() error {
-	w.frameStartedAt = time.Now()
+	now := time.Now()
+	w.frameStartedAt = now
+	w.frameFocused = ebiten.IsFocused()
+	if !w.frameStateValid || w.size != w.lastFrameSize || w.frameFocused != w.lastFocus || now.Sub(w.lastWindowStateCheck) >= 250*time.Millisecond {
+		w.frameMinimized = ebiten.IsWindowMinimized()
+		w.frameFullscreen = ebiten.IsFullscreen()
+		w.lastWindowStateCheck = now
+	}
+	w.frameStateValid = true
+	w.pressedKeys = inpututil.AppendPressedKeys(w.pressedKeys[:0])
 	defer w.updateFramePacing()
 	defer func() {
 		blinking := w.focusedCursorBlinks(w.active())
@@ -545,7 +620,7 @@ func (w *EbitengineWindow) Update() error {
 		// Moving the window is handled outside the frame loop. Keeping a
 		// titlebar drag "active" would turn vsync on and redraw every tick,
 		// which is what makes the window lag the cursor.
-		w.continuousInput.Store(len(inpututil.AppendPressedKeys(nil)) > 0 || windowDragNeedsFrames(w.drag) || w.composition != "")
+		w.continuousInput.Store(len(w.pressedKeys) > 0 || windowDragNeedsFrames(w.drag) || w.composition != "")
 	}()
 	if !w.windowConfigured {
 		// Apply decoration to the live native window too: platform startup can
@@ -647,11 +722,15 @@ func (w *EbitengineWindow) Update() error {
 	}
 	x, y := ebiten.CursorPosition()
 	w.mouse = image.Pt(x, y)
-	focused := ebiten.IsFocused()
-	blink := time.Now().UnixMilli()%1000 < 600
+	focused := w.frameFocused
+	blink := now.UnixMilli()%1000 < 600
 	fontGeneration := w.fonts.generation.Load()
-	if nativeHoverChanged(c.hitRegions, w.lastMouse, w.mouse) || w.size != w.lastFrameSize || w.scale != w.lastFrameScale || focused != w.lastFocus || fontGeneration != w.lastFontGeneration || windowDragNeedsFrames(w.drag) {
+	sizeChanged := w.size != w.lastFrameSize
+	focusChanged := focused != w.lastFocus
+	if sizeChanged || windowDragNeedsFrames(w.drag) {
 		w.Invalidate()
+	} else if nativeHoverChanged(c.hitRegions, w.lastMouse, w.mouse) || w.scale != w.lastFrameScale || focusChanged || fontGeneration != w.lastFontGeneration {
+		w.invalidateOutput()
 	}
 	if blink != w.lastBlink && w.focusedCursorBlinks(c) {
 		w.frameRevision.Add(1)
@@ -659,38 +738,42 @@ func (w *EbitengineWindow) Update() error {
 	w.lastFrameSize, w.lastFrameScale, w.lastFocus, w.lastBlink, w.lastFontGeneration = w.size, w.scale, focused, blink, fontGeneration
 	// Active keys retain the 60 Hz input/repeat clock. Keyboard and pointer
 	// edits can be purely local; idle windows need no display-rate polling.
-	if len(inpututil.AppendPressedKeys(nil)) > 0 || inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) || inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
+	if len(w.pressedKeys) > 0 || inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) || inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
 		w.Invalidate()
 	}
 	if dx, dy := ebiten.Wheel(); dx != 0 || dy != 0 {
 		w.invalidateOutput()
 	}
 	platformConfig := c.currentConfig()
-	if ebiten.IsFullscreen() {
+	if w.frameFullscreen {
 		platformConfig.UI.WindowCornerRadius = 0
 	}
-	w.platform.Update(platformConfig)
-	w.maybeFitWindowHeight()
-	w.processNotificationsAt(c, focused, time.Now())
+	if !w.platformUpdated || focusChanged || w.lastPlatformFocused != focused ||
+		platformConfig.Shortcuts != w.lastPlatformConfig.Shortcuts ||
+		platformConfig.UI.Language != w.lastPlatformConfig.UI.Language ||
+		platformConfig.UI.WindowCornerRadius != w.lastPlatformConfig.UI.WindowCornerRadius ||
+		now.Sub(w.lastPlatformUpdate) >= 500*time.Millisecond {
+		w.platform.Update(platformConfig)
+		w.platformUpdated = true
+		w.lastPlatformUpdate = now
+		w.lastPlatformConfig = platformConfig
+		w.lastPlatformFocused = focused
+	}
+	if sizeChanged || focusChanged || !w.fitWindowSeen || now.Sub(w.lastFitCheck) >= 500*time.Millisecond {
+		w.maybeFitWindowHeight()
+		w.lastFitCheck = now
+	}
+	if fp := w.notificationStateFingerprint(); w.notificationAgents == nil || fp != w.notifyFingerprint || now.Sub(w.lastNotifyCheck) >= time.Second {
+		w.processNotificationsAt(c, focused, now)
+		w.notifyFingerprint = fp
+		w.lastNotifyCheck = now
+	}
 	w.processTerminalReports()
-	w.multi.mu.RLock()
-	liveViews := make(map[*WorkspaceClient]bool, len(w.multi.connections))
-	for _, connection := range w.multi.connections {
-		liveViews[connection.view] = true
-	}
-	w.multi.mu.RUnlock()
-	for view := range w.views {
-		if !liveViews[view] {
-			delete(w.views, view)
-			continue
-		}
-		view.updateWindowFocus(focused && view == c)
-	}
+	w.syncLiveViews(c, focused)
 	revision := w.frameRevision.Load()
-	if revision != w.layoutRevision || time.Since(w.lastLayout) >= 250*time.Millisecond {
-		// Settings save completion is polled by layout even without input.
+	if revision != w.layoutRevision {
 		w.layout(c, nil)
-		w.layoutRevision, w.lastLayout = revision, time.Now()
+		w.layoutRevision, w.lastLayout = revision, now
 	}
 	processed := false
 	for n := 0; n < 128; n++ {
@@ -713,7 +796,7 @@ func (w *EbitengineWindow) Update() error {
 	// Drops arrive on an unfocused window too. Reading them after the focus
 	// return drops the only frame ebiten reports DroppedFiles.
 	w.deliverFileDrop(c)
-	if !ebiten.IsFocused() {
+	if !w.frameFocused {
 		w.keyRepeat = nativeKeyRepeater{}
 		w.composer.Cancel()
 		// In the owned test fixture the window starts InitUnfocused and the
@@ -835,6 +918,9 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 		w.wasInvisible = true
 		return
 	}
+	if revision == w.drawnRevision && !w.wasInvisible && !w.catchingUp && len(w.shots) == 0 {
+		return
+	}
 	// Acknowledge consumption after rendering: the worker may publish the next
 	// view immediately, without another timer or a request on the next Update.
 	defer func() {
@@ -845,9 +931,6 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 			}
 		}
 	}()
-	if revision == w.drawnRevision && !w.wasInvisible && !w.catchingUp && len(w.shots) == 0 {
-		return
-	}
 	if w.wasInvisible {
 		// The frame that shows the window again used to rasterize every dirty
 		// row and then wait on a newly enabled display link. That stalls the
@@ -1120,7 +1203,10 @@ func (w *EbitengineWindow) handleRequest(r nativeRequest) {
 	r.reply <- nativeReply{value, err}
 }
 
-func (w *EbitengineWindow) minimize() { ebiten.MinimizeWindow() }
+func (w *EbitengineWindow) minimize() {
+	w.lastWindowStateCheck = time.Time{}
+	ebiten.MinimizeWindow()
+}
 
 func (w *EbitengineWindow) nativePointer(c *WorkspaceClient) {
 	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {

@@ -15,12 +15,12 @@ func TestFrameScheduleSleepsUntilMaintenanceOrVisibleBlink(t *testing.T) {
 		blink bool
 		want  time.Duration
 	}{
-		{0, false, 250 * time.Millisecond},
-		{599 * time.Millisecond, false, 250 * time.Millisecond},
-		{0, true, 250 * time.Millisecond},
+		{0, false, time.Second},
+		{599 * time.Millisecond, false, time.Second},
+		{0, true, 600 * time.Millisecond},
 		{500 * time.Millisecond, true, 100 * time.Millisecond},
 		{599 * time.Millisecond, true, time.Millisecond},
-		{600 * time.Millisecond, true, 250 * time.Millisecond},
+		{600 * time.Millisecond, true, 400 * time.Millisecond},
 		{999 * time.Millisecond, true, time.Millisecond},
 	} {
 		now := time.Unix(10, int64(tc.phase))
@@ -145,5 +145,28 @@ func TestFieldCursorBlinksCoversEditorFields(t *testing.T) {
 	v.rename = &nativeRename{}
 	if !w.fieldCursorBlinks(c) {
 		t.Fatal("rename field would not blink")
+	}
+}
+
+func TestKeyRepeaterObserveOnlyScansTrackedKeysWhenNotConsuming(t *testing.T) {
+	var r nativeKeyRepeater
+	now := time.Unix(1, 0)
+	if !r.ready(ebiten.KeyBackspace, true, now) {
+		t.Fatal("initial press not ready")
+	}
+	r.consumed = map[ebiten.Key]bool{ebiten.KeyEnter: true}
+	calls := 0
+	r.observe(func(k ebiten.Key) bool {
+		calls++
+		return k == ebiten.KeyBackspace
+	}, false)
+	if calls != 2 {
+		t.Fatalf("expected only tracked keys to be queried, got %d calls", calls)
+	}
+	if _, ok := r.next[ebiten.KeyBackspace]; !ok {
+		t.Fatal("held key was cleared")
+	}
+	if r.consumed[ebiten.KeyEnter] {
+		t.Fatal("released consumed key was not cleared")
 	}
 }

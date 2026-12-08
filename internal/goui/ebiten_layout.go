@@ -185,13 +185,13 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 		cx := w.dp(float64(cfg.UI.TitlebarPadding) + 5.5 + float64(i)*(11+float64(cfg.UI.TitlebarGap)))
 		cy := baseHeight / 2
 		r := image.Rect(cx-w.dp(10), 0, cx+w.dp(10), baseHeight)
-		if !ebiten.IsFocused() {
+		if !w.isFocused() {
 			item.clr = mixColor(chrome, fg, .25)
 		}
 		if dst != nil {
 			vector.FillCircle(dst, float32(cx), float32(cy), float32(min(w.dp(5.5), max(1, cy-1))), item.clr, true)
 		}
-		if ebiten.IsFocused() && w.mouse.In(r) {
+		if w.isFocused() && w.mouse.In(r) {
 			w.centeredLabel(dst, c, r, item.glyph, 11, configColor("#272b2d", 0), false)
 		}
 		w.hit(c, r, item.kind, uuid.Nil, "")
@@ -437,7 +437,7 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 		}
 		w.layoutNativePane(c, dst, node.First, tab, a, append(append([]bool{}, path...), false))
 		w.layoutNativePane(c, dst, node.Second, tab, b, append(append([]bool{}, path...), true))
-		if ebiten.IsFocused() && (w.mouse.In(hitDividerRect) || w.drag != nil && w.drag.hit.Label == name) {
+		if w.isFocused() && (w.mouse.In(hitDividerRect) || w.drag != nil && w.drag.hit.Label == name) {
 			guide := divider
 			half := w.dp(float64(cfg.UI.PaneDividerWidth)) / 2
 			if vertical {
@@ -506,7 +506,7 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 		w.invalidateOutput()
 	}
 	if dst != nil {
-		w.drawTerminal(c, dst, term, content, cw, lh, tab.ActivePane == node.PaneID && ebiten.IsFocused())
+		w.drawTerminal(c, dst, term, content, cw, lh, tab.ActivePane == node.PaneID && w.isFocused())
 		term.mu.RLock()
 		paneError := term.outputError
 		if term.inputError != "" {

@@ -8,10 +8,17 @@ import (
 )
 
 func (w *EbitengineWindow) updateTerminalMetrics(term *terminalClient, rect image.Rectangle) {
-	x, y := ebiten.WindowPosition()
-	m := govt.WindowMetrics{Width: w.size.X, Height: w.size.Y, X: w.dp(float64(x)), Y: w.dp(float64(y)), Iconified: ebiten.IsWindowMinimized()}
+	var x, y int
+	var monitor *ebiten.MonitorType
+	if w.fitWindowSeen {
+		x, y, monitor = w.fitWindowX, w.fitWindowY, w.fitMonitor
+	} else {
+		x, y = ebiten.WindowPosition()
+		monitor = ebiten.Monitor()
+	}
+	m := govt.WindowMetrics{Width: w.size.X, Height: w.size.Y, X: w.dp(float64(x)), Y: w.dp(float64(y)), Iconified: w.isMinimized()}
 	m.TextX, m.TextY = m.X+rect.Min.X, m.Y+rect.Min.Y
-	if monitor := ebiten.Monitor(); monitor != nil {
+	if monitor != nil {
 		sw, sh := monitor.Size()
 		m.ScreenWidth, m.ScreenHeight = w.dp(float64(sw)), w.dp(float64(sh))
 	}

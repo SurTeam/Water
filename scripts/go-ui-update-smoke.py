@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real update panel and native action without installing an update."""
 
-from water_test import hold_gui_lock
+from water_test import cleanup_owned_gui, hold_gui_lock, water_processes
 hold_gui_lock()
 import json
 import os
@@ -15,12 +15,15 @@ os.environ["WATER_TEST_UNFOCUSED"] = "1"
 
 root = Path(__file__).resolve().parent.parent
 water = os.environ.get("WATER_BIN", str(root / "target/update-smoke/water-dev"))
+existing_water = water_processes()
 directory = Path(tempfile.mkdtemp(prefix="water-update.", dir="/tmp"))
 socket = str(directory / "water.sock")
+supervisor_socket = str(directory / "pty-supervisor.sock")
 config = directory / "config.json"
 shell = next(p for p in ("/opt/homebrew/bin/zsh", "/bin/zsh", "/usr/bin/zsh") if Path(p).exists())
 config.write_text(json.dumps({"shell": {"program": shell, "args": ["-f"]},
-                             "server": {"detached": False}, "ui": {"language": "zh-Hans"}}))
+                             "ui": {"language": "zh-Hans"}}))
+env = dict(os.environ, WATER_CONTROL_SOCKET=socket, WATER_PTY_SUPERVISOR_SOCKET=supervisor_socket, WATER_CONFIG=str(config))
 gui = None
 log = (directory / "gui.log").open("w")
 
@@ -56,7 +59,7 @@ def click(label):
 
 
 try:
-    gui = subprocess.Popen([water, "--control-socket", socket, "--config", str(config)], stdout=log, stderr=subprocess.STDOUT)
+    gui = subprocess.Popen([water, "--control-socket", socket, "--config", str(config)], env=env, stdout=log, stderr=subprocess.STDOUT)
     print(f"owned_gui_pid={gui.pid} socket={socket}", flush=True)
     initial = wait(lambda s: s.get("native_menu", {}).get("ready") and s.get("update", {}).get("phase") == "idle", "update startup")
     assert not initial["update_restart_allowed"]
@@ -83,15 +86,14 @@ try:
     wait(lambda s: not s["update_visible"], "Escape closes update")
     print("PASS: settings entry, localized native menu, check completion, modal input and screenshots; artifacts=" + str(directory))
 finally:
-    if gui is not None:
-        if gui.poll() is None:
-            try:
-                ctl("ui", "menu", "quit-and-server")
-                gui.wait(timeout=5)
-            except Exception:
-                # Only this test's recorded process may be terminated.
-                gui.terminate()
-                gui.wait(timeout=5)
-        else:
-            gui.wait()
+    if gui is not None and gui.poll() is None:
+        try:
+            ctl("ui", "menu", "quit-and-server")
+            gui.wait(timeout=5)
+        except Exception:
+            pass
+    cleanup = cleanup_owned_gui(water, socket, config, gui=gui,
+                                supervisor_socket=supervisor_socket,
+                                env=env, existing_water=existing_water)
+    (directory / "cleanup.json").write_text(json.dumps(cleanup, indent=2))
     log.close()

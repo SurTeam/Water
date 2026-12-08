@@ -132,5 +132,67 @@ class BackgroundWaitTests(unittest.TestCase):
         self.assertEqual(result, {"ready": True})
 
 
+class OwnedCleanupTests(unittest.TestCase):
+    def test_stop_owned_supervisor_only_kills_matching_socket(self):
+        with tempfile.TemporaryDirectory(prefix="water-sup-test.") as tmp:
+            sup_sock = Path(tmp) / "pty-supervisor.sock"
+            sup_sock.touch()
+            procs_before = {
+                101: "/Applications/Water.app/Contents/MacOS/water-pty --pty-supervisor --socket /tmp/water-pty-release-501.sock",
+                202: f"/tmp/bin/water-server --pty-supervisor --socket {sup_sock}",
+            }
+            procs_after = {101: procs_before[101]}
+            with patch.object(water_test, "water_processes", side_effect=[procs_before, procs_after, procs_after]), \
+                 patch.object(water_test.os, "kill") as kill:
+                stopped = water_test.stop_owned_supervisor(str(sup_sock))
+            self.assertTrue(stopped)
+            kill.assert_called_once_with(202, water_test.signal.SIGTERM)
+            self.assertFalse(sup_sock.exists())
+
+    def test_cleanup_owned_gui_shuts_down_server_and_preserves_foreign_water(self):
+        with tempfile.TemporaryDirectory(prefix="water-clean-test.") as tmp:
+            d = Path(tmp)
+            sock = d / "control.sock"
+            cfg = d / "config.json"
+            sup = d / "pty-supervisor.sock"
+            sock.touch()
+            cfg.write_text("{}")
+            sup.touch()
+            gui = Mock()
+            gui.pid = 301
+            gui.poll.side_effect = lambda: 0 if gui.terminate.called else None
+            existing = {100: "/Applications/Water.app/Contents/MacOS/water-server --control-socket /tmp/water.sock"}
+            owned_server_cmd = f"/tmp/bin/water-server --control-socket {sock} --config {cfg}"
+            info_out = json.dumps({"socket_path": str(sock), "server_pid": 302})
+
+            def fake_run(cmd, **kwargs):
+                if cmd[-2:] == ["server", "info"]:
+                    return subprocess.CompletedProcess(cmd, 0, info_out, "")
+                if cmd[-2:] == ["server", "shutdown"]:
+                    sock.unlink(missing_ok=True)
+                    return subprocess.CompletedProcess(cmd, 0, "server shutdown requested\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(water_test.subprocess, "run", side_effect=fake_run) as run, \
+                 patch.object(water_test, "water_processes", side_effect=[
+                     {100: existing[100], 302: owned_server_cmd},
+                     {100: existing[100], 302: owned_server_cmd},
+                     {100: existing[100]},
+                     {100: existing[100]},
+                     {100: existing[100]},
+                 ]):
+                result = water_test.cleanup_owned_gui(
+                    "/tmp/bin/water", str(sock), str(cfg), gui=gui,
+                    supervisor_socket=str(sup), existing_water=existing,
+                )
+            self.assertFalse(result["cleanup_refused"])
+            self.assertTrue(result["gui_exited"])
+            self.assertTrue(result["owned_servers_exited"])
+            self.assertTrue(result["pty_supervisor_stopped"])
+            self.assertTrue(result["socket_removed"])
+            self.assertTrue(result["existing_water_preserved"])
+            self.assertEqual(run.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

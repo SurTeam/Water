@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure real GUI key handling while continuous output fills history."""
 
-from water_test import hold_gui_lock
+from water_test import cleanup_owned_gui, hold_gui_lock, water_processes
 hold_gui_lock()
 import argparse
 import concurrent.futures
@@ -28,16 +28,17 @@ def main():
     args = parser.parse_args()
     if not 5 <= args.seconds <= 40 or not 0 < args.rate_mib <= 16:
         parser.error("seconds must be 5..40 and rate-mib 0..16")
+    existing_water = water_processes()
     directory = Path(tempfile.mkdtemp(prefix="water-input.", dir="/tmp"))
     water = str(args.water.resolve())
     control = str(directory / "control.sock")
+    supervisor_socket = str(directory / "pty-supervisor.sock")
     config = directory / "config.json"
     preferences = json.loads(args.config.read_text()) if args.config else {"startup": {"window_columns": 96, "window_rows": 30}}
-    preferences.setdefault("server", {})["detached"] = False
     shell = next(p for p in ("/opt/homebrew/bin/zsh", "/bin/zsh") if Path(p).exists())
     preferences["shell"] = {"program": shell, "args": ["-f"]}
     config.write_text(json.dumps(preferences))
-    env = dict(os.environ, WATER_CONFIG=str(config), WATER_CONTROL_SOCKET=control)
+    env = dict(os.environ, WATER_CONFIG=str(config), WATER_CONTROL_SOCKET=control, WATER_PTY_SUPERVISOR_SOCKET=supervisor_socket)
     if args.trace or args.timings:
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -110,12 +111,10 @@ def main():
         (directory / "report.json").write_text(json.dumps(report, indent=2))
         print(json.dumps({k:v for k,v in report.items() if k != "records"}))
     finally:
-        if gui.poll() is None:
-            gui.terminate()
-            try:
-                gui.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                gui.kill(); gui.wait(timeout=5)
+        cleanup = cleanup_owned_gui(water, control, config, gui=gui,
+                                    supervisor_socket=supervisor_socket,
+                                    env=env, existing_water=existing_water)
+        (directory / "cleanup.json").write_text(json.dumps(cleanup, indent=2))
         log.close()
 
 
