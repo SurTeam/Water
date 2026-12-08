@@ -181,7 +181,29 @@ func shutdownLocalServer(w *goui.EbitengineWindow, session *goclient.Session) er
 	if w.Updating() || goupdate.PreserveServer() {
 		return errors.New("software update is in progress; server was left running")
 	}
-	return session.CallTimeout("server.shutdown", map[string]any{}, nil, 5*time.Second)
+	const shutdownBudget = 5 * time.Second
+	deadline := time.Now().Add(shutdownBudget)
+	if err := session.CallTimeout("server.shutdown", map[string]any{}, nil, shutdownBudget); err != nil {
+		return err
+	}
+	// server.shutdown replies before Server.Close() finishes stopping water-pty
+	// and exiting water-server. Wait for both the session disconnect and the
+	// local server process to exit so the GUI is the last Water.app process to
+	// terminate (avoiding macOS Dock "Running in background" / exited-with-subordinates).
+	if remaining := time.Until(deadline); remaining > 0 {
+		timer := time.NewTimer(remaining)
+		select {
+		case <-session.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	if pid := session.Server.ServerPID; pid > 0 && pid != os.Getpid() {
+		for localProcessAlive(pid) && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	return nil
 }
 
 func pendingRecovery(configPath, variant string, entry goui.ConnectionEntry) bool {

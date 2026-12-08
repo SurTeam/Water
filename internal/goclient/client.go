@@ -858,6 +858,9 @@ func (s *Session) Detach(id uuid.UUID) error {
 	return nil
 }
 
+// Done is closed when the session connection closes.
+func (s *Session) Done() <-chan struct{} { return s.done }
+
 func (s *Session) Close() error {
 	return s.closeWithError(errors.New("session closed"))
 }

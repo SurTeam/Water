@@ -13,7 +13,7 @@
 
 Cmd+N 启动同变体的独立 GUI 进程，复用 socket 和配置。各窗口独立保留 workspace/tab/pane 选择；共享快照不覆盖其他窗口选择。焦点 session 负责自动调整共享 PTY 网格，失焦窗口仍更新自身像素度量；获得焦点时重发当前几何。
 
-GUI 启动或连接的本地 server 始终是独立进程，GUI 不持有其生命周期。普通关闭只释放当前窗口的 session；最后一个窗口退出后，server、workspace、PTY 和 Web listener 继续运行。旧配置中的 `server.detached` 与 `server.detach_on_quit` 仅为读取兼容字段，不再显示在 Settings，保存时清除，也不影响生命周期。显式 Quit GUI and Local Server 会停止共享本地服务；不能把此动作等同于只关闭当前窗口。详见 [服务端与远程连接](remote-connections.md)。
+GUI 启动或连接的本地 server 始终是独立进程，GUI 不持有其生命周期。普通关闭只释放当前窗口的 session；最后一个窗口退出后，server、workspace、PTY 和 Web listener 继续运行。旧配置中的 `server.detached` 与 `server.detach_on_quit` 仅为读取兼容字段，不再显示在 Settings，保存时清除，也不影响生命周期。显式 Quit GUI and Local Server 会停止共享本地服务，并在有界超时内等待本地会话断开与 `water-server` 退出后再退出 GUI，避免主进程先于 `water-server`/`water-pty` 退出；不能把此动作等同于只关闭当前窗口。详见 [服务端与远程连接](remote-connections.md)。
 
 GUI 会话关闭从不发送 `shutdown_if_last`；更新退出和替换 GUI 的失败清理同样只断开自己的 session，并保留 server 与终端。更新启动的首帧确认前仍禁止显式 server shutdown/restart；安装与 Quit GUI and Local Server 互斥，已准备的 recovery 在 shutdown 前重新检查保护并按需取消。首帧 ACK 成功后恢复普通退出语义。helper 接管、回滚与旧版本首次升级边界见 [构建与发布](build-and-release.md#in-app-updates-macos-and-linux)。
 

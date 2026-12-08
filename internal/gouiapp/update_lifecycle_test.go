@@ -114,6 +114,14 @@ func TestUpdateTakeoverCleanup(t *testing.T) {
 	if err := syscall.Kill(pid, 0); err != nil {
 		t.Fatalf("GUI cleanup lost running pane: %v", err)
 	}
+	if err := shutdownLocalServer(w, fresh); err != nil {
+		t.Fatalf("explicit shutdown after ACK failed: %v", err)
+	}
+	select {
+	case <-fresh.Done():
+	default:
+		t.Fatal("shutdownLocalServer returned before server session closed")
+	}
 }
 
 func stringMustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
