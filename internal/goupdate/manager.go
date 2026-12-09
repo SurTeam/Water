@@ -36,11 +36,17 @@ func NewManager(version, variant string, args []string, invalidate func()) *Mana
 	ctx, cancel := context.WithCancel(context.Background())
 	executable, _ := os.Executable()
 	executable, _ = filepath.EvalSymlinks(executable)
-	recoverStale(executable)
 	m := &Manager{state: State{Phase: "idle", Current: version}, variant: variant, executable: executable, args: append([]string(nil), args...), ctx: ctx, cancel: cancel, invalidate: invalidate}
-	if runtime.GOOS == "windows" {
+	_, portable := os.Stat(filepath.Join(filepath.Dir(executable), ".portable"))
+	switch {
+	case runtime.GOOS == "linux" && portable == nil:
+		m.state.Phase = "unsupported"
+		m.state.Error = "Download and replace the portable Water executable to update."
+	case runtime.GOOS == "windows":
 		m.state.Phase = "unsupported"
 		m.state.Error = "In-app updates are not yet available on Windows. Install a new Windows package manually."
+	default:
+		recoverStale(executable)
 	}
 	if message := os.Getenv("WATER_UPDATE_ERROR"); message != "" {
 		m.state.Phase = "error"
@@ -59,7 +65,7 @@ func (m *Manager) notify() {
 
 func (m *Manager) Check() {
 	m.mu.Lock()
-	if runtime.GOOS == "windows" || m.busy || m.closed || m.plan != nil {
+	if m.state.Phase == "unsupported" || m.busy || m.closed || m.plan != nil {
 		m.mu.Unlock()
 		return
 	}
