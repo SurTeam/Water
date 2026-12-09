@@ -90,15 +90,19 @@ binary_dir="$build_dir/bin"
 stage_dir="$build_dir/package"
 dist_dir="$root_dir/dist"
 archive="$dist_dir/$package_name-$version-$arch-linux.tar.gz"
+portable="$dist_dir/$package_name-$version-$arch-linux"
+python_bin="${WATER_PYTHON:-${HOME}/.venv/bin/python}"
+if [[ ! -x "$python_bin" ]]; then python_bin="$(command -v python3)"; fi
 
 mkdir -p "$binary_dir" "$dist_dir"
 WATER_APP_VARIANT="$variant" WATER_APP_VERSION="$version" \
   bash "$root_dir/scripts/build-go-embedded-servers.sh"
 
 # Gio is used for offscreen screenshots; the window backend is Ebitengine X11.
-go build -trimpath -tags=novulkan,nowayland -ldflags="$ldflags" -o "$binary_dir/water" ./cmd/water
-go build -trimpath -ldflags="$ldflags" -o "$binary_dir/water-server" ./cmd/water-server
-go build -trimpath -ldflags="$ldflags" -o "$binary_dir/water-update" ./cmd/water-update
+runtime_linker_flags="-extldflags '-Wl,-rpath,\$ORIGIN/lib'"
+go build -trimpath -tags=novulkan,nowayland -ldflags="$ldflags $runtime_linker_flags" -o "$binary_dir/water" ./cmd/water
+go build -trimpath -ldflags="$ldflags $runtime_linker_flags" -o "$binary_dir/water-server" ./cmd/water-server
+go build -trimpath -ldflags="$ldflags $runtime_linker_flags" -o "$binary_dir/water-update" ./cmd/water-update
 
 rm -rf "$stage_dir"
 mkdir -p "$stage_dir"
@@ -115,5 +119,12 @@ fi
 rm -f "$archive"
 tar -C "$stage_dir" -czf "$archive" "$gui_installed_name" "$server_installed_name" "$supervisor_installed_name" "$updater_installed_name" Licenses
 
-echo "Built $archive"
-echo "Run with: tar xzf $(basename "$archive") && ./$gui_installed_name"
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags="-s -w -X main.guiName=$gui_installed_name -X main.loaderName=ld-musl-$arch.so.1" \
+  -o "$binary_dir/water-portable" ./cmd/water-portable
+"$python_bin" scripts/package-linux-portable.py "$arch" "$binary_dir/water-portable" "$stage_dir" \
+  "$portable" "$(dirname "$(dirname "$WATER_LINUX_SYSROOT")")/downloads/$arch"
+
+echo "Built $portable"
+echo "Run with: ./dist/$(basename "$portable")"
+echo "Built system-runtime archive: $archive"

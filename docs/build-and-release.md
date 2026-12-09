@@ -46,7 +46,7 @@ WATER_APP_VARIANT=release bash scripts/build-go-macos-app.sh
 python3 scripts/prepare-linux-sysroot.py arm64
 source target/linux-musl-dynamic/arm64/env.sh
 WATER_APP_VARIANT=release bash scripts/build-go-linux.sh
-# Repeat with amd64 for the other Linux archive.
+# Repeat with amd64 for the other Linux architecture.
 
 # Cross-build both Windows architectures on macOS or Linux (no Windows host).
 WATER_APP_VARIANT=release bash scripts/build-go-windows.sh all
@@ -72,7 +72,16 @@ For Authenticode signing, provide `WINDOWS_SIGN_P12`, `WINDOWS_SIGN_PASSWORD_FIL
 
 The native Windows alternative is `scripts/build-go-windows.ps1 -Arch amd64` (or `arm64`), with optional `-Python`. It builds the same package layout. Windows update checking/download uses the release metadata, but in-app installation remains explicitly unsupported despite the packaged helper.
 
-For local multi-platform releases on macOS, run Windows, macOS and Linux builds on the Mac. Prepare each Linux target with `python3 scripts/prepare-linux-sysroot.py <amd64|arm64>` and source its generated `env.sh` before `build-go-linux.sh`; the host needs Python 3.12+, Zig and pkg-config. The downloaded sysroot and generated wrappers remain under ignored `target/linux-musl-dynamic/` (override with `WATER_LINUX_SYSROOT_CACHE`); no target executable is run. Linux release packages always use dynamic musl, including when built on Linux. Their standard `/lib/ld-musl-*.so.1` loader, X11 and Mesa EGL/GL libraries come from the target system (on Alpine, install the X11 runtime plus `mesa-egl`, `mesa-gl` and `mesa-gles` through `apk`). The GUI uses the X11 backend and builds Gio screenshot support with `novulkan,nowayland`; glibc is not required. Build sequentially because the embedded payload set is shared. Only the current host OS/architecture receives runtime validation; cross targets do not require separate platform verification for publication.
+For local multi-platform releases on macOS, run Windows, macOS and Linux builds on the Mac. Prepare each Linux target with `python3 scripts/prepare-linux-sysroot.py <amd64|arm64>` and source its generated `env.sh` before `build-go-linux.sh`; the host needs Python 3.12+, Zig and pkg-config. The downloaded sysroot and generated wrappers remain under ignored `target/linux-musl-dynamic/` (override with `WATER_LINUX_SYSROOT_CACHE`); no target executable is run. Linux release packages always use dynamic musl, including when built on Linux. The GUI uses the X11 backend and builds Gio screenshot support with `novulkan,nowayland`; glibc is not required. Build sequentially because the embedded payload set is shared. Only the current host OS/architecture receives runtime validation; cross targets do not require separate platform verification for publication.
+
+### Linux distribution
+
+The build produces two files in `dist/` for each architecture and variant.
+
+- Distribute `water[-dev]-VERSION-{aarch64,x86_64}-linux` for direct use. Set its executable bit with `chmod +x` if needed and run the downloaded file. It requires an X11 display and a writable, executable user cache. On first launch the static launcher extracts the application and pinned Alpine musl, X11 and Mesa libraries into a private, package-specific directory under `$XDG_CACHE_HOME` (default `~/.cache`). Later launches reuse that directory. The bundled Mesa software driver provides rendering without a system musl installation. The terminal uses the host shell. Update this edition by replacing the downloaded executable.
+- Keep `water[-dev]-VERSION-{aarch64,x86_64}-linux.tar.gz` for existing archive installations and their in-app updates. Extract all components together. This edition uses the target system's `/lib/ld-musl-*.so.1` loader and X11/Mesa libraries. On Alpine, install the X11 runtime and `mesa-egl`, `mesa-gl` and `mesa-gles` through `apk`.
+
+The single-file payload records the bundled runtime package versions, checksums, declared licenses and source locations from `scripts/linux-musl-runtime-packages.json`. Include both Linux files in the asset inventory and verify each uploaded file's size and SHA256 when publishing.
 
 A release may additionally publish `SHA256SUMS`, its detached SHA256/RSA signature `SHA256SUMS.sig`, and the public signing certificate `release-signing-certificate.pem`. This binds the archive bytes, including Linux archives, to the signer. Verify the manifest signature using the public key extracted from a separately trusted copy of the certificate, then verify archive hashes. This supplements platform signatures; it is not an OS trust-store installation or notarization claim.
 
@@ -103,7 +112,7 @@ are not updates: increment `WATER_APP_VERSION` when publishing an update.
 macOS uses `Water-VERSION-macOS-ARCH.zip` for release and
 `Water Dev-VERSION-macOS-ARCH.zip` for dev, where ARCH is arm64 or amd64
 (GitHub replaces spaces with periods); Linux uses `water[-dev]-VERSION-{aarch64,x86_64}-linux.tar.gz`.
-Publish Linux packages to the matching release after building them with the target Linux libraries.
+The Linux in-app updater selects the archive asset. Single-file installations use manual replacement as described in [Linux distribution](#linux-distribution).
 macOS development machines sign locally with the same certificate as CI; the
 signing-only workflow remains a fallback for machines without local signing.
 
