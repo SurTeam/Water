@@ -1,6 +1,9 @@
 package govt
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // Bound the whole record as well as the ignored base64 message. Only root
 // records are supported; unknown fields (including job identifiers) are ignored
@@ -88,4 +91,26 @@ func (e *Emulator) ResetAgentStatus() {
 	defer e.mu.Unlock()
 	e.programStatusState, e.programStatusApp = "", ""
 	e.progress.Store(0)
+	e.titleMu.Lock()
+	e.title = ""
+	e.titleUpdatedAt = time.Time{}
+	e.titleFromReplay = false
+	e.titleMu.Unlock()
+}
+
+// ResetTitleIfStale discards an OSC title that came from replay or was set
+// before cutoff, preserving titles emitted by a newly started foreground run.
+func (e *Emulator) ResetTitleIfStale(cutoff time.Time) bool {
+	e.titleMu.Lock()
+	defer e.titleMu.Unlock()
+	if e.title == "" {
+		return false
+	}
+	if e.titleFromReplay || e.titleUpdatedAt.Before(cutoff) {
+		e.title = ""
+		e.titleUpdatedAt = time.Time{}
+		e.titleFromReplay = false
+		return true
+	}
+	return false
 }

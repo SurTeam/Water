@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/SurTeam/Water/internal/goclient"
 	"github.com/google/uuid"
@@ -26,9 +27,10 @@ type terminalWorker struct {
 	started      bool
 	subscription *goclient.TerminalSubscription
 	events       <-chan goclient.TerminalPush
-	config       *bool
-	reset        atomic.Bool
-	err          error
+	config           *bool
+	reset            atomic.Bool
+	staleTitleCutoff time.Time
+	err              error
 }
 
 func (t *terminalClient) startWorkerLocked(c *WorkspaceClient) {
@@ -101,6 +103,65 @@ func (t *terminalClient) queueConfig(enabled bool) {
 		default:
 		}
 	}
+}
+
+func (t *terminalClient) queueAgentReset() {
+	w := &t.worker
+	w.mu.Lock()
+	if t.closed.Load() {
+		w.mu.Unlock()
+		return
+	}
+	if !w.started {
+		w.mu.Unlock()
+		t.parseMu.Lock()
+		t.mu.RLock()
+		emu := t.emu
+		t.mu.RUnlock()
+		if emu != nil {
+			emu.ResetAgentStatus()
+		}
+		t.lastOSCStatus = ""
+		t.parseMu.Unlock()
+		return
+	}
+	w.reset.Store(true)
+	if w.wake != nil {
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+	}
+	w.mu.Unlock()
+}
+
+func (t *terminalClient) queueStaleTitleReset(cutoff time.Time) {
+	w := &t.worker
+	w.mu.Lock()
+	if t.closed.Load() {
+		w.mu.Unlock()
+		return
+	}
+	if !w.started {
+		w.mu.Unlock()
+		t.mu.RLock()
+		emu := t.emu
+		t.mu.RUnlock()
+		if emu != nil {
+			emu.ResetTitleIfStale(cutoff)
+		}
+		return
+	}
+	if cutoff.After(w.staleTitleCutoff) {
+		w.staleTitleCutoff = cutoff
+	}
+	if w.wake != nil {
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+	}
+	w.mu.Unlock()
 }
 
 func (t *terminalClient) failOutput(c *WorkspaceClient, err error) {
@@ -216,6 +277,8 @@ func (t *terminalClient) runOutputWorker(c *WorkspaceClient) {
 		}
 		cfg := w.config
 		w.config = nil
+		staleCutoff := w.staleTitleCutoff
+		w.staleTitleCutoff = time.Time{}
 		events := w.events
 		subscription := w.subscription
 		var push *goclient.TerminalPush
@@ -230,6 +293,7 @@ func (t *terminalClient) runOutputWorker(c *WorkspaceClient) {
 		if cfg != nil {
 			t.setScrollbackOnClearScreen(*cfg)
 		}
+		metadataReset := false
 		if w.reset.Swap(false) {
 			t.parseMu.Lock()
 			t.mu.RLock()
@@ -237,7 +301,26 @@ func (t *terminalClient) runOutputWorker(c *WorkspaceClient) {
 				t.emu.ResetAgentStatus()
 			}
 			t.mu.RUnlock()
+			t.lastOSCStatus = ""
 			t.parseMu.Unlock()
+			metadataReset = true
+		} else if !staleCutoff.IsZero() {
+			t.mu.RLock()
+			emu := t.emu
+			t.mu.RUnlock()
+			if emu != nil && emu.ResetTitleIfStale(staleCutoff) {
+				metadataReset = true
+			}
+		}
+		if metadataReset {
+			t.dirty.Store(true)
+			c.mu.RLock()
+			notify := c.outputWake
+			c.mu.RUnlock()
+			select {
+			case notify <- struct{}{}:
+			default:
+			}
 		}
 		if push == nil {
 			select {

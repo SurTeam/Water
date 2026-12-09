@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProgramStatusQueryOrderingAndReplay(t *testing.T) {
@@ -88,12 +89,35 @@ func TestProgramStatusClearAndRunResetDiscardProgress(t *testing.T) {
 	if _, ok := e.ProgressState(); ok {
 		t.Fatal("clear revived old progress")
 	}
-	e.Write([]byte("\x1b]9;4;3\x07\x1b]7501;state=done:app=pi\x07"))
+	e.Write([]byte("\x1b]0;root@OpenWrt-Lab2: ~\x07\x1b]9;4;3\x07\x1b]7501;state=done:app=pi\x07"))
 	e.ResetAgentStatus()
 	if _, _, ok := e.ProgramStatus(); ok {
 		t.Fatal("status survived run reset")
 	}
 	if _, ok := e.ProgressState(); ok {
 		t.Fatal("progress survived run reset")
+	}
+	if got := e.Title(); got != "" {
+		t.Fatalf("title survived run reset: %q", got)
+	}
+}
+
+func TestResetTitleIfStaleDistinguishesReplayOldAndRecentTitles(t *testing.T) {
+	e := New(80, 24, 10)
+	defer e.Close()
+
+	// Replayed titles are always treated as stale when a new foreground run starts.
+	e.WriteReplay([]byte("\x1b]0;root@OpenWrt-Lab2: ~\x07"))
+	if !e.ResetTitleIfStale(time.Now().Add(-time.Hour)) || e.Title() != "" {
+		t.Fatalf("replayed title not cleared: %q", e.Title())
+	}
+
+	// Live title emitted before cutoff is cleared; recent live title is preserved.
+	e.Write([]byte("\x1b]2;Fresh Agent Title\x07"))
+	if e.ResetTitleIfStale(time.Now().Add(-time.Second)) || e.Title() != "Fresh Agent Title" {
+		t.Fatalf("recent live title unexpectedly cleared: %q", e.Title())
+	}
+	if !e.ResetTitleIfStale(time.Now().Add(time.Second)) || e.Title() != "" {
+		t.Fatalf("old live title not cleared: %q", e.Title())
 	}
 }

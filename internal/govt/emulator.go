@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	xterm "github.com/SurTeam/Water/internal/xterm"
 )
@@ -111,8 +112,10 @@ type Emulator struct {
 	responseBytes     int
 	suppressResponses bool
 
-	titleMu sync.RWMutex
-	title   string
+	titleMu         sync.RWMutex
+	title           string
+	titleUpdatedAt  time.Time
+	titleFromReplay bool
 
 	linkParser           osc8Parser
 	defaultColors        atomic.Pointer[[259]uint32]
@@ -165,6 +168,8 @@ func New(cols, rows, scrollback int) *Emulator {
 	e.term.OnTitleChange(func(title string) {
 		e.titleMu.Lock()
 		e.title = title
+		e.titleUpdatedAt = time.Now()
+		e.titleFromReplay = e.suppressResponses
 		e.titleMu.Unlock()
 	})
 	return e

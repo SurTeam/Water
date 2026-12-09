@@ -714,3 +714,84 @@ func TestNotificationClickWakesWindowAndFocusesTargetPane(t *testing.T) {
 		t.Fatalf("expected 5 show calls total, got %d", len(platform.shows))
 	}
 }
+
+func TestSidebarAgentClearsStaleOSCTitleAcrossForegroundTransitions(t *testing.T) {
+	c := NewWorkspaceClientWithConnection(nil, nil, goconfig.Default(), "")
+	model := gomodel.New()
+	ws := model.CreateWorkspace("Computer Use")
+	_, pane, err := model.CreateTab(ws, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := uuid.New()
+	if err := model.InstallTerminal(pane, gomodel.TerminalMeta{TerminalID: terminal, ProcessName: "zsh", ProcessPID: 100, ProcessStarted: "100"}); err != nil {
+		t.Fatal(err)
+	}
+	emu := govt.New(80, 24, 10)
+	defer emu.Close()
+	c.terminals[terminal] = &terminalClient{id: terminal, emu: emu}
+
+	agyProfile := goagent.Profile{
+		ID:           "7d9854b7-5dc1-4423-971f-6d1c6031c103",
+		Name:         "Agy",
+		Enabled:      true,
+		StatusSource: "osc",
+		OSCApp:       "antigravity",
+		Rules: []goagent.Rule{{All: []goagent.Condition{{Field: "executable", Op: "exact", Value: "agy"}}}},
+	}
+	agyDetected := func(pid int) *goagent.DetectedAgent {
+		p := agyProfile
+		run := goagent.Process{Name: "agy", PID: pid, PGID: pid, Started: fmt.Sprintf("%d", pid), Args: []string{"agy"}}
+		return &goagent.DetectedAgent{Kind: p.ID, Profile: &p, Run: &run}
+	}
+
+	// 1. ssh sets an OSC title, exits back to zsh, then agy starts without emitting OSC 0/2.
+	model.SetTerminalForegroundIdentity(terminal, goagent.Process{Name: "ssh", PID: 200, Started: "200"}, nil)
+	c.applyState(model.Dump())
+	emu.Write([]byte("\x1b]0;root@OpenWrt-Lab2: ~\x07"))
+	if got := emu.Title(); got != "root@OpenWrt-Lab2: ~" {
+		t.Fatalf("expected ssh title before exit, got %q", got)
+	}
+	model.SetTerminalForegroundIdentity(terminal, goagent.Process{Name: "zsh", PID: 100, Started: "100"}, nil)
+	c.applyState(model.Dump())
+	if got := emu.Title(); got != "" {
+		t.Fatalf("expected stale ssh title cleared on return to zsh, got %q", got)
+	}
+	model.SetTerminalForegroundIdentity(terminal, goagent.Process{Name: "agy", PID: 300, Started: "300"}, agyDetected(300))
+	c.applyState(model.Dump())
+	agents := c.sidebarAgents(c.state)
+	if len(agents) != 1 || agents[0].label != "Agy" || agents[0].titleSource != "kind" {
+		t.Fatalf("expected Agy fallback title after ssh->zsh->agy, got %#v", agents)
+	}
+
+	// 2. Return to zsh with a replayed stale OSC title, then launch agy -> cleared.
+	model.SetTerminalForegroundIdentity(terminal, goagent.Process{Name: "zsh", PID: 100, Started: "100"}, nil)
+	c.applyState(model.Dump())
+	emu.WriteReplay([]byte("\x1b]0;root@OpenWrt-Lab2: ~\x07"))
+	model.SetTerminalForegroundIdentity(terminal, goagent.Process{Name: "agy", PID: 301, Started: "301"}, agyDetected(301))
+	c.applyState(model.Dump())
+	agents = c.sidebarAgents(c.state)
+	if len(agents) != 1 || agents[0].label != "Agy" || agents[0].titleSource != "kind" {
+		t.Fatalf("expected replayed stale title cleared on zsh->agy, got %#v", agents)
+	}
+
+	// 3. Return to zsh, launch codex which immediately emits a live OSC title before poll -> preserved.
+	model.SetTerminalForegroundIdentity(terminal, goagent.Process{Name: "zsh", PID: 100, Started: "100"}, nil)
+	c.applyState(model.Dump())
+	emu.Write([]byte("\x1b]0;Codex live task\x07"))
+	model.SetTerminalForegroundIdentity(terminal, goagent.Process{Name: "codex", PID: 400, Started: "400"}, goagent.Detect("codex", []string{"codex"}))
+	c.applyState(model.Dump())
+	agents = c.sidebarAgents(c.state)
+	if len(agents) != 1 || agents[0].label != "Codex live task" || agents[0].titleSource != "osc" {
+		t.Fatalf("expected fresh agent OSC title preserved, got %#v", agents)
+	}
+
+	// 4. Exited agent keeps its own OSC title.
+	exitCode := int32(0)
+	model.SetTerminalExit(terminal, &exitCode)
+	c.applyState(model.Dump())
+	agents = c.sidebarAgents(c.state)
+	if len(agents) != 1 || agents[0].label != "Codex live task" || agents[0].titleSource != "osc" || agents[0].status != "Completed" {
+		t.Fatalf("expected exited agent to keep its OSC title, got %#v", agents)
+	}
+}

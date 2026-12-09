@@ -192,8 +192,26 @@ type terminalClient struct {
 	// pendingInput holds paste/backpressure bytes that must leave the frame
 	// thread. Ordinary large pastes are paced here so cooked PTY programs do
 	// not lose input past MAX_CANON/MAX_INPUT.
-	pendingInput []byte
-	inputPumping bool
+	pendingInput   []byte
+	inputPumping   bool
+	lastForeground foregroundIdentity
+}
+
+// Grace window when transitioning from a non-Agent foreground process to an
+// Agent: an OSC 0/2 title set inside this window may belong to the newly
+// started Agent before the 500 ms server poll reported it, whereas older or
+// replayed titles belonged to a previous command or shell prompt.
+const staleAgentTitleGrace = 2 * time.Second
+
+func terminalForegroundIdentity(summary terminalSummary) foregroundIdentity {
+	if !terminalProcessRunning(summary.Process) {
+		return foregroundIdentity{}
+	}
+	name := strings.TrimSpace(summary.ProcessName)
+	if name == "" {
+		return foregroundIdentity{}
+	}
+	return foregroundIdentity{name: name, pid: summary.ProcessPID, started: summary.ProcessStarted}
 }
 
 // Input after which the first output event may bypass the publication window.
@@ -1291,11 +1309,37 @@ func (c *WorkspaceClient) applyState(state gomodel.StateDump) {
 			currentRuns[nativeUUID(a["terminal_id"])] = run
 		}
 	}
-	for id, previous := range previousRuns {
-		if !reflect.DeepEqual(previous, currentRuns[id]) {
-			if term := c.terminals[id]; term != nil {
-				term.worker.reset.Store(true)
+	var resetAgent []*terminalClient
+	var resetStaleTitle []*terminalClient
+	var prevForeground map[uuid.UUID]foregroundIdentity
+	for id, term := range c.terminals {
+		prevFG := term.lastForeground
+		if prevFG.name == "" {
+			if prevForeground == nil {
+				prevForeground = make(map[uuid.UUID]foregroundIdentity)
+				for _, cmd := range foregroundCommands(c.state) {
+					prevForeground[cmd.terminal] = cmd.identity
+				}
 			}
+			prevFG = prevForeground[id]
+		}
+		summary, stillWanted := wanted[id]
+		if !stillWanted {
+			continue
+		}
+		currFG := terminalForegroundIdentity(summary)
+		if currFG.name != "" {
+			term.lastForeground = currFG
+		}
+		prevRun, wasAgent := previousRuns[id]
+		currRun, isAgent := currentRuns[id]
+		switch {
+		case wasAgent && (!isAgent || !reflect.DeepEqual(prevRun, currRun)):
+			resetAgent = append(resetAgent, term)
+		case !isAgent && prevFG.name != "" && currFG.name != "" && prevFG != currFG:
+			resetAgent = append(resetAgent, term)
+		case !wasAgent && isAgent && prevFG.name != "":
+			resetStaleTitle = append(resetStaleTitle, term)
 		}
 	}
 	for id, ticket := range c.attaching {
@@ -1334,6 +1378,15 @@ func (c *WorkspaceClient) applyState(state gomodel.StateDump) {
 	}
 	for _, term := range update {
 		term.queueConfig(scrollbackOnClearScreen[term.id])
+	}
+	for _, term := range resetAgent {
+		term.queueAgentReset()
+	}
+	if len(resetStaleTitle) > 0 {
+		cutoff := time.Now().Add(-staleAgentTitleGrace)
+		for _, term := range resetStaleTitle {
+			term.queueStaleTitleReset(cutoff)
+		}
 	}
 	for _, summary := range add {
 		c.mu.Lock()
@@ -1499,9 +1552,10 @@ func (c *WorkspaceClient) attachTerminalAsync(summary terminalSummary, scrollbac
 	term := &terminalClient{
 		id: summary.TerminalID, emu: emu, lastSeq: last, scrollbackOnClearScreen: scrollbackOnClearScreen,
 		cols: attached.Size.Columns, rows: attached.Size.Lines,
-		view:       view,
-		worker:     terminalWorker{subscription: subscription},
-		echoSignal: make(chan struct{}, 1),
+		view:           view,
+		worker:         terminalWorker{subscription: subscription},
+		echoSignal:     make(chan struct{}, 1),
+		lastForeground: terminalForegroundIdentity(summary),
 	}
 	term.input = &TerminalInput{
 		OnShortcut:            c.dispatchWindowShortcut,
