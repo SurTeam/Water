@@ -20,12 +20,8 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 $env:GOOS = 'windows'; $env:GOARCH = $Arch; $env:CGO_ENABLED = '0'
 $suffix = if ($variant -eq 'dev') { '-dev' } else { '' }
 $gui = "water$suffix.exe"
-$server = if ($variant -eq 'dev') { 'water-srv-dev.exe' } else { 'water-server.exe' }
-foreach ($item in @(@('water',$gui), @('water-server',$server), @('water-update',"water-update$suffix.exe"))) {
-    & go build -trimpath -ldflags $flags -o (Join-Path $stage $item[1]) "./cmd/$($item[0])"
-    if ($LASTEXITCODE) { throw "Build failed: $($item[0])" }
-}
-Copy-Item (Join-Path $stage $server) (Join-Path $stage "water-pty$suffix.exe") -Force
+& go build -trimpath -ldflags $flags -o (Join-Path $stage $gui) "./cmd/water"
+if ($LASTEXITCODE) { throw "Build failed: water" }
 $licenses = @('third_party/ebiten/LICENSE','third_party/ebiten/NOTICE.md','third_party/ebiten/WATER_CHANGES.md','third_party/typesetting/LICENSE','third_party/typesetting/WATER_CHANGES.md','third_party/typesetting/harfbuzz/LICENSE','internal/xterm/LICENSE','internal/goserver/webassets/xterm-LICENSE.txt','internal/goserver/webassets/jsqr-LICENSE.txt','internal/goserver/webassets/fit-LICENSE.txt')
 foreach ($file in $licenses) {
     $dest = Join-Path $stage "Licenses/$file"
@@ -58,6 +54,9 @@ foreach ($entry in $moduleDirectories) {
 }
 Copy-Item internal/goremote/payloads/manifest.json (Join-Path $stage 'payload-manifest.json') -Force
 New-Item -ItemType Directory -Force dist | Out-Null
+$standalone = Join-Path $root "dist/water$suffix-$version-windows-$Arch.exe"
+Copy-Item (Join-Path $stage $gui) $standalone -Force
+Write-Output "Built $standalone"
 $archive = Join-Path $root "dist/water$suffix-$version-windows-$Arch.zip"
 Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
 Get-FileHash $archive -Algorithm SHA256 | Format-List

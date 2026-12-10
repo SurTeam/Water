@@ -50,16 +50,10 @@ case "$variant" in
   dev)
     package_name="water-dev"
     gui_installed_name="water-dev"
-    server_installed_name="water-srv-dev"
-    supervisor_installed_name="water-pty-dev"
-    updater_installed_name="water-update-dev"
     ;;
   release)
     package_name="water"
     gui_installed_name="water"
-    server_installed_name="water-server"
-    supervisor_installed_name="water-pty"
-    updater_installed_name="water-update"
     ;;
   *)
     echo "error: WATER_APP_VARIANT must be dev or release" >&2
@@ -91,6 +85,7 @@ stage_dir="$build_dir/package"
 dist_dir="$root_dir/dist"
 archive="$dist_dir/$package_name-$version-$arch-linux.tar.gz"
 portable="$dist_dir/$package_name-$version-$arch-linux"
+deb_package="$dist_dir/${package_name}_${version}_${target_arch}.deb"
 python_bin="${WATER_PYTHON:-${HOME}/.venv/bin/python}"
 if [[ ! -x "$python_bin" ]]; then python_bin="$(command -v python3)"; fi
 
@@ -101,30 +96,33 @@ WATER_APP_VARIANT="$variant" WATER_APP_VERSION="$version" \
 # Gio is used for offscreen screenshots; the window backend is Ebitengine X11.
 runtime_linker_flags="-extldflags '-Wl,-rpath,\$ORIGIN/lib'"
 go build -trimpath -tags=novulkan,nowayland -ldflags="$ldflags $runtime_linker_flags" -o "$binary_dir/water" ./cmd/water
-go build -trimpath -ldflags="$ldflags $runtime_linker_flags" -o "$binary_dir/water-server" ./cmd/water-server
-go build -trimpath -ldflags="$ldflags $runtime_linker_flags" -o "$binary_dir/water-update" ./cmd/water-update
 
 rm -rf "$stage_dir"
 mkdir -p "$stage_dir"
 install -m 755 "$binary_dir/water" "$stage_dir/$gui_installed_name"
-install -m 755 "$binary_dir/water-server" "$stage_dir/$server_installed_name"
-# Give the PTY owner a distinct process name while sharing the server build.
-install -m 755 "$binary_dir/water-server" "$stage_dir/$supervisor_installed_name"
-install -m 755 "$binary_dir/water-update" "$stage_dir/$updater_installed_name"
 bash "$root_dir/scripts/package-licenses.sh" "$stage_dir/Licenses"
 if [[ -d "$WATER_LINUX_SYSROOT/usr/share/water-musl-licenses" ]]; then
   cp -R "$WATER_LINUX_SYSROOT/usr/share/water-musl-licenses" "$stage_dir/Licenses/linux-musl"
 fi
 
 rm -f "$archive"
-tar -C "$stage_dir" -czf "$archive" "$gui_installed_name" "$server_installed_name" "$supervisor_installed_name" "$updater_installed_name" Licenses
+tar -C "$stage_dir" -czf "$archive" "$gui_installed_name" Licenses
 
 CGO_ENABLED=0 go build -trimpath \
   -ldflags="-s -w -X main.guiName=$gui_installed_name -X main.loaderName=ld-musl-$arch.so.1" \
   -o "$binary_dir/water-portable" ./cmd/water-portable
 "$python_bin" scripts/package-linux-portable.py "$arch" "$binary_dir/water-portable" "$stage_dir" \
   "$portable" "$(dirname "$(dirname "$WATER_LINUX_SYSROOT")")/downloads/$arch"
+"$python_bin" scripts/package-linux-deb.py \
+  --arch "$arch" \
+  --variant "$variant" \
+  --version "$version" \
+  --package-dir "$stage_dir" \
+  --downloads "$(dirname "$(dirname "$WATER_LINUX_SYSROOT")")/downloads/$arch" \
+  --assets-dir "$root_dir/assets/macos" \
+  --output "$deb_package"
 
 echo "Built $portable"
 echo "Run with: ./dist/$(basename "$portable")"
+echo "Built Debian package: $deb_package"
 echo "Built system-runtime archive: $archive"

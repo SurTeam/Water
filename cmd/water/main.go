@@ -1,14 +1,18 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 
+	"github.com/SurTeam/Water/internal/gobuild"
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/goremote"
+	"github.com/SurTeam/Water/internal/goservercmd"
 	"github.com/SurTeam/Water/internal/gotui"
 	"github.com/SurTeam/Water/internal/gouiapp"
+	"github.com/SurTeam/Water/internal/goupdate"
 )
 
 func main() {
@@ -20,6 +24,29 @@ func main() {
 			prompt = args[1]
 		}
 		if goremote.RunAskpass(prompt) != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if len(args) > 0 && args[0] == goservercmd.ServerFlag {
+		goservercmd.Run(args[1:], true)
+		return
+	}
+	if len(args) > 0 && args[0] == "--pty-supervisor" {
+		goservercmd.Run(args, false)
+		return
+	}
+	if len(args) > 0 && args[0] == goupdate.InstallerArgument {
+		if len(args) == 2 && args[1] == "--version" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"build_variant": gobuild.Variant, "version": gobuild.Version})
+			return
+		}
+		if len(args) != 2 {
+			fmt.Fprintln(os.Stderr, "water: this helper is launched by Water's in-app updater")
+			os.Exit(1)
+		}
+		if err := goupdate.RunInstaller(args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "water-update:", err)
 			os.Exit(1)
 		}
 		return

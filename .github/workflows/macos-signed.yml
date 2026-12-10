@@ -278,10 +278,7 @@ jobs:
         run: |
           set -euo pipefail
           app_dir="$RUNNER_TEMP/water-signing/$APP_NAME.app"
-          test -x "$app_dir/Contents/MacOS/$SERVER_BINARY"
-          test -x "$app_dir/Contents/MacOS/$SUPERVISOR_BINARY"
           test -x "$app_dir/Contents/MacOS/$GUI_BINARY"
-          test -x "$app_dir/Contents/MacOS/$UPDATER_BINARY"
 
           entitlements="$RUNNER_TEMP/water-entitlements.plist"
           cat > "$entitlements" <<'EOF'
@@ -308,17 +305,21 @@ jobs:
           EOF
           plutil -lint "$entitlements" >/dev/null
 
-          # Sign nested executables before the containing app bundle.
-          # Detached server/PTY helpers disclaim LaunchServices ownership, so they must
-          # carry the app bundle identifier and TCC entitlements to match System Settings.
-          codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
-            "$app_dir/Contents/MacOS/$UPDATER_BINARY"
-          codesign --force --options runtime --timestamp --identifier "$BUNDLE_ID" \
-            --entitlements "$entitlements" --sign "$CODESIGN_IDENTITY" \
-            "$app_dir/Contents/MacOS/$SERVER_BINARY"
-          codesign --force --options runtime --timestamp --identifier "$BUNDLE_ID" \
-            --entitlements "$entitlements" --sign "$CODESIGN_IDENTITY" \
-            "$app_dir/Contents/MacOS/$SUPERVISOR_BINARY"
+          # Sign optional legacy helpers if present, then the merged main binary
+          # and containing app bundle. Detached server/PTY roles disclaim
+          # LaunchServices ownership, so they must carry the app bundle identifier
+          # and TCC entitlements to match System Settings.
+          if [[ -x "$app_dir/Contents/MacOS/$UPDATER_BINARY" ]]; then
+            codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" \
+              "$app_dir/Contents/MacOS/$UPDATER_BINARY"
+          fi
+          for helper in "$SERVER_BINARY" "$SUPERVISOR_BINARY"; do
+            if [[ -x "$app_dir/Contents/MacOS/$helper" ]]; then
+              codesign --force --options runtime --timestamp --identifier "$BUNDLE_ID" \
+                --entitlements "$entitlements" --sign "$CODESIGN_IDENTITY" \
+                "$app_dir/Contents/MacOS/$helper"
+            fi
+          done
           codesign --force --options runtime --timestamp --identifier "$BUNDLE_ID" \
             --entitlements "$entitlements" --sign "$CODESIGN_IDENTITY" \
             "$app_dir/Contents/MacOS/$GUI_BINARY"

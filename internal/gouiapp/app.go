@@ -24,6 +24,7 @@ import (
 	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/SurTeam/Water/internal/goremote"
 	"github.com/SurTeam/Water/internal/goserver"
+	"github.com/SurTeam/Water/internal/goservercmd"
 	"github.com/SurTeam/Water/internal/goui"
 	"github.com/SurTeam/Water/internal/goupdate"
 )
@@ -328,12 +329,13 @@ func startDetachedServerWithRecovery(socket, configPath, buildVariant string, em
 	if err != nil {
 		return err
 	}
-	serverPath, err := resolveSiblingServer(exe, buildVariant)
+	serverPath, serverPrefix, err := resolveServerCommand(exe, buildVariant)
 	if err != nil {
 		return err
 	}
 
-	args := []string{"--control-socket", socket, "--config", configPath, "--daemonize"}
+	args := append([]string{}, serverPrefix...)
+	args = append(args, "--control-socket", socket, "--config", configPath, "--daemonize")
 	if empty {
 		args = append(args, "--empty-workspace")
 	}
@@ -353,6 +355,41 @@ func startDetachedServerWithRecovery(socket, configPath, buildVariant string, em
 		return fmt.Errorf("could not start water-server: %s", message)
 	}
 	return nil
+}
+
+func matchesServerDescriptor(candidate string, prefixArgs []string, variant string) error {
+	info, err := os.Stat(candidate)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("is a directory")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	args := append(append([]string{}, prefixArgs...), "--server-info")
+	cmd := exec.CommandContext(ctx, candidate, args...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	raw, err := cmd.Output()
+	cancel()
+	if err != nil {
+		return fmt.Errorf("descriptor unavailable: %w", err)
+	}
+	var descriptor goprotocol.Descriptor
+	if json.Unmarshal(raw, &descriptor) != nil || descriptor.BuildVariant != variant || descriptor.ProtocolVersion != goprotocol.ProtocolVersion || descriptor.APISignature != goprotocol.APISignature || descriptor.ServerRevision != gobuild.ServerRevision {
+		return fmt.Errorf("variant, protocol or server revision differs")
+	}
+	return nil
+}
+
+func resolveServerCommand(executable, variant string) (string, []string, error) {
+	if matchesServerDescriptor(executable, []string{goservercmd.ServerFlag}, variant) == nil {
+		return executable, []string{goservercmd.ServerFlag}, nil
+	}
+	sibling, err := resolveSiblingServer(executable, variant)
+	if err != nil {
+		return "", nil, err
+	}
+	return sibling, nil, nil
 }
 
 func resolveSiblingServer(executable, variant string) (string, error) {
@@ -379,27 +416,8 @@ func resolveSiblingServer(executable, variant string) (string, error) {
 			continue
 		}
 		seen[candidate] = true
-		info, err := os.Stat(candidate)
-		if err != nil {
+		if err := matchesServerDescriptor(candidate, nil, variant); err != nil {
 			failures = append(failures, candidate+": "+err.Error())
-			continue
-		}
-		if info.IsDir() {
-			failures = append(failures, candidate+": is a directory")
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, candidate, "--server-info")
-		cmd.WaitDelay = 250 * time.Millisecond
-		raw, err := cmd.Output()
-		cancel()
-		if err != nil {
-			failures = append(failures, filepath.Base(candidate)+": descriptor unavailable: "+err.Error())
-			continue
-		}
-		var descriptor goprotocol.Descriptor
-		if json.Unmarshal(raw, &descriptor) != nil || descriptor.BuildVariant != variant || descriptor.ProtocolVersion != goprotocol.ProtocolVersion || descriptor.APISignature != goprotocol.APISignature || descriptor.ServerRevision != gobuild.ServerRevision {
-			failures = append(failures, filepath.Base(candidate)+": variant, protocol or server revision differs")
 			continue
 		}
 		return candidate, nil

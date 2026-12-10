@@ -51,3 +51,22 @@ func TestSiblingResolutionSkipsStaleServerBeforeRestart(t *testing.T) {
 		t.Fatal("release server accepted for dev GUI")
 	}
 }
+
+func TestResolveServerCommandPrefersMergedMainBinary(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	descriptor := goprotocol.Descriptor{BuildVariant: "dev", ServerRevision: gobuild.ServerRevision, ProtocolVersion: goprotocol.ProtocolVersion, APISignature: goprotocol.APISignature, Capabilities: goprotocol.ServerCapabilities()}
+	raw, _ := json.Marshal(descriptor)
+	merged := filepath.Join(dir, "water-dev")
+	script := "#!/bin/sh\nif [ \"$1\" = \"--internal-server\" ] && [ \"$2\" = \"--server-info\" ]; then printf '%s\\n' '" + string(raw) + "'; exit 0; fi\nexit 2\n"
+	if err := os.WriteFile(merged, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gotPath, gotPrefix, err := resolveServerCommand(merged, "dev")
+	if err != nil {
+		t.Fatalf("resolveServerCommand failed: %v", err)
+	}
+	if gotPath != merged || len(gotPrefix) != 1 || gotPrefix[0] != "--internal-server" {
+		t.Fatalf("unexpected server command: path=%q prefix=%v", gotPath, gotPrefix)
+	}
+}

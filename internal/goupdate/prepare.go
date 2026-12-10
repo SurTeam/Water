@@ -300,7 +300,11 @@ func prepare(ctx context.Context, client *http.Client, c Candidate, executable, 
 	if err = unpack(archive, extracted, platform); err != nil {
 		return nil, err
 	}
-	plan := &Plan{Directory: stage, Helper: filepath.Join(filepath.Dir(executable), helperName(variant)), Executable: executable, Arguments: args, ParentPID: os.Getpid()}
+	helper := executable
+	if siblingHelper := filepath.Join(filepath.Dir(executable), helperName(variant)); isRegularExecutable(siblingHelper) {
+		helper = siblingHelper
+	}
+	plan := &Plan{Directory: stage, Helper: helper, Executable: executable, Arguments: args, ParentPID: os.Getpid()}
 	newGUI := filepath.Join(extracted, gui)
 	if platform == "darwin" {
 		current := filepath.Dir(filepath.Dir(filepath.Dir(executable)))
@@ -311,7 +315,14 @@ func prepare(ctx context.Context, client *http.Client, c Candidate, executable, 
 		plan.Entries = []Entry{{candidate, current}}
 		newGUI = filepath.Join(candidate, "Contents", "MacOS", gui)
 	} else {
-		for _, name := range []string{gui, server, helperName(variant)} {
+		namesToReplace := []string{gui}
+		if _, e := os.Lstat(filepath.Join(extracted, server)); e == nil {
+			namesToReplace = append(namesToReplace, server)
+		}
+		if _, e := os.Lstat(filepath.Join(extracted, helperName(variant))); e == nil {
+			namesToReplace = append(namesToReplace, helperName(variant))
+		}
+		for _, name := range namesToReplace {
 			target := filepath.Join(parent, name)
 			info, e := os.Lstat(target)
 			if e != nil || !info.Mode().IsRegular() {
@@ -327,24 +338,41 @@ func prepare(ctx context.Context, client *http.Client, c Candidate, executable, 
 	if platform == "darwin" {
 		serverPath = filepath.Join(extracted, app, "Contents", "MacOS", server)
 	}
-	if info, e := os.Stat(serverPath); e != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return nil, fmt.Errorf("update server is missing or not executable")
-	}
-	for flag, want := range map[string]string{"--build-variant": variant, "--version": "water-server " + c.Version} {
-		out, e := exec.CommandContext(ctx, serverPath, flag).Output()
-		if e != nil || strings.TrimSpace(string(out)) != want {
-			return nil, fmt.Errorf("update server identity or version mismatch")
+	if isRegularExecutable(serverPath) {
+		for flag, want := range map[string]string{"--build-variant": variant, "--version": "water-server " + c.Version} {
+			out, e := exec.CommandContext(ctx, serverPath, flag).Output()
+			if e != nil || strings.TrimSpace(string(out)) != want {
+				return nil, fmt.Errorf("update server identity or version mismatch")
+			}
+		}
+	} else {
+		for flag, want := range map[string]string{"--build-variant": variant, "--version": "water-server " + c.Version} {
+			out, e := exec.CommandContext(ctx, newGUI, "--internal-server", flag).Output()
+			if e != nil || strings.TrimSpace(string(out)) != want {
+				return nil, fmt.Errorf("update server identity or version mismatch")
+			}
 		}
 	}
-	helperPath := filepath.Join(filepath.Dir(serverPath), helperName(variant))
-	out, e := exec.CommandContext(ctx, helperPath, "--version").Output()
+	helperPath := filepath.Join(filepath.Dir(newGUI), helperName(variant))
+	var helperOut []byte
+	var helperErr error
+	if isRegularExecutable(helperPath) {
+		helperOut, helperErr = exec.CommandContext(ctx, helperPath, "--version").Output()
+	} else {
+		helperOut, helperErr = exec.CommandContext(ctx, newGUI, InstallerArgument, "--version").Output()
+	}
 	var helperIdentity struct {
 		Variant string `json:"build_variant"`
 		Version string `json:"version"`
 	}
-	if e != nil || json.Unmarshal(out, &helperIdentity) != nil || helperIdentity.Variant != variant || helperIdentity.Version != c.Version {
+	if helperErr != nil || json.Unmarshal(helperOut, &helperIdentity) != nil || helperIdentity.Variant != variant || helperIdentity.Version != c.Version {
 		return nil, fmt.Errorf("update installer identity or version mismatch")
 	}
 	os.Remove(archive)
 	return plan, nil
+}
+
+func isRegularExecutable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
 }
