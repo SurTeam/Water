@@ -114,8 +114,19 @@ const (
 	hitChatResize
 	hitChatField
 	hitChatSend
+	hitChatStop
 	hitChatClear
 	hitChatSync
+	hitChatProvider
+	hitChatToolToggle
+	hitChatOption
+	hitChatMenuItem
+	hitChatNewSession
+	hitRightPanelTab
+	hitFileEntry
+	hitFileUp
+	hitPreviewBack
+	hitContextMenuAction
 )
 
 type automationHit struct {
@@ -345,9 +356,10 @@ type WorkspaceClient struct {
 	restoreTerminalFocus bool
 	remoteDestination    string
 
-	mu              sync.RWMutex
-	state           gomodel.StateDump
-	stateCacheMu    sync.Mutex
+	mu                  sync.RWMutex
+	state               gomodel.StateDump
+	workspaceDefaultCWD map[uuid.UUID]string
+	stateCacheMu        sync.Mutex
 	stateCache      *parsedStateCache
 	selection       windowSelection
 	nativeFocused   bool // Owned by the native frame loop.

@@ -391,6 +391,9 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 		w.chatInputRect = image.Rectangle{}
 	}
 
+	if w.contextMenu != nil {
+		w.drawContextMenu(c, dst)
+	}
 	notice := w.quitError
 	if notice == "" && connectionError != "" {
 		notice = c.trf("Connection closed: %s", connectionError)
@@ -521,8 +524,9 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 		w.hit(c, hitDividerRect, hitDivider, tab.ID, name)
 		return
 	}
+	paneFocused := tab.ActivePane == node.PaneID && !w.chatPanelHasFocus()
 	border := configColor(cfg.Theme.InactivePaneBorder, 0x292f35)
-	if tab.ActivePane == node.PaneID {
+	if paneFocused {
 		border = configColor(cfg.Theme.ActivePaneBorder, 0x35483f)
 	}
 	radius := w.dp(float64(cfg.UI.PaneCornerRadius))
@@ -573,7 +577,7 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 		w.invalidateOutput()
 	}
 	if dst != nil {
-		w.drawTerminal(c, dst, term, content, cw, lh, tab.ActivePane == node.PaneID && w.isFocused())
+		w.drawTerminal(c, dst, term, content, cw, lh, paneFocused && w.isFocused())
 		term.mu.RLock()
 		paneError := term.outputError
 		if term.inputError != "" {
@@ -588,7 +592,7 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 			w.round(dst, bar, w.dp(4), configColor(cfg.Theme.ChromeBackground, 0x171b20))
 			w.label(dst, c, bar.Inset(w.dp(6)), paneError, 11, configColor("#ef766f", 0), false)
 		}
-		if cfg.UI.DimInactivePanes && tab.ActivePane != node.PaneID {
+		if cfg.UI.DimInactivePanes && !paneFocused {
 			w.round(dst, r, radius, color.NRGBA{A: 55})
 		}
 	}

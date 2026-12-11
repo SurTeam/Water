@@ -162,7 +162,13 @@ type EbitengineWindow struct {
 	chatListRect              image.Rectangle
 	chatInputRect             image.Rectangle
 	chatEditor                widget.Editor
-	chatThreads               map[uuid.UUID]*chatThread
+	chatMu                    sync.Mutex
+	chatProvider              string
+	chatSessions              map[uuid.UUID]*protocolSession
+	rightPanelTab             string
+	chatMenu                  *chatDropdownMenu
+	contextMenu               *paneContextMenu
+	rightFiles                *rightFilesState
 	quitServer              func() error
 	newWindow               func() error
 	windowResult            chan error
@@ -501,7 +507,9 @@ func (w *EbitengineWindow) windowTitle() string {
 	return "Water"
 }
 func (w *EbitengineWindow) Attach(c *WorkspaceClient) { c.native.Store(w) }
-func (w *EbitengineWindow) Close()                    { w.once.Do(func() { close(w.done); w.fonts.close() }) }
+func (w *EbitengineWindow) Close() {
+	w.once.Do(func() { w.closeAllChatSessions(); close(w.done); w.fonts.close() })
+}
 func (w *EbitengineWindow) active() *WorkspaceClient {
 	w.multi.mu.RLock()
 	defer w.multi.mu.RUnlock()
@@ -753,7 +761,7 @@ func (w *EbitengineWindow) Update() error {
 	w.lastFrameSize, w.lastFrameScale, w.lastFocus, w.lastBlink, w.lastFontGeneration = w.size, w.scale, focused, blink, fontGeneration
 	// Active keys retain the 60 Hz input/repeat clock. Keyboard and pointer
 	// edits can be purely local; idle windows need no display-rate polling.
-	if len(w.pressedKeys) > 0 || inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) || inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
+	if len(w.pressedKeys) > 0 || inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) || inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) || inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight) {
 		w.Invalidate()
 	}
 	if dx, dy := ebiten.Wheel(); dx != 0 || dy != 0 {
@@ -1248,6 +1256,9 @@ func (w *EbitengineWindow) nativePointer(c *WorkspaceClient) {
 		terminal govt.MouseButton
 	}{{ebiten.MouseButtonMiddle, govt.MouseMiddle}, {ebiten.MouseButtonRight, govt.MouseRight}} {
 		if inpututil.IsMouseButtonJustPressed(button.native) {
+			if button.native == ebiten.MouseButtonRight && w.tryOpenContextMenu(c, w.mouse) {
+				continue
+			}
 			w.reportPointer(c, w.mouse, govt.MouseDown, button.terminal)
 		}
 		if inpututil.IsMouseButtonJustReleased(button.native) {

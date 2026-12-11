@@ -158,8 +158,8 @@ func (w *EbitengineWindow) focusedCursorBlinks(c *WorkspaceClient) bool {
 // fieldCursorBlinks reports whether the focused input is an editor field
 // (rename, settings row, remote form) rather than a terminal.
 func (w *EbitengineWindow) fieldCursorBlinks(c *WorkspaceClient) bool {
-	if w.isChatVisible() && w.chatFocused {
-		return true
+	if w.isChatVisible() && w.currentRightPanelTab() == "agent" && w.chatFocused {
+		return c != nil && c.currentConfig().Terminal.CursorBlink
 	}
 	v := w.views[c]
 	if v == nil {

@@ -4,16 +4,53 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+
+	"github.com/google/uuid"
 )
+
+func (c *WorkspaceClient) SetWorkspaceDefaultCWD(wsID uuid.UUID, dir string) {
+	if c == nil || wsID == uuid.Nil {
+		return
+	}
+	dir = strings.TrimSpace(dir)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if dir == "" {
+		delete(c.workspaceDefaultCWD, wsID)
+		return
+	}
+	if c.workspaceDefaultCWD == nil {
+		c.workspaceDefaultCWD = make(map[uuid.UUID]string)
+	}
+	c.workspaceDefaultCWD[wsID] = filepath.Clean(dir)
+}
+
+func (c *WorkspaceClient) WorkspaceDefaultCWD(wsID uuid.UUID) string {
+	if c == nil || wsID == uuid.Nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.workspaceDefaultCWD == nil {
+		return ""
+	}
+	return c.workspaceDefaultCWD[wsID]
+}
 
 // Carry the active pane's standard OSC 7 directory through AppCommand. The
 // server prefers live process CWD, with OSC 7 as the portable fallback; an old
 // OSC report must not undo a later cd in a shell without directory integration.
+// When a workspace has an explicit default folder set, new tabs inherit that
+// workspace folder while pane splits keep using the focused pane's CWD.
 func (c *WorkspaceClient) creationCommand(kind string) map[string]any {
 	command := map[string]any{"type": kind}
+	var activeWS uuid.UUID
 	c.mu.RLock()
-	if c.state.ActiveWorkspace != nil && kind == "tab.new" {
-		command["workspace_id"] = *c.state.ActiveWorkspace
+	if c.state.ActiveWorkspace != nil {
+		activeWS = *c.state.ActiveWorkspace
+		if kind == "tab.new" {
+			command["workspace_id"] = activeWS
+		}
 	}
 	if c.state.FocusedPane != nil && (strings.HasPrefix(kind, "pane.") || kind == "tab.new") {
 		command["pane_id"] = *c.state.FocusedPane
@@ -21,6 +58,12 @@ func (c *WorkspaceClient) creationCommand(kind string) map[string]any {
 	c.mu.RUnlock()
 	if kind != "tab.new" && kind != "pane.split" {
 		return command
+	}
+	if kind == "tab.new" && activeWS != uuid.Nil {
+		if defDir := c.WorkspaceDefaultCWD(activeWS); defDir != "" {
+			command["cwd"] = defDir
+			return command
+		}
 	}
 	id, ok := c.activeTerminalID()
 	if !ok {

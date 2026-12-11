@@ -1,9 +1,11 @@
 package goui
 
 import (
-	"fmt"
 	"image"
 	"image/color"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,24 +16,45 @@ import (
 )
 
 const (
-	defaultChatPanelWidth float32 = 320
+	defaultChatPanelWidth float32 = 340
 	minChatPanelWidth     float32 = 240
-	maxChatPanelWidth     float32 = 520
+	maxChatPanelWidth     float32 = 540
 )
 
 type chatMessage struct {
-	role      string // "user" or "assistant"
+	role      string // "user", "assistant", or "tool"
 	sender    string
 	text      string
 	timestamp time.Time
+	tools     []chatToolCall
+	expanded  bool
 }
 
-type chatThread struct {
-	messages      []chatMessage
-	baselineLines []string
-	lastPrompt    string
-	awaitingReply bool
-	replyMsgIdx   int
+type chatDropdownItem struct {
+	label    string
+	sub      string
+	value    string
+	selected bool
+	disabled bool
+	session  *protocolSessionItem
+}
+
+type chatDropdownMenu struct {
+	kind          string // "provider", "resume", "model", "thinking", "permission", "sandbox"
+	anchor        image.Rectangle
+	rect          image.Rectangle
+	upward        bool
+	scroll        int
+	contentHeight int
+	items         []chatDropdownItem
+}
+
+type chatContext struct {
+	sessionKey uuid.UUID
+	cwd        string
+	cwdName    string
+	isRemote   bool
+	hostTag    string
 }
 
 func (w *EbitengineWindow) ensureChatInit() {
@@ -41,12 +64,41 @@ func (w *EbitengineWindow) ensureChatInit() {
 		if w.chatWidth <= 0 {
 			w.chatWidth = defaultChatPanelWidth
 		}
+		if w.chatProvider == "" {
+			w.chatProvider = detectAvailableProvider("")
+		}
+		if w.rightPanelTab == "" {
+			w.rightPanelTab = "agent"
+		}
 	}
+}
+
+func (w *EbitengineWindow) currentRightPanelTab() string {
+	w.ensureChatInit()
+	if w.rightPanelTab == "" {
+		w.rightPanelTab = "agent"
+	}
+	return w.rightPanelTab
 }
 
 func (w *EbitengineWindow) isChatVisible() bool {
 	w.ensureChatInit()
 	return w.chatVisible
+}
+
+func (w *EbitengineWindow) chatPanelHasFocus() bool {
+	return w.isChatVisible() && w.currentRightPanelTab() == "agent" && w.chatFocused
+}
+
+func (w *EbitengineWindow) chatSessionActive(c *WorkspaceClient) bool {
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
+		return false
+	}
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	w.chatMu.Unlock()
+	return sess != nil && sess.isActive()
 }
 
 func (w *EbitengineWindow) currentChatWidth() float32 {
@@ -57,145 +109,376 @@ func (w *EbitengineWindow) currentChatWidth() float32 {
 	return w.chatWidth
 }
 
+func (w *EbitengineWindow) currentChatProvider() string {
+	w.ensureChatInit()
+	if w.chatProvider == "" {
+		w.chatProvider = detectAvailableProvider("")
+	}
+	return w.chatProvider
+}
+
 func (w *EbitengineWindow) toggleChatPanel() {
 	w.ensureChatInit()
 	w.chatVisible = !w.chatVisible
 	if !w.chatVisible {
 		w.chatFocused = false
+		w.chatMenu = nil
 	}
 }
 
-func (w *EbitengineWindow) chatThreadFor(paneID uuid.UUID) *chatThread {
-	if w.chatThreads == nil {
-		w.chatThreads = make(map[uuid.UUID]*chatThread)
-	}
-	t := w.chatThreads[paneID]
-	if t == nil {
-		t = &chatThread{replyMsgIdx: -1}
-		w.chatThreads[paneID] = t
-	}
-	return t
-}
-
-func (w *EbitengineWindow) chatTargetContext(c *WorkspaceClient) (paneID, termID uuid.UUID, title, status string, isAgent bool, hostTag string) {
+func (w *EbitengineWindow) chatContextFor(c *WorkspaceClient) chatContext {
+	var ctx chatContext
 	if c == nil {
-		return
+		return ctx
 	}
 	c.mu.RLock()
 	state := c.state
 	c.mu.RUnlock()
+
+	if state.ActiveWorkspace != nil {
+		ctx.sessionKey = *state.ActiveWorkspace
+		if defDir := c.WorkspaceDefaultCWD(*state.ActiveWorkspace); defDir != "" {
+			ctx.cwd = defDir
+		}
+	} else if state.FocusedPane != nil {
+		ctx.sessionKey = *state.FocusedPane
+	}
+
+	var focusedPane uuid.UUID
 	if state.FocusedPane != nil {
-		paneID = *state.FocusedPane
+		focusedPane = *state.FocusedPane
 	}
-	if id, ok := activeTerminalIDFromState(state); ok {
-		termID = id
+	if ctx.cwd == "" && focusedPane != uuid.Nil {
+		ctx.cwd = w.resolvePaneCWD(c, focusedPane)
 	}
-	// Check if the focused pane has a detected Agent.
-	agents := c.sidebarAgents(state)
-	for _, a := range agents {
-		if a.pane == paneID && paneID != uuid.Nil {
-			title = a.label
-			if title == "" {
-				title = a.kind
+	if ctx.cwd == "" {
+		for _, raw := range state.Agents {
+			a, ok := raw.(map[string]any)
+			if !ok {
+				continue
 			}
-			status = a.status
-			isAgent = true
-			break
+			if nativeUUID(a["pane_id"]) == focusedPane {
+				if dir, ok := a["cwd"].(string); ok && dir != "" {
+					ctx.cwd = dir
+					break
+				}
+			}
 		}
 	}
-	if title == "" {
+	if ctx.cwd == "" {
 		if ws := activeWorkspace(state); ws != nil {
 			if tab := activeTab(*ws); tab != nil {
-				title = tabCommandTitle(*tab)
-			}
-			if title == "" {
-				title = ws.Title
+				ctx.cwd = findPaneCWDInPaneTree(c.cachedTabTree(state, *tab), focusedPane)
 			}
 		}
 	}
-	if title == "" {
-		title = c.tr("Terminal")
+	if ctx.cwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			ctx.cwd = wd
+		}
 	}
-	// Identify remote host badge if active connection is remote.
+	if ctx.cwd != "" {
+		ctx.cwdName = filepath.Base(filepath.Clean(ctx.cwd))
+	}
 	if w.multi != nil {
 		activeID := w.multi.ActiveConnectionID()
 		for _, host := range w.hosts() {
 			if host.entry.ID == activeID && host.entry.Kind == "remote" {
-				hostTag = host.entry.Name
+				ctx.isRemote = true
+				ctx.hostTag = host.entry.Name
 				break
 			}
 		}
 	}
-	return
+	return ctx
 }
 
-func captureTerminalLines(term *terminalClient) []string {
-	if term == nil {
+func findPaneCWDInPaneTree(node *paneTree, paneID uuid.UUID) string {
+	if node == nil {
+		return ""
+	}
+	if node.Type == "leaf" {
+		if paneID != uuid.Nil && node.PaneID != paneID {
+			return ""
+		}
+		if node.Terminal != nil && node.Terminal.Summary.CWD != "" {
+			return node.Terminal.Summary.CWD
+		}
+		return ""
+	}
+	if first := findPaneCWDInPaneTree(node.First, paneID); first != "" {
+		return first
+	}
+	return findPaneCWDInPaneTree(node.Second, paneID)
+}
+
+func (w *EbitengineWindow) chatSessionLocked(key uuid.UUID, provider, cwd string, create bool) *protocolSession {
+	if key == uuid.Nil {
 		return nil
 	}
-	term.mu.RLock()
-	rows := term.snapshot.RowsData
-	lines := make([]string, 0, len(rows))
-	for _, row := range rows {
-		var sb strings.Builder
-		for _, cell := range row.Cells {
-			if cell.Width == 0 {
-				continue
-			}
-			if cell.Text == "" {
-				sb.WriteByte(' ')
-			} else {
-				sb.WriteString(cell.Text)
-			}
+	if w.chatSessions == nil {
+		if !create {
+			return nil
 		}
-		lines = append(lines, strings.TrimRight(sb.String(), " \t"))
+		w.chatSessions = make(map[uuid.UUID]*protocolSession)
 	}
-	term.mu.RUnlock()
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	sess := w.chatSessions[key]
+	if sess == nil && create {
+		sess = newProtocolSession(provider, cwd, func() {
+			w.invalidateOutput()
+		})
+		w.chatSessions[key] = sess
 	}
-	return lines
+	return sess
 }
 
-func diffTerminalLines(before, after []string, prompt string) string {
-	if len(after) == 0 {
-		return ""
+func (w *EbitengineWindow) selectChatProvider(c *WorkspaceClient, provider string) {
+	if provider == "" {
+		return
 	}
-	// Find longest common prefix between before and after.
-	common := 0
-	for common < len(before) && common < len(after) && before[common] == after[common] {
-		common++
-	}
-	var delta []string
-	if common < len(after) {
-		delta = after[common:]
-	} else {
-		return ""
-	}
-	// Trim leading empty lines and echoed prompt line.
-	promptTrim := strings.TrimSpace(prompt)
-	for len(delta) > 0 {
-		line := strings.TrimSpace(delta[0])
-		if line == "" {
-			delta = delta[1:]
-			continue
+	ctx := w.chatContextFor(c)
+	w.chatMu.Lock()
+	w.chatProvider = provider
+	var old *protocolSession
+	if ctx.sessionKey != uuid.Nil && w.chatSessions != nil {
+		if sess := w.chatSessions[ctx.sessionKey]; sess != nil && sess.provider != provider {
+			old = sess
+			delete(w.chatSessions, ctx.sessionKey)
 		}
-		if promptTrim != "" && (line == promptTrim || strings.HasSuffix(line, promptTrim)) {
-			delta = delta[1:]
-			continue
+	}
+	w.chatMu.Unlock()
+	if old != nil {
+		go old.close()
+	}
+	w.chatMenu = nil
+	w.chatScroll = 0
+}
+
+func (w *EbitengineWindow) startNewChatSession(c *WorkspaceClient) {
+	if c == nil {
+		return
+	}
+	w.chatMenu = nil
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
+		return
+	}
+	provider := w.currentChatProvider()
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, true)
+	w.chatMu.Unlock()
+	if sess != nil {
+		sess.startNewSession()
+		w.chatFocused = true
+	}
+	w.chatScroll = 0
+}
+
+func (w *EbitengineWindow) handleChatOption(c *WorkspaceClient, optKey string, anchor image.Rectangle) {
+	if c == nil || optKey == "" {
+		return
+	}
+	// Clicking the same menu trigger again closes it.
+	if w.chatMenu != nil && w.chatMenu.kind == optKey {
+		w.chatMenu = nil
+		return
+	}
+	ctx := w.chatContextFor(c)
+	provider := w.currentChatProvider()
+
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, false)
+	w.chatMu.Unlock()
+
+	snap := protocolSnapshot{opts: defaultOptionsForProvider(provider)}
+	if sess != nil {
+		provider = sess.provider
+		snap = sess.snapshot()
+	}
+
+	// Single-click action without a dropdown: Pi's live compact RPC.
+	if optKey == "compact" {
+		w.chatMenu = nil
+		w.chatMu.Lock()
+		sess = w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, true)
+		w.chatMu.Unlock()
+		if sess != nil {
+			sess.setOptionValue("compact", "")
 		}
-		break
+		return
 	}
-	for len(delta) > 0 && strings.TrimSpace(delta[len(delta)-1]) == "" {
-		delta = delta[:len(delta)-1]
+
+	var items []chatDropdownItem
+	upward := true
+
+	switch optKey {
+	case "provider":
+		upward = false
+		for _, p := range chatProtocolProviders {
+			items = append(items, chatDropdownItem{
+				label:    chatProviderDisplayName(p),
+				value:    p,
+				selected: p == provider,
+			})
+		}
+	case "resume":
+		upward = false
+		sessions := listCWDProtocolSessions(provider, ctx.cwd, "")
+		if len(sessions) == 0 {
+			items = append(items, chatDropdownItem{
+				label:    c.tr("No saved sessions in this directory"),
+				disabled: true,
+			})
+		} else {
+			for i := range sessions {
+				it := sessions[i]
+				sub := it.modTime.Format("01-02 15:04")
+				if time.Since(it.modTime) < 24*time.Hour {
+					sub = it.modTime.Format("15:04")
+				}
+				items = append(items, chatDropdownItem{
+					label:    it.title,
+					sub:      sub,
+					value:    it.path,
+					selected: (snap.sessionPath != "" && snap.sessionPath == it.path) || (snap.sessionID != "" && snap.sessionID == it.id),
+					session:  &it,
+				})
+			}
+		}
+	case "model":
+		switch provider {
+		case "pi":
+			if len(snap.availableModels) > 0 {
+				for _, m := range snap.availableModels {
+					items = append(items, chatDropdownItem{
+						label:    m.name,
+						sub:      m.provider,
+						value:    m.provider + "|" + m.id,
+						selected: snap.model == m.id || snap.model == m.name,
+					})
+				}
+			} else {
+				items = append(items, chatDropdownItem{
+					label: "Cycle model (RPC)",
+					value: "__cycle__",
+				})
+			}
+		case "claude":
+			for _, m := range claudeModels {
+				lbl := m
+				if lbl == "" {
+					lbl = c.tr("Default")
+				}
+				items = append(items, chatDropdownItem{label: lbl, value: m, selected: snap.opts.model == m})
+			}
+		case "codex":
+			for _, m := range codexModels {
+				lbl := m
+				if lbl == "" {
+					lbl = c.tr("Default")
+				}
+				items = append(items, chatDropdownItem{label: lbl, value: m, selected: snap.opts.model == m})
+			}
+		}
+	case "thinking":
+		switch provider {
+		case "pi":
+			for _, lvl := range piThinkingLevels {
+				items = append(items, chatDropdownItem{label: lvl, value: lvl, selected: snap.thinking == lvl})
+			}
+		case "claude":
+			for _, lvl := range claudeEfforts {
+				lbl := lvl
+				if lbl == "" {
+					lbl = c.tr("Default")
+				}
+				items = append(items, chatDropdownItem{label: lbl, value: lvl, selected: snap.opts.thinking == lvl})
+			}
+		case "codex":
+			for _, lvl := range codexReasoning {
+				lbl := lvl
+				if lbl == "" {
+					lbl = c.tr("Default")
+				}
+				items = append(items, chatDropdownItem{label: lbl, value: lvl, selected: snap.opts.thinking == lvl})
+			}
+		}
+	case "permission":
+		for _, mode := range claudePermissionModes {
+			items = append(items, chatDropdownItem{label: mode, value: mode, selected: snap.opts.permissionMode == mode})
+		}
+	case "sandbox":
+		for _, sb := range codexSandboxes {
+			items = append(items, chatDropdownItem{label: sb, value: sb, selected: snap.opts.sandbox == sb})
+		}
 	}
-	if len(delta) == 0 {
-		return ""
+
+	if len(items) > 0 {
+		w.chatMenu = &chatDropdownMenu{
+			kind:   optKey,
+			anchor: anchor,
+			upward: upward,
+			items:  items,
+		}
 	}
-	if len(delta) > 28 {
-		delta = delta[len(delta)-28:]
+}
+
+func (w *EbitengineWindow) handleChatMenuItemClick(c *WorkspaceClient, idxStr string) {
+	menu := w.chatMenu
+	w.chatMenu = nil
+	if menu == nil || c == nil {
+		return
 	}
-	return strings.Join(delta, "\n")
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 || idx >= len(menu.items) {
+		return
+	}
+	item := menu.items[idx]
+	if item.disabled {
+		return
+	}
+	if menu.kind == "provider" {
+		w.selectChatProvider(c, item.value)
+		return
+	}
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
+		return
+	}
+	provider := w.currentChatProvider()
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, true)
+	w.chatMu.Unlock()
+	if sess == nil {
+		return
+	}
+	if menu.kind == "resume" && item.session != nil {
+		go sess.resumeSession(*item.session)
+		w.chatFocused = true
+		w.chatScroll = 1 << 29
+		return
+	}
+	sess.setOptionValue(menu.kind, item.value)
+}
+
+func (w *EbitengineWindow) toggleChatTool(c *WorkspaceClient, idxStr string) {
+	if c == nil {
+		return
+	}
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil {
+		return
+	}
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
+		return
+	}
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	w.chatMu.Unlock()
+	if sess != nil {
+		sess.toggleToolExpanded(idx)
+	}
 }
 
 func (w *EbitengineWindow) sendChatMessage(c *WorkspaceClient) {
@@ -206,104 +489,56 @@ func (w *EbitengineWindow) sendChatMessage(c *WorkspaceClient) {
 	if textVal == "" {
 		return
 	}
-	paneID, termID, title, _, _, _ := w.chatTargetContext(c)
-	if paneID == uuid.Nil {
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
+		return
+	}
+	provider := w.currentChatProvider()
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, false)
+	w.chatMu.Unlock()
+	if sess == nil || !sess.isActive() {
 		return
 	}
 	w.chatEditor.SetText("")
-	thread := w.chatThreadFor(paneID)
-	thread.messages = append(thread.messages, chatMessage{
-		role:      "user",
-		sender:    c.tr("You"),
-		text:      textVal,
-		timestamp: time.Now(),
-	})
-	if len(thread.messages) > 200 {
-		thread.messages = thread.messages[len(thread.messages)-200:]
-	}
-	c.mu.RLock()
-	term := c.terminals[termID]
-	c.mu.RUnlock()
-	thread.baselineLines = captureTerminalLines(term)
-	thread.lastPrompt = textVal
-	thread.awaitingReply = true
-	thread.replyMsgIdx = -1
-	if term != nil {
-		payload := strings.ReplaceAll(textVal, "\n", "\r") + "\r"
-		c.deliverTerminalInput(term, termID, []byte(payload))
-	} else {
-		thread.messages = append(thread.messages, chatMessage{
-			role:      "assistant",
-			sender:    title,
-			text:      c.tr("No active terminal"),
-			timestamp: time.Now(),
-		})
-		thread.awaitingReply = false
-	}
+	w.chatMenu = nil
+
+	sess.sendPrompt(textVal)
 	w.chatScroll = 1 << 29
 }
 
-func (w *EbitengineWindow) syncChatTerminalOutput(c *WorkspaceClient, manual bool) {
+func (w *EbitengineWindow) stopChatTurn(c *WorkspaceClient) {
 	if c == nil {
 		return
 	}
-	paneID, termID, title, _, _, _ := w.chatTargetContext(c)
-	if paneID == uuid.Nil || termID == uuid.Nil {
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
 		return
 	}
-	thread := w.chatThreadFor(paneID)
-	if !manual && !thread.awaitingReply {
-		return
-	}
-	c.mu.RLock()
-	term := c.terminals[termID]
-	c.mu.RUnlock()
-	if term == nil {
-		return
-	}
-	after := captureTerminalLines(term)
-	var content string
-	if manual && !thread.awaitingReply {
-		start := max(0, len(after)-20)
-		content = strings.TrimSpace(strings.Join(after[start:], "\n"))
-	} else {
-		content = diffTerminalLines(thread.baselineLines, after, thread.lastPrompt)
-	}
-	if content == "" {
-		return
-	}
-	if thread.replyMsgIdx >= 0 && thread.replyMsgIdx < len(thread.messages) && !manual {
-		thread.messages[thread.replyMsgIdx].text = content
-		thread.messages[thread.replyMsgIdx].timestamp = time.Now()
-	} else {
-		thread.messages = append(thread.messages, chatMessage{
-			role:      "assistant",
-			sender:    title,
-			text:      content,
-			timestamp: time.Now(),
-		})
-		if len(thread.messages) > 200 {
-			thread.messages = thread.messages[len(thread.messages)-200:]
-		}
-		thread.replyMsgIdx = len(thread.messages) - 1
-		if manual {
-			thread.baselineLines = after
-			thread.awaitingReply = false
-			w.chatScroll = 1 << 29
-		}
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	w.chatMu.Unlock()
+	if sess != nil {
+		go sess.stopTurn()
 	}
 }
 
+func (w *EbitengineWindow) syncChatTerminalOutput(c *WorkspaceClient, manual bool) {}
+
 func (w *EbitengineWindow) clearChatThread(c *WorkspaceClient) {
-	if c == nil {
-		return
+	w.startNewChatSession(c)
+}
+
+func (w *EbitengineWindow) closeAllChatSessions() {
+	w.chatMu.Lock()
+	sessions := w.chatSessions
+	w.chatSessions = nil
+	w.chatMu.Unlock()
+	for _, s := range sessions {
+		if s != nil {
+			s.close()
+		}
 	}
-	paneID, _, _, _, _, _ := w.chatTargetContext(c)
-	if paneID == uuid.Nil || w.chatThreads == nil {
-		return
-	}
-	delete(w.chatThreads, paneID)
-	w.chatScroll = 0
 }
 
 func wrapChatText(value string, face text.Face, maxWidth int) []string {
@@ -352,6 +587,91 @@ func wrapChatText(value string, face text.Face, maxWidth int) []string {
 	return out
 }
 
+type chatOptionChip struct {
+	key    string
+	label  string
+	active bool
+}
+
+func buildProviderOptionChips(provider string, snap protocolSnapshot) []chatOptionChip {
+	opts := snap.opts
+	shortModel := func(m string) string {
+		if m == "" {
+			return "default"
+		}
+		if idx := strings.LastIndex(m, "/"); idx >= 0 && idx+1 < len(m) {
+			m = m[idx+1:]
+		}
+		if len(m) > 14 {
+			return m[:13] + "…"
+		}
+		return m
+	}
+
+	switch provider {
+	case "pi":
+		modelLbl := snap.model
+		if modelLbl == "" {
+			modelLbl = "model"
+		}
+		thinkLbl := snap.thinking
+		if thinkLbl == "" {
+			thinkLbl = "think"
+		}
+		return []chatOptionChip{
+			{key: "model", label: shortModel(modelLbl) + " ▾", active: snap.model != ""},
+			{key: "thinking", label: thinkLbl + " ▾", active: snap.thinking != "" && snap.thinking != "off"},
+			{key: "compact", label: "compact", active: false},
+		}
+	case "claude":
+		modelLbl := opts.model
+		if modelLbl == "" {
+			modelLbl = snap.model
+		}
+		effortLbl := "effort"
+		if opts.thinking != "" {
+			effortLbl = opts.thinking
+		}
+		permLbl := opts.permissionMode
+		if permLbl == "" {
+			permLbl = "default"
+		}
+		if permLbl == "bypassPermissions" {
+			permLbl = "bypass"
+		} else if permLbl == "acceptEdits" {
+			permLbl = "edits"
+		}
+		return []chatOptionChip{
+			{key: "model", label: shortModel(modelLbl) + " ▾", active: opts.model != "" || snap.model != ""},
+			{key: "thinking", label: effortLbl + " ▾", active: opts.thinking != ""},
+			{key: "permission", label: permLbl + " ▾", active: opts.permissionMode != "" && opts.permissionMode != "default"},
+		}
+	case "codex":
+		modelLbl := opts.model
+		if modelLbl == "" {
+			modelLbl = "model"
+		}
+		reasonLbl := "effort"
+		if opts.thinking != "" {
+			reasonLbl = opts.thinking
+		}
+		sbLbl := opts.sandbox
+		switch sbLbl {
+		case "workspace-write", "":
+			sbLbl = "ws-write"
+		case "danger-full-access":
+			sbLbl = "full"
+		}
+		return []chatOptionChip{
+			{key: "model", label: shortModel(modelLbl) + " ▾", active: opts.model != ""},
+			{key: "thinking", label: reasonLbl + " ▾", active: opts.thinking != ""},
+			{key: "sandbox", label: sbLbl + " ▾", active: opts.sandbox != "" && opts.sandbox != "workspace-write"},
+		}
+	default:
+		return nil
+	}
+}
+
 func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, r image.Rectangle, titleHeight int) {
 	if r.Empty() {
 		w.chatRect = image.Rectangle{}
@@ -365,26 +685,23 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 	chrome := configColor(cfg.Theme.ChromeBackground, 0x141416)
 	sidebarBg := configColor(cfg.Theme.SidebarBackground, 0x19191b)
 	panelBg := mixColor(chrome, sidebarBg, .55)
-	surfaceBg := mixColor(panelBg, fg, .05)
+	surfaceBg := mixColor(panelBg, fg, .06)
 	borderClr := mixColor(panelBg, fg, .11)
 	muted := mixColor(panelBg, fg, .48)
 	subtle := mixColor(panelBg, fg, .34)
 	accent := configColor(cfg.Theme.Accent, 0x8eaeed)
+	greenClr := color.NRGBA{R: 0x6c, G: 0xc8, B: 0x8a, A: 0xff}
+	amberClr := color.NRGBA{R: 0xe5, G: 0x95, B: 0x4b, A: 0xff}
+	errClr := configColor("#ef7d83", 0)
 
 	// Background and crisp 1px left hairline divider.
 	nativeRect(dst, r, panelBg)
 	nativeRect(dst, image.Rect(r.Min.X, r.Min.Y, r.Min.X+1, r.Max.Y), borderClr)
 
-	// Mirror any fresh terminal output into active chat turn.
-	w.syncChatTerminalOutput(c, false)
-
-	paneID, _, targetTitle, targetStatus, isAgent, hostTag := w.chatTargetContext(c)
-
-	// Header bar (aligned with window titlebar height).
+	// Top bar: major right-panel category pills (Agent | Files | Preview) + close ×.
 	header := image.Rect(r.Min.X+1, r.Min.Y, r.Max.X, r.Min.Y+titleHeight)
 	nativeRect(dst, image.Rect(header.Min.X, header.Max.Y-1, header.Max.X, header.Max.Y), borderClr)
 
-	// Header right buttons: close (×), Clear, Sync.
 	btnH := w.dp(22)
 	btnY := header.Min.Y + (header.Dy()-btnH)/2
 	closeBtn := image.Rect(header.Max.X-w.dp(28), btnY, header.Max.X-w.dp(6), btnY+btnH)
@@ -394,102 +711,256 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 	w.centeredLabel(dst, c, closeBtn, "×", 13, muted, false)
 	w.hit(c, closeBtn, hitChatToggle, uuid.Nil, "chat-close")
 
-	clearW := w.dp(42)
-	clearBtn := image.Rect(closeBtn.Min.X-w.dp(4)-clearW, btnY, closeBtn.Min.X-w.dp(4), btnY+btnH)
-	if w.mouse.In(clearBtn) {
-		w.round(dst, clearBtn, w.dp(5), surfaceBg)
+	activeTab := w.currentRightPanelTab()
+	tabSpecs := []struct {
+		key   string
+		label string
+	}{
+		{"agent", c.tr("Agent")},
+		{"files", c.tr("Files")},
+		{"preview", c.tr("Preview")},
 	}
-	w.centeredLabel(dst, c, clearBtn, c.tr("Clear"), 10.5, muted, false)
-	w.hit(c, clearBtn, hitChatClear, uuid.Nil, "chat-clear")
+	px := header.Min.X + w.dp(10)
+	maxTabX := closeBtn.Min.X - w.dp(6)
+	for _, ts := range tabSpecs {
+		pw := w.measureUIText(cfg.UI.UIFontFamily, 10.5, true, ts.label) + w.dp(16)
+		if px+pw > maxTabX {
+			break
+		}
+		pr := image.Rect(px, btnY, px+pw, btnY+btnH)
+		selected := ts.key == activeTab
+		if selected {
+			w.round(dst, pr, w.dp(6), mixColor(panelBg, fg, .15))
+			w.round(dst, pr.Inset(1), w.dp(5), mixColor(panelBg, fg, .08))
+		} else if w.mouse.In(pr) {
+			w.round(dst, pr, w.dp(6), surfaceBg)
+		}
+		clr := muted
+		if selected {
+			clr = fg
+		}
+		w.centeredLabel(dst, c, pr, ts.label, 10.5, clr, selected)
+		w.hit(c, pr, hitRightPanelTab, uuid.Nil, ts.key)
+		px = pr.Max.X + w.dp(4)
+	}
 
-	syncW := w.dp(40)
-	syncBtn := image.Rect(clearBtn.Min.X-w.dp(4)-syncW, btnY, clearBtn.Min.X-w.dp(4), btnY+btnH)
-	if w.mouse.In(syncBtn) {
-		w.round(dst, syncBtn, w.dp(5), surfaceBg)
+	body := image.Rect(r.Min.X+1, header.Max.Y, r.Max.X, r.Max.Y)
+	if activeTab == "files" {
+		w.chatInputRect = image.Rectangle{}
+		w.drawRightFilesTab(c, dst, body, panelBg, fg, muted, subtle, borderClr, accent)
+		return
 	}
-	w.centeredLabel(dst, c, syncBtn, c.tr("Sync"), 10.5, muted, false)
-	w.hit(c, syncBtn, hitChatSync, uuid.Nil, "chat-sync")
+	if activeTab == "preview" {
+		w.chatInputRect = image.Rectangle{}
+		w.drawRightPreviewTab(c, dst, body, panelBg, fg, muted, subtle, borderClr, accent)
+		return
+	}
 
-	// Header left: status dot + target title + optional remote host tag.
-	titleX := header.Min.X + w.dp(12)
-	dotClr := muted
-	if isAgent {
-		dotClr = chatStatusColor(targetStatus, accent)
-	} else {
-		dotClr = accent
+	// --- Agent Tab ---
+	ctx := w.chatContextFor(c)
+	activeProvider := w.currentChatProvider()
+
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, activeProvider, ctx.cwd, false)
+	w.chatMu.Unlock()
+
+	snap := protocolSnapshot{opts: defaultOptionsForProvider(activeProvider)}
+	if sess != nil {
+		activeProvider = sess.provider
+		snap = sess.snapshot()
+		if snap.autoScroll {
+			w.chatScroll = 1 << 29
+		}
 	}
-	if dst != nil {
-		cy := float32(header.Min.Y + header.Dy()/2)
-		vector.FillCircle(dst, float32(titleX+w.dp(3)), cy, float32(max(2, w.dp(3))), dotClr, true)
+
+	// Agent sub-toolbar: [Provider ▾]   [+ New] [Resume ▾]
+	subH := w.dp(30)
+	subBar := image.Rect(body.Min.X, body.Min.Y, body.Max.X, body.Min.Y+subH)
+	nativeRect(dst, image.Rect(subBar.Min.X, subBar.Max.Y-1, subBar.Max.X, subBar.Max.Y), borderClr)
+	subBtnH := w.dp(20)
+	subBtnY := subBar.Min.Y + (subH-subBtnH)/2
+
+	provLabel := chatProviderDisplayName(activeProvider) + " ▾"
+	provW := w.measureUIText(cfg.UI.UIFontFamily, 10.5, true, provLabel) + w.dp(14)
+	provBtn := image.Rect(subBar.Min.X+w.dp(10), subBtnY, subBar.Min.X+w.dp(10)+provW, subBtnY+subBtnH)
+	if w.mouse.In(provBtn) || (w.chatMenu != nil && w.chatMenu.kind == "provider") {
+		w.round(dst, provBtn, w.dp(5), surfaceBg)
 	}
-	titleX += w.dp(12)
-	headerTitle := targetTitle
-	if hostTag != "" {
-		headerTitle = fmt.Sprintf("%s · %s", targetTitle, hostTag)
+	w.centeredLabel(dst, c, provBtn, provLabel, 10.5, fg, true)
+	w.hit(c, provBtn, hitChatOption, uuid.Nil, "provider")
+
+	resumeLabel := c.tr("Resume") + " ▾"
+	resumeW := w.measureUIText(cfg.UI.UIFontFamily, 10, false, resumeLabel) + w.dp(14)
+	resumeBtn := image.Rect(subBar.Max.X-w.dp(10)-resumeW, subBtnY, subBar.Max.X-w.dp(10), subBtnY+subBtnH)
+	if w.mouse.In(resumeBtn) || (w.chatMenu != nil && w.chatMenu.kind == "resume") {
+		w.round(dst, resumeBtn, w.dp(5), surfaceBg)
 	}
-	titleRect := image.Rect(titleX, header.Min.Y, max(titleX, syncBtn.Min.X-w.dp(6)), header.Max.Y)
-	w.sidebarLabel(dst, c, titleRect, headerTitle, 11.5, fg, true, "left")
+	w.centeredLabel(dst, c, resumeBtn, resumeLabel, 10, muted, false)
+	w.hit(c, resumeBtn, hitChatOption, uuid.Nil, "resume")
+
+	newLabel := c.tr("+ New")
+	newW := w.measureUIText(cfg.UI.UIFontFamily, 10, false, newLabel) + w.dp(12)
+	newBtn := image.Rect(resumeBtn.Min.X-w.dp(4)-newW, subBtnY, resumeBtn.Min.X-w.dp(4), subBtnY+subBtnH)
+	if w.mouse.In(newBtn) {
+		w.round(dst, newBtn, w.dp(5), surfaceBg)
+	}
+	w.centeredLabel(dst, c, newBtn, newLabel, 10, muted, false)
+	w.hit(c, newBtn, hitChatNewSession, uuid.Nil, "new-session")
 
 	// Composer area pinned at the bottom.
 	pad := w.dp(12)
-	composerH := w.dp(88)
+	composerH := w.dp(96)
 	composerOuter := image.Rect(r.Min.X+pad, r.Max.Y-pad-composerH, r.Max.X-pad, r.Max.Y-pad)
 	w.chatInputRect = composerOuter
 
-	// Message feed area between header and composer.
-	listRect := image.Rect(r.Min.X+1, header.Max.Y, r.Max.X, max(header.Max.Y, composerOuter.Min.Y-w.dp(8)))
-	w.chatListRect = listRect
-
-	var thread *chatThread
-	if paneID != uuid.Nil && w.chatThreads != nil {
-		thread = w.chatThreads[paneID]
+	// Optional error or status banner right above composer.
+	listBottom := composerOuter.Min.Y - w.dp(8)
+	if snap.lastError != "" {
+		errH := w.dp(26)
+		errRect := image.Rect(r.Min.X+pad, listBottom-errH, r.Max.X-pad, listBottom)
+		w.round(dst, errRect, w.dp(6), mixColor(panelBg, errClr, .16))
+		w.sidebarLabel(dst, c, errRect.Inset(w.dp(6)), snap.lastError, 10, errClr, false, "left")
+		listBottom = errRect.Min.Y - w.dp(6)
+	} else if snap.statusNote != "" {
+		noteH := w.dp(22)
+		noteRect := image.Rect(r.Min.X+pad, listBottom-noteH, r.Max.X-pad, listBottom)
+		w.round(dst, noteRect, w.dp(6), mixColor(panelBg, accent, .14))
+		w.sidebarLabel(dst, c, noteRect.Inset(w.dp(5)), snap.statusNote, 10, accent, false, "left")
+		listBottom = noteRect.Min.Y - w.dp(6)
 	}
+
+	// Message feed area between sub-toolbar and composer.
+	listRect := image.Rect(r.Min.X+1, subBar.Max.Y, r.Max.X, max(subBar.Max.Y, listBottom))
+	w.chatListRect = listRect
 
 	if !listRect.Empty() {
 		var listImg *ebiten.Image
 		if dst != nil {
 			listImg = dst.SubImage(listRect.Intersect(dst.Bounds())).(*ebiten.Image)
 		}
-		if thread == nil || len(thread.messages) == 0 {
-			// Minimalist empty state.
-			emptyTitle := c.tr("Send a message to the active terminal")
-			if isAgent {
-				emptyTitle = c.trf("Send a message to %s", targetTitle)
+		if len(snap.messages) == 0 && !snap.running {
+			provName := chatProviderDisplayName(activeProvider)
+			dirLabel := ctx.cwdName
+			if dirLabel == "" {
+				dirLabel = "~"
 			}
 			midY := listRect.Min.Y + listRect.Dy()/2
-			w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(24), listRect.Max.X-pad, midY-w.dp(4)), emptyTitle, 12, fg, true)
-			w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY, listRect.Max.X-pad, midY+w.dp(20)), c.tr("Messages are sent directly to the focused pane and mirrored here."), 10, subtle, false)
+			w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(42), listRect.Max.X-pad, midY-w.dp(22)), c.trf("Start a %s session", provName), 12.5, fg, true)
+			w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(18), listRect.Max.X-pad, midY), c.trf("Runs natively via %s protocol in %s", provName, dirLabel), 10, subtle, false)
+			if !snap.active {
+				btnW := w.dp(92)
+				btnH := w.dp(26)
+				gap := w.dp(8)
+				totalW := btnW*2 + gap
+				bx0 := listRect.Min.X + (listRect.Dx()-totalW)/2
+				by0 := midY + w.dp(10)
+				newAction := image.Rect(bx0, by0, bx0+btnW, by0+btnH)
+				resAction := image.Rect(newAction.Max.X+gap, by0, newAction.Max.X+gap+btnW, by0+btnH)
+				w.round(listImg, newAction, w.dp(6), accent)
+				w.centeredLabel(listImg, c, newAction, c.tr("New session"), 10.5, panelBg, true)
+				w.hit(c, newAction, hitChatNewSession, uuid.Nil, "new-session-cta")
+				w.round(listImg, resAction, w.dp(6), borderClr)
+				w.round(listImg, resAction.Inset(1), w.dp(5), surfaceBg)
+				w.centeredLabel(listImg, c, resAction, c.tr("Resume")+" ▾", 10.5, fg, false)
+				w.hit(c, resAction, hitChatOption, uuid.Nil, "resume")
+			}
 			w.chatContentHeight = 0
 			w.chatScroll = 0
 		} else {
-			var msgFace text.Face
-			lineH := w.dp(16)
+			var msgFace, monoFace text.Face
+			lineH := w.dp(17)
+			monoLineH := w.dp(15)
 			if w.fonts != nil {
 				msgFace = w.fonts.face(cfg.UI.UIFontFamily, float64(w.dp(11.5)), false, false, false)
-				lineH = max(w.dp(16), int(msgFace.Metrics().HAscent+msgFace.Metrics().HDescent)+w.dp(4))
+				lineH = max(w.dp(17), int(msgFace.Metrics().HAscent+msgFace.Metrics().HDescent)+w.dp(5))
+				monoFam := cfg.Terminal.FontFamily
+				if monoFam == "" {
+					monoFam = cfg.UI.UIFontFamily
+				}
+				monoFace = w.fonts.face(monoFam, float64(w.dp(10)), true, false, false)
+				monoLineH = max(w.dp(14), int(monoFace.Metrics().HAscent+monoFace.Metrics().HDescent)+w.dp(3))
 			}
 			innerW := max(w.dp(60), listRect.Dx()-2*pad)
-			bubblePadX, bubblePadY := w.dp(10), w.dp(8)
-			msgGap := w.dp(12)
-
-			type renderedMsg struct {
-				msg   chatMessage
-				lines []string
-				h     int
-				user  bool
+			bubblePadX, bubblePadY := w.dp(11), w.dp(8)
+			msgGap := w.dp(10)
+			toolHeaderH := w.dp(22)
+			bodyClr := mixColor(fg, panelBg, .06)
+			mdStyle := mdRenderStyle{
+				uiFamily:   cfg.UI.UIFontFamily,
+				monoFamily: cfg.Terminal.FontFamily,
+				baseSize:   11.5,
+				bodyClr:    bodyClr,
+				boldClr:    fg,
+				mutedClr:   muted,
+				codeFg:     mixColor(fg, accent, .28),
+				codeBg:     mixColor(panelBg, fg, .08),
+				codeBorder: mixColor(panelBg, fg, .15),
+				accentClr:  accent,
 			}
-			items := make([]renderedMsg, 0, len(thread.messages))
+
+			type renderedToolEntry struct {
+				call     chatToolCall
+				outLines []string
+				h        int
+			}
+			type renderedMsg struct {
+				msgIdx      int
+				msg         chatMessage
+				lines       []string
+				mdBlocks    []mdLayoutBlock
+				toolEntries []renderedToolEntry
+				h           int
+			}
+			items := make([]renderedMsg, 0, len(snap.messages))
 			totalH := pad
-			for _, m := range thread.messages {
-				isUser := m.role == "user"
-				maxW := innerW - 2*bubblePadX
-				if isUser {
-					maxW = max(w.dp(60), int(float64(innerW)*0.84)-2*bubblePadX)
+			for idx, m := range snap.messages {
+				if m.role != "tool" && strings.TrimSpace(m.text) == "" {
+					continue
 				}
-				lines := wrapChatText(m.text, msgFace, maxW)
-				h := w.dp(14) + len(lines)*lineH + 2*bubblePadY
-				items = append(items, renderedMsg{msg: m, lines: lines, h: h, user: isUser})
-				totalH += h + msgGap
+				switch m.role {
+				case "tool":
+					h := toolHeaderH
+					var entries []renderedToolEntry
+					if m.expanded && len(m.tools) > 0 {
+						cardInnerW := max(w.dp(50), innerW-w.dp(20))
+						h += w.dp(10)
+						for _, tc := range m.tools {
+							eh := w.dp(19)
+							var outLines []string
+							if tc.output != "" {
+								outLines = wrapChatText(tc.output, monoFace, cardInnerW)
+								if len(outLines) > 6 {
+									outLines = append(outLines[:6], "…")
+								}
+								eh += len(outLines)*monoLineH + w.dp(4)
+							}
+							entries = append(entries, renderedToolEntry{call: tc, outLines: outLines, h: eh})
+							h += eh + w.dp(4)
+						}
+						h += w.dp(4)
+					}
+					items = append(items, renderedMsg{msgIdx: idx, msg: m, toolEntries: entries, h: h})
+					totalH += h + w.dp(6)
+				case "user":
+					maxW := max(w.dp(60), int(float64(innerW)*0.84)-2*bubblePadX)
+					lines := wrapChatText(strings.TrimSpace(m.text), msgFace, maxW)
+					h := len(lines)*lineH + 2*bubblePadY
+					if !m.timestamp.IsZero() {
+						h += w.dp(15)
+					}
+					items = append(items, renderedMsg{msgIdx: idx, msg: m, lines: lines, h: h})
+					totalH += h + msgGap
+				default:
+					mdBlocks, mdH := w.layoutMarkdown(m.text, mdStyle, innerW-w.dp(4))
+					if mdH <= 0 {
+						continue
+					}
+					items = append(items, renderedMsg{msgIdx: idx, msg: m, mdBlocks: mdBlocks, h: mdH + w.dp(2)})
+					totalH += mdH + w.dp(2) + msgGap
+				}
+			}
+			if snap.running {
+				totalH += w.dp(24)
 			}
 			totalH += pad
 			w.chatContentHeight = totalH
@@ -499,13 +970,88 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 			y := listRect.Min.Y + pad - w.chatScroll
 			userBubbleBg := mixColor(panelBg, fg, .09)
 			userBubbleBorder := mixColor(panelBg, fg, .15)
+			hitStart := len(c.hitRegions)
+
 			for _, it := range items {
 				boxTop := y
 				boxBottom := y + it.h
+				gap := msgGap
+				if it.msg.role == "tool" {
+					gap = w.dp(6)
+				}
 				if boxBottom >= listRect.Min.Y && boxTop <= listRect.Max.Y {
-					meta := it.msg.sender + " · " + it.msg.timestamp.Format("15:04")
-					if it.user {
-						// Measure widest wrapped line for a snug right-aligned user bubble.
+					switch it.msg.role {
+					case "tool":
+						hdrRect := image.Rect(listRect.Min.X+pad, boxTop, listRect.Max.X-pad, boxTop+toolHeaderH)
+						if w.mouse.In(hdrRect) && hdrRect.Overlaps(listRect) && w.chatMenu == nil {
+							w.round(listImg, hdrRect, w.dp(6), surfaceBg)
+						}
+						dotClr := subtle
+						anyRunning, anyErr := false, false
+						for _, tc := range it.msg.tools {
+							if !tc.done {
+								anyRunning = true
+							}
+							if tc.isError {
+								anyErr = true
+							}
+						}
+						if anyErr {
+							dotClr = errClr
+						} else if anyRunning {
+							dotClr = amberClr
+						}
+						if listImg != nil {
+							cy := float32(hdrRect.Min.Y + hdrRect.Dy()/2)
+							if anyRunning {
+								vector.FillCircle(listImg, float32(hdrRect.Min.X+w.dp(6)), cy, float32(max(2, w.dp(2.5))), dotClr, true)
+							} else {
+								vector.StrokeCircle(listImg, float32(hdrRect.Min.X+w.dp(6)), cy, float32(max(2, w.dp(2.5))), float32(max(1, int(w.scale+.5))), dotClr, true)
+							}
+						}
+						chevron := " ›"
+						if it.msg.expanded {
+							chevron = " ⌄"
+						}
+						w.sidebarLabel(listImg, c, image.Rect(hdrRect.Min.X+w.dp(16), hdrRect.Min.Y, hdrRect.Max.X-w.dp(4), hdrRect.Max.Y), it.msg.text+chevron, 10.5, muted, false, "left")
+						w.hit(c, hdrRect, hitChatToolToggle, uuid.Nil, strconv.Itoa(it.msgIdx))
+
+						if it.msg.expanded && len(it.toolEntries) > 0 {
+							card := image.Rect(listRect.Min.X+pad, hdrRect.Max.Y+w.dp(4), listRect.Max.X-pad, boxBottom)
+							w.round(listImg, card, w.dp(7), mdStyle.codeBorder)
+							w.round(listImg, card.Inset(1), w.dp(6), mdStyle.codeBg)
+							ey := card.Min.Y + w.dp(6)
+							for _, ent := range it.toolEntries {
+								statusGlyph, stClr := "✓", greenClr
+								if !ent.call.done {
+									statusGlyph, stClr = "●", amberClr
+								} else if ent.call.isError {
+									statusGlyph, stClr = "✗", errClr
+								}
+								rowTop := ey
+								w.centeredLabel(listImg, c, image.Rect(card.Min.X+w.dp(6), rowTop, card.Min.X+w.dp(18), rowTop+w.dp(16)), statusGlyph, 9.5, stClr, true)
+								nameW := min(w.dp(110), w.measureUIText(cfg.UI.UIFontFamily, 10, true, ent.call.name)+w.dp(6))
+								w.sidebarLabel(listImg, c, image.Rect(card.Min.X+w.dp(20), rowTop, card.Min.X+w.dp(20)+nameW, rowTop+w.dp(16)), ent.call.name, 10, fg, true, "left")
+								if ent.call.summary != "" {
+									sumX := card.Min.X + w.dp(24) + nameW
+									if sumX < card.Max.X-w.dp(8) {
+										w.sidebarLabel(listImg, c, image.Rect(sumX, rowTop, card.Max.X-w.dp(8), rowTop+w.dp(16)), ent.call.summary, 9.5, muted, false, "left")
+									}
+								}
+								if len(ent.outLines) > 0 && monoFace != nil && listImg != nil {
+									oy := rowTop + w.dp(18)
+									for _, ol := range ent.outLines {
+										op := &text.DrawOptions{}
+										op.GeoM.Translate(float64(card.Min.X+w.dp(20)), float64(oy))
+										op.ColorScale.ScaleWithColor(subtle)
+										text.Draw(listImg, ol, monoFace, op)
+										oy += monoLineH
+									}
+								}
+								ey += ent.h + w.dp(4)
+							}
+						}
+					case "user":
 						bw := w.dp(48)
 						for _, ln := range it.lines {
 							var tw float64
@@ -519,35 +1065,41 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 						bw = min(bw, int(float64(innerW)*0.86))
 						bx1 := listRect.Max.X - pad
 						bx0 := max(listRect.Min.X+pad, bx1-bw)
-						metaRect := image.Rect(bx0, boxTop, bx1, boxTop+w.dp(13))
-						w.sidebarLabel(listImg, c, metaRect, meta, 9.5, subtle, false, "right")
-						bubble := image.Rect(bx0, boxTop+w.dp(15), bx1, boxBottom)
-						w.round(listImg, bubble, w.dp(9), userBubbleBorder)
-						w.round(listImg, bubble.Inset(1), w.dp(8), userBubbleBg)
+						bubbleTop := boxTop
+						if !it.msg.timestamp.IsZero() {
+							meta := it.msg.timestamp.Format("15:04")
+							w.sidebarLabel(listImg, c, image.Rect(bx0, boxTop, bx1, boxTop+w.dp(13)), meta, 9.5, subtle, false, "right")
+							bubbleTop = boxTop + w.dp(15)
+						}
+						bubble := image.Rect(bx0, bubbleTop, bx1, boxBottom)
+						w.round(listImg, bubble, w.dp(10), userBubbleBorder)
+						w.round(listImg, bubble.Inset(1), w.dp(9), userBubbleBg)
 						ly := bubble.Min.Y + bubblePadY
 						for _, ln := range it.lines {
 							w.label(listImg, c, image.Rect(bubble.Min.X+bubblePadX, ly, bubble.Max.X-bubblePadX, ly+lineH), ln, 11.5, fg, false)
 							ly += lineH
 						}
-					} else {
+					default:
 						bx0 := listRect.Min.X + pad
 						bx1 := listRect.Max.X - pad
-						metaRect := image.Rect(bx0, boxTop, bx1, boxTop+w.dp(13))
-						w.sidebarLabel(listImg, c, metaRect, meta, 9.5, subtle, false, "left")
-						// Clean assistant prose block with subtle left accent rule.
-						bodyTop := boxTop + w.dp(16)
-						nativeRect(listImg, image.Rect(bx0, bodyTop+w.dp(2), bx0+w.dp(2), boxBottom-w.dp(4)), mixColor(panelBg, accent, .55))
-						ly := bodyTop + w.dp(2)
-						for _, ln := range it.lines {
-							w.label(listImg, c, image.Rect(bx0+w.dp(10), ly, bx1, ly+lineH), ln, 11.5, mixColor(fg, panelBg, .08), false)
-							ly += lineH
-						}
+						w.drawMarkdownBlocks(listImg, c, it.mdBlocks, mdStyle, bx0, bx1, boxTop)
 					}
 				}
-				y = boxBottom + msgGap
+				y = boxBottom + gap
 			}
 
-			// Slim scrollbar when content overflows.
+			for i := hitStart; i < len(c.hitRegions); i++ {
+				c.hitRegions[i].Rect = c.hitRegions[i].Rect.Intersect(listRect)
+			}
+
+			if snap.running && y <= listRect.Max.Y {
+				runRect := image.Rect(listRect.Min.X+pad, y, listRect.Max.X-pad, y+w.dp(20))
+				if listImg != nil {
+					vector.FillCircle(listImg, float32(runRect.Min.X+w.dp(4)), float32(runRect.Min.Y+runRect.Dy()/2), float32(max(2, w.dp(2.5))), greenClr, true)
+				}
+				w.sidebarLabel(listImg, c, image.Rect(runRect.Min.X+w.dp(13), runRect.Min.Y, runRect.Max.X, runRect.Max.Y), c.tr("Working…"), 10.5, muted, false, "left")
+			}
+
 			if maxScroll > 0 && listImg != nil {
 				barW := max(2, w.dp(3))
 				barH := max(w.dp(20), listRect.Dy()*listRect.Dy()/totalH)
@@ -558,23 +1110,31 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 		}
 	}
 
-	// Draw bottom composer box.
-	compBorder := mixColor(panelBg, fg, .14)
-	if w.chatFocused {
-		compBorder = mixColor(panelBg, accent, .65)
+	// Draw bottom composer box (disabled until user clicks + New or Resume).
+	composerEnabled := snap.active
+	if !composerEnabled && w.chatFocused {
+		w.chatFocused = false
+	}
+	compBorder := configColor(cfg.Theme.InactivePaneBorder, 0x232328)
+	if composerEnabled && w.chatFocused && w.isFocused() {
+		compBorder = configColor(cfg.Theme.ActivePaneBorder, 0x484854)
 	}
 	compFill := mixColor(panelBg, fg, .04)
+	if !composerEnabled {
+		compFill = mixColor(panelBg, fg, .02)
+	}
 	w.round(dst, composerOuter, w.dp(10), compBorder)
 	w.round(dst, composerOuter.Inset(1), w.dp(9), compFill)
 
-	// Input text area (upper portion of composer).
-	toolbarH := w.dp(28)
+	toolbarH := w.dp(30)
 	inputArea := image.Rect(composerOuter.Min.X+w.dp(10), composerOuter.Min.Y+w.dp(8), composerOuter.Max.X-w.dp(10), composerOuter.Max.Y-toolbarH)
-	w.hit(c, composerOuter, hitChatField, uuid.Nil, "chat-input")
+	if composerEnabled {
+		w.hit(c, composerOuter, hitChatField, uuid.Nil, "chat-input")
+	}
 
 	rawText := w.chatEditor.Text()
 	displayText := rawText
-	if w.chatFocused && w.composition != "" {
+	if composerEnabled && w.chatFocused && w.composition != "" {
 		caret, _ := w.chatEditor.Selection()
 		runes := []rune(rawText)
 		caret = min(max(0, caret), len(runes))
@@ -587,11 +1147,10 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 		inputFace = w.fonts.face(cfg.UI.UIFontFamily, float64(w.dp(11.5)), false, false, false)
 		inputLineH = max(w.dp(15), int(inputFace.Metrics().HAscent+inputFace.Metrics().HDescent)+w.dp(3))
 	}
-	if displayText == "" {
-		placeholder := c.tr("Message terminal…")
-		if isAgent {
-			placeholder = c.trf("Message %s…", targetTitle)
-		}
+	if !composerEnabled {
+		w.label(dst, c, inputArea, c.tr("Click + New or Resume to start…"), 11, subtle, false)
+	} else if displayText == "" {
+		placeholder := c.trf("Message %s…", chatProviderDisplayName(activeProvider))
 		w.label(dst, c, inputArea, placeholder, 11.5, subtle, false)
 	} else {
 		lines := wrapChatText(displayText, inputFace, inputArea.Dx())
@@ -605,7 +1164,9 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 			ly += inputLineH
 		}
 	}
-	if w.chatFocused && dst != nil && (time.Now().UnixMilli()/530%2 == 0 || w.composition != "") {
+	// Draw composer cursor matching Terminal.CursorStyle & Terminal.CursorBlink settings.
+	cursorBlinkOn := !cfg.Terminal.CursorBlink || time.Now().UnixMilli()/530%2 == 0 || w.composition != ""
+	if composerEnabled && w.chatFocused && w.isFocused() && dst != nil && cursorBlinkOn {
 		caret, _ := w.chatEditor.Selection()
 		runes := []rune(rawText)
 		caret = min(max(0, caret), len(runes))
@@ -621,49 +1182,181 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 			rowIdx = maxVisible - 1
 		}
 		var tw float64
+		caretW := w.dp(7)
 		if inputFace != nil {
 			tw, _ = text.Measure(lastLine, inputFace, 0)
+			if mw, _ := text.Measure("m", inputFace, 0); mw > 2 {
+				caretW = int(mw)
+			}
 		}
-		cx := min(inputArea.Max.X-1, inputArea.Min.X+int(tw))
+		cx := min(inputArea.Max.X-2, inputArea.Min.X+int(tw))
 		cy := inputArea.Min.Y + rowIdx*inputLineH
-		nativeRect(dst, image.Rect(cx, cy, cx+max(1, w.dp(1.5)), min(inputArea.Max.Y, cy+inputLineH-w.dp(2))), fg)
+		caretBot := min(inputArea.Max.Y, cy+inputLineH-w.dp(2))
+		cursorClr := configColor(cfg.Theme.CursorBackground, 0xe4e4e7)
+		switch cfg.Terminal.CursorStyle {
+		case "bar":
+			nativeRect(dst, image.Rect(cx, cy, min(inputArea.Max.X, cx+max(1, w.dp(2))), caretBot), cursorClr)
+		case "underline":
+			nativeRect(dst, image.Rect(cx, max(cy, caretBot-w.dp(2)), min(inputArea.Max.X, cx+caretW), caretBot), cursorClr)
+		default: // "block"
+			blockRect := image.Rect(cx, cy, min(inputArea.Max.X, cx+caretW), caretBot)
+			nativeRect(dst, blockRect, cursorClr)
+			if caret < len(runes) && inputFace != nil {
+				ch := string(runes[caret])
+				op := &text.DrawOptions{}
+				op.GeoM.Translate(float64(cx), float64(cy))
+				op.ColorScale.ScaleWithColor(configColor(cfg.Theme.CursorForeground, 0x121214))
+				text.Draw(dst, ch, inputFace, op)
+			}
+		}
 	}
 
-	// Composer bottom toolbar: left target pill, right send button (↑).
+	// Composer bottom toolbar: left per-agent native option dropdown chips, right Send (↑) / Stop (■).
 	barY := composerOuter.Max.Y - toolbarH
 	sendSize := w.dp(22)
 	sendRect := image.Rect(composerOuter.Max.X-w.dp(8)-sendSize, barY+(toolbarH-sendSize)/2, composerOuter.Max.X-w.dp(8), barY+(toolbarH+sendSize)/2)
-	hasText := strings.TrimSpace(rawText) != ""
-	sendBg := mixColor(compFill, fg, .10)
-	sendFg := subtle
-	if hasText {
-		sendBg = fg
-		sendFg = panelBg
+	if snap.running {
+		w.round(dst, sendRect, sendSize/2, errClr)
+		w.centeredLabel(dst, c, sendRect, "■", 9, panelBg, true)
+		w.hit(c, sendRect, hitChatStop, uuid.Nil, "chat-stop")
+	} else {
+		hasText := composerEnabled && strings.TrimSpace(rawText) != ""
+		sendBg := mixColor(compFill, fg, .08)
+		sendFg := subtle
+		if hasText {
+			sendBg = fg
+			sendFg = panelBg
+		}
+		w.round(dst, sendRect, sendSize/2, sendBg)
+		w.centeredLabel(dst, c, sendRect, "↑", 12, sendFg, true)
+		if composerEnabled {
+			w.hit(c, sendRect, hitChatSend, uuid.Nil, "chat-send")
+		}
 	}
-	w.round(dst, sendRect, sendSize/2, sendBg)
-	w.centeredLabel(dst, c, sendRect, "↑", 12, sendFg, true)
-	w.hit(c, sendRect, hitChatSend, uuid.Nil, "chat-send")
 
-	// Target badge on the bottom-left of composer.
-	badgeRect := image.Rect(composerOuter.Min.X+w.dp(10), barY, max(composerOuter.Min.X+w.dp(10), sendRect.Min.X-w.dp(8)), composerOuter.Max.Y-w.dp(2))
-	badgeText := targetTitle
-	if isAgent && targetStatus != "" {
-		badgeText = fmt.Sprintf("%s · %s", targetTitle, c.tr(targetStatus))
+	chips := buildProviderOptionChips(activeProvider, snap)
+	cx := composerOuter.Min.X + w.dp(8)
+	maxChipX := sendRect.Min.X - w.dp(6)
+	chipH := w.dp(20)
+	chipY := barY + (toolbarH-chipH)/2
+	for _, ch := range chips {
+		cw := w.measureUIText(cfg.UI.UIFontFamily, 9.5, false, ch.label) + w.dp(12)
+		if cx+cw > maxChipX {
+			break
+		}
+		cr := image.Rect(cx, chipY, cx+cw, chipY+chipH)
+		menuOpen := w.chatMenu != nil && w.chatMenu.kind == ch.key
+		chipBg := mixColor(compFill, fg, .05)
+		chipClr := muted
+		if menuOpen || ch.active {
+			chipBg = mixColor(compFill, accent, .16)
+			chipClr = accent
+		} else if w.mouse.In(cr) {
+			chipBg = mixColor(compFill, fg, .10)
+			chipClr = fg
+		}
+		w.round(dst, cr, w.dp(5), chipBg)
+		w.centeredLabel(dst, c, cr, ch.label, 9.5, chipClr, false)
+		w.hit(c, cr, hitChatOption, uuid.Nil, ch.key)
+		cx = cr.Max.X + w.dp(4)
 	}
-	w.sidebarLabel(dst, c, badgeRect, badgeText, 10, subtle, false, "left")
+
+	// Render active dropdown menu on top of everything in the right panel.
+	if w.chatMenu != nil && len(w.chatMenu.items) > 0 {
+		w.drawChatDropdownMenu(c, dst, r, panelBg, fg, muted, subtle, borderClr, accent)
+	}
 }
 
-func chatStatusColor(status string, accent color.NRGBA) color.NRGBA {
-	switch status {
-	case "Running":
-		return color.NRGBA{R: 0x6c, G: 0xc8, B: 0x8a, A: 0xff}
-	case "Paused":
-		return color.NRGBA{R: 0xe5, G: 0x95, B: 0x4b, A: 0xff}
-	case "Error":
-		return color.NRGBA{R: 0xef, G: 0x7d, B: 0x83, A: 0xff}
-	case "Completed":
-		return accent
-	default:
-		return color.NRGBA{R: 0x8e, G: 0x8e, B: 0x96, A: 0xff}
+func (w *EbitengineWindow) drawChatDropdownMenu(c *WorkspaceClient, dst *ebiten.Image, panelRect image.Rectangle, panelBg, fg, muted, subtle, borderClr, accent color.NRGBA) {
+	menu := w.chatMenu
+	if menu == nil || len(menu.items) == 0 {
+		return
+	}
+	rowH := w.dp(26)
+	padY := w.dp(4)
+	visibleRows := min(len(menu.items), 10)
+	menuH := visibleRows*rowH + 2*padY
+	menuW := min(max(w.dp(160), panelRect.Dx()-w.dp(24)), w.dp(260))
+	if menu.kind == "resume" || menu.kind == "model" {
+		menuW = min(max(w.dp(200), panelRect.Dx()-w.dp(20)), w.dp(300))
+	}
+
+	x0 := menu.anchor.Min.X
+	if x0+menuW > panelRect.Max.X-w.dp(8) {
+		x0 = panelRect.Max.X - w.dp(8) - menuW
+	}
+	if x0 < panelRect.Min.X+w.dp(8) {
+		x0 = panelRect.Min.X + w.dp(8)
+	}
+	var y0 int
+	if menu.upward {
+		y0 = menu.anchor.Min.Y - w.dp(4) - menuH
+		if y0 < panelRect.Min.Y+w.dp(8) {
+			y0 = panelRect.Min.Y + w.dp(8)
+		}
+	} else {
+		y0 = menu.anchor.Max.Y + w.dp(4)
+		if y0+menuH > panelRect.Max.Y-w.dp(8) {
+			y0 = max(panelRect.Min.Y+w.dp(8), panelRect.Max.Y-w.dp(8)-menuH)
+		}
+	}
+	box := image.Rect(x0, y0, x0+menuW, y0+menuH)
+	menu.rect = box
+	menuBg := mixColor(panelBg, fg, .06)
+	menuBorder := mixColor(panelBg, fg, .18)
+	w.round(dst, box, w.dp(8), menuBorder)
+	w.round(dst, box.Inset(1), w.dp(7), menuBg)
+
+	viewport := image.Rect(box.Min.X+w.dp(2), box.Min.Y+padY, box.Max.X-w.dp(2), box.Max.Y-padY)
+	totalH := len(menu.items) * rowH
+	menu.contentHeight = totalH
+	maxScroll := max(0, totalH-viewport.Dy())
+	menu.scroll = min(max(0, menu.scroll), maxScroll)
+
+	var vpImg *ebiten.Image
+	if dst != nil && !viewport.Empty() {
+		vpImg = dst.SubImage(viewport.Intersect(dst.Bounds())).(*ebiten.Image)
+	}
+	hitStart := len(c.hitRegions)
+	rightInset := w.dp(4)
+	if maxScroll > 0 {
+		rightInset = w.dp(9)
+	}
+	for i, it := range menu.items {
+		ry := viewport.Min.Y + i*rowH - menu.scroll
+		row := image.Rect(box.Min.X+w.dp(4), ry, box.Max.X-rightInset, ry+rowH)
+		if row.Max.Y < viewport.Min.Y || row.Min.Y > viewport.Max.Y {
+			continue
+		}
+		if !it.disabled && w.mouse.In(row) && row.Overlaps(viewport) {
+			w.round(vpImg, row, w.dp(5), mixColor(menuBg, fg, .09))
+		}
+		if it.selected {
+			w.centeredLabel(vpImg, c, image.Rect(row.Min.X+w.dp(2), row.Min.Y, row.Min.X+w.dp(18), row.Max.Y), "✓", 10, accent, true)
+		}
+		lblMaxX := row.Max.X - w.dp(8)
+		if it.sub != "" {
+			subW := min(w.dp(82), row.Dx()/3)
+			w.sidebarLabel(vpImg, c, image.Rect(row.Max.X-w.dp(6)-subW, row.Min.Y, row.Max.X-w.dp(6), row.Max.Y), it.sub, 9.5, subtle, false, "right")
+			lblMaxX = row.Max.X - w.dp(10) - subW
+		}
+		lblClr := fg
+		if it.disabled {
+			lblClr = subtle
+		} else if it.selected {
+			lblClr = accent
+		}
+		w.sidebarLabel(vpImg, c, image.Rect(row.Min.X+w.dp(18), row.Min.Y, max(row.Min.X+w.dp(18), lblMaxX), row.Max.Y), it.label, 10.5, lblClr, it.selected, "left")
+		w.hit(c, row, hitChatMenuItem, uuid.Nil, strconv.Itoa(i))
+	}
+	for i := hitStart; i < len(c.hitRegions); i++ {
+		c.hitRegions[i].Rect = c.hitRegions[i].Rect.Intersect(viewport)
+	}
+	if maxScroll > 0 && vpImg != nil {
+		barW := max(2, w.dp(3))
+		barH := max(w.dp(18), viewport.Dy()*viewport.Dy()/totalH)
+		barY := viewport.Min.Y + (viewport.Dy()-barH)*menu.scroll/maxScroll
+		bar := image.Rect(box.Max.X-barW-w.dp(3), barY, box.Max.X-w.dp(3), barY+barH)
+		w.round(vpImg, bar, barW/2, mixColor(menuBg, fg, .25))
 	}
 }

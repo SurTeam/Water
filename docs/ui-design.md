@@ -6,11 +6,15 @@
 
 桌面由左侧 connection/workspace/Agent 导航、自绘标题栏内 tabs、主区域 split terminal、右侧可折叠聊天面板和按需打开的 Settings/弹窗组成。标题栏、tab、侧栏和字体度量可配置，不能把某次默认尺寸当作固定设计常量。窗口与终端几何分别使用其正确的逻辑/物理坐标，网格余量按现有布局规则处理；启动窗口在右侧聊天面板展开时预留其宽度，避免压缩配置的初始终端列数。
 
-Go 桌面左侧栏顶部提供 `All` / `Local` / 远端主机切换胶囊（`All` 汇总全部连接并以颜色圆点与主机标签区分归属）；下方以 2 列圆角卡片网格展示 workspaces（超出 6 个折叠为 `N more`，保留双击重命名与拖拽排序），并在默认 `workspace` 模式下按 `Needs you`（`Paused`/`Error`）、`Working`（`Running`）与其余 Agent 分组展示（同时兼容 `split` 底部 Agent 架模式）。右侧聊天面板可由顶栏按钮或面板内 `×` 开关，左边缘支持拖拽调宽，按窗格维护消息列表与底部输入框（支持 IME 并直接向当前聚焦窗格发送输入）。
+Go 桌面左侧栏顶部提供 `All` / `Local` / 远端主机切换胶囊（`All` 汇总全部连接并以颜色圆点与主机标签区分归属）；下方以 2 列圆角卡片网格展示 workspaces（超出 6 个折叠为 `N more`，保留双击重命名与拖拽排序），并在默认 `workspace` 模式下按 `Needs you`（`Paused`/`Error`）、`Working`（`Running`）与其余 Agent 分组展示（同时兼容 `split` 底部 Agent 架模式）。
+
+右侧栏可由顶栏按钮或面板内 `×` 开关，左边缘支持拖拽调宽，顶部提供 `Agent` / `Files` / `Preview` 三个分类标签：
+- **Agent**：提供 Provider 下拉、`+ New` 新建会话与按需触发的 `Resume ▾` 历史会话恢复（不后台轮询）；在显式新建或恢复前输入框禁用；支持 Markdown 渲染、可点击展开/折叠的工具调用详情卡、可滚动且拦截滚轮穿透的下拉选项菜单，并与终端共用统一的焦点与光标形状/闪烁设置（聚焦右侧消息区时终端失焦）。
+- **Files / Preview**：在终端窗格右键菜单中通过服务端 `pane.cwd`（与 `pane.split` 共用实时目录解析）将当前目录设为工作区默认文件夹并自动以目录名重命名 workspace；新建 Tab 继承该工作区默认目录，Split Pane 仍沿用当前 pane 目录。`Files` 固定以工作区默认目录为根（不得上越根目录；未设置时展示引导），点击文件在 `Preview` 中渲染 Markdown 或带行号文本预览。
 
 导航操作必须路由到所属 connection；多窗口各自保留选择。Agent 使用前台进程和可用 OSC 信息呈现状态，不能把进程存活猜成任务正在工作，不能把 Paused 猜成正在等待审批。Web/TUI 使用同一模型边界，但各自具有明确的布局与设置限制。
 
-当前入口：`internal/goui/ebiten_layout.go`、`ebiten_sidebar.go`、`ebiten_chat.go`、`ebiten_window.go`；Web/TUI 分别见 [Web](browser-access.md)、[TUI](terminal-ui.md)。
+当前入口：`internal/goui/ebiten_layout.go`、`ebiten_sidebar.go`、`ebiten_chat.go`、`right_panel_files.go`、`chat_markdown.go`、`ebiten_window.go`；Web/TUI 分别见 [Web](browser-access.md)、[TUI](terminal-ui.md)。
 
 ## 视觉与弹窗规则
 
@@ -45,4 +49,4 @@ Go 桌面左侧栏顶部提供 `All` / `Local` / 远端主机切换胶囊（`All
 
 ## 当前实现边界
 
-`internal/goui/ebiten_input.go` 的 wheel 路径拦截更新、Settings 和 remote 面板，但未同样检查 workspace 关闭确认和 rename；这些弹窗仍可能让滚轮作用于底层。标题栏和窗口控制保持可用，关闭整个窗口不触发 Settings 面板的脏草稿确认。因此不能将“所有模态全面阻止一切底层输入”作为现有实现保证。右侧聊天面板目前仅镜像终端可见快照的增量文本，尚未解析 Agent TUI 的结构化对话消息。
+`internal/goui/ebiten_input.go` 的 wheel 路径拦截更新、Settings、remote 面板以及展开的右侧下拉/右键菜单，但未同样检查 workspace 关闭确认和 rename；这些弹窗仍可能让滚轮作用于底层。标题栏和窗口控制保持可用，关闭整个窗口不触发 Settings 面板的脏草稿确认。因此不能将“所有模态全面阻止一切底层输入”作为现有实现保证。

@@ -75,6 +75,12 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 		if !p.In(h.Rect) {
 			continue
 		}
+		if w.contextMenu != nil && h.Kind != hitContextMenuAction {
+			w.contextMenu = nil
+		}
+		if w.chatMenu != nil && h.Kind != hitChatMenuItem && h.Kind != hitChatOption {
+			w.chatMenu = nil
+		}
 		w.pressed = &h
 		switch h.Kind {
 		case hitTitlebar:
@@ -97,7 +103,11 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 		case hitChatResize:
 			w.drag = &nativeDrag{kind: hitChatResize, hit: h, start: p, chatWidth: w.currentChatWidth()}
 		case hitChatField:
-			w.chatFocused = true
+			if w.chatSessionActive(c) {
+				w.chatFocused = true
+			}
+			w.chatMenu = nil
+			w.contextMenu = nil
 			w.view(c).remoteFocused = false
 			return true
 		case hitWorkspace:
@@ -124,6 +134,8 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 			_ = c.session.DispatchAsync(map[string]any{"type": "pane.focus", "pane_id": h.ID})
 			w.view(c).remoteFocused = false
 			w.chatFocused = false
+			w.chatMenu = nil
+			w.contextMenu = nil
 			col, row := (p.X-pane.rect.Min.X)/pane.cw, (p.Y-pane.rect.Min.Y)/pane.lh
 			pane.term.mu.RLock()
 			uri := hyperlinkURIAt(pane.term.snapshot, col, row)
@@ -493,10 +505,37 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 		w.toggleChatPanel()
 	case hitChatSend:
 		w.sendChatMessage(c)
+	case hitChatStop:
+		w.stopChatTurn(c)
 	case hitChatClear:
 		w.clearChatThread(c)
 	case hitChatSync:
 		w.syncChatTerminalOutput(c, true)
+	case hitChatProvider:
+		w.selectChatProvider(c, h.Label)
+	case hitChatToolToggle:
+		w.chatMenu = nil
+		w.toggleChatTool(c, h.Label)
+	case hitChatOption:
+		w.handleChatOption(c, h.Label, h.Rect)
+	case hitChatMenuItem:
+		w.handleChatMenuItemClick(c, h.Label)
+	case hitChatNewSession:
+		w.startNewChatSession(c)
+	case hitRightPanelTab:
+		w.chatMenu = nil
+		w.rightPanelTab = h.Label
+		if h.Label != "agent" {
+			w.chatFocused = false
+		}
+	case hitFileEntry:
+		w.handleFileEntryClick(c, h.Label)
+	case hitFileUp:
+		w.handleFileUpClick(c)
+	case hitPreviewBack:
+		w.rightPanelTab = "files"
+	case hitContextMenuAction:
+		w.handleContextMenuAction(c, h.Label)
 	}
 }
 func (w *EbitengineWindow) toggleMaximize() {
@@ -639,6 +678,16 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 		c.connectionMu.Unlock()
 		return true
 	}
+	if w.contextMenu != nil {
+		return true
+	}
+	if w.chatMenu != nil {
+		if p.In(w.chatMenu.rect) {
+			maxScroll := max(0, w.chatMenu.contentHeight-max(1, w.chatMenu.rect.Dy()-w.dp(8)))
+			w.chatMenu.scroll = min(max(0, w.chatMenu.scroll+int(dy)), maxScroll)
+		}
+		return true
+	}
 	if p.In(v.tabRect) {
 		delta := dx
 		if c.currentConfig().UI.TabBarVerticalWheelScroll {
@@ -656,7 +705,18 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 		return true
 	}
 	if w.isChatVisible() && p.In(w.chatListRect) {
-		w.chatScroll = max(0, w.chatScroll+int(dy))
+		switch w.currentRightPanelTab() {
+		case "files":
+			if w.rightFiles != nil {
+				w.rightFiles.scroll = max(0, w.rightFiles.scroll+int(dy))
+			}
+		case "preview":
+			if w.rightFiles != nil {
+				w.rightFiles.previewScroll = max(0, w.rightFiles.previewScroll+int(dy))
+			}
+		default:
+			w.chatScroll = max(0, w.chatScroll+int(dy))
+		}
 		return true
 	}
 	for _, pane := range v.panes {
@@ -1089,7 +1149,15 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 	if c.dispatchShortcut(spec) {
 		return true
 	}
-	if !c.settings.visible && w.isChatVisible() && w.chatFocused {
+	if w.contextMenu != nil && strings.EqualFold(spec, "escape") {
+		w.contextMenu = nil
+		return true
+	}
+	if w.chatMenu != nil && strings.EqualFold(spec, "escape") {
+		w.chatMenu = nil
+		return true
+	}
+	if !c.settings.visible && w.isChatVisible() && w.chatFocused && w.chatSessionActive(c) {
 		if strings.EqualFold(spec, "escape") {
 			w.chatFocused = false
 			return true

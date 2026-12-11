@@ -465,6 +465,24 @@ func (s *Server) executeCommandUnlocked(kind string, raw json.RawMessage) (any, 
 		}
 		return map[string]any{"type": "tab_moved_to_workspace", "tab_id": c.TabID, "workspace_id": c.WorkspaceID}, nil
 
+	case "pane.cwd":
+		var c struct {
+			PaneID *uuid.UUID `json:"pane_id"`
+			CWD    string     `json:"cwd"`
+		}
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return fail("INVALID_COMMAND", err)
+		}
+		_, pid, err := s.model.ResolvePane(c.PaneID)
+		if err != nil {
+			return fail("PANE_NOT_FOUND", err)
+		}
+		cwd := c.CWD
+		if cwd != "" && !filepath.IsAbs(cwd) {
+			cwd = ""
+		}
+		return map[string]any{"type": "pane_cwd", "pane_id": pid, "cwd": s.currentPaneDirectory(pid, cwd)}, nil
+
 	case "pane.split":
 		var c struct {
 			PaneID    *uuid.UUID `json:"pane_id"`

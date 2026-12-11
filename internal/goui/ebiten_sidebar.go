@@ -24,7 +24,7 @@ type nativeHost struct {
 type nativeAgent struct {
 	profile                            *goagent.Profile
 	run                                *goagent.Process
-	kind, label                        string
+	kind, label, cwd                   string
 	workspace, tab, pane               uuid.UUID
 	active, running                    bool
 	terminal                           uuid.UUID
@@ -59,7 +59,8 @@ func sidebarAgents(state gomodel.StateDump) []nativeAgent {
 		active, _ := a["active"].(bool)
 		status, running := agentNotificationStatus(a["status"])
 		profile, run := agentMetadata(a)
-		agents = append(agents, nativeAgent{profile: profile, run: run, kind: kind, label: label, workspace: nativeUUID(a["workspace_id"]), tab: nativeUUID(a["tab_id"]), pane: nativeUUID(a["pane_id"]), terminal: nativeUUID(a["terminal_id"]), active: active, running: running, status: status, titleSource: titleSource})
+		cwd, _ := a["cwd"].(string)
+		agents = append(agents, nativeAgent{profile: profile, run: run, kind: kind, label: label, cwd: cwd, workspace: nativeUUID(a["workspace_id"]), tab: nativeUUID(a["tab_id"]), pane: nativeUUID(a["pane_id"]), terminal: nativeUUID(a["terminal_id"]), active: active, running: running, status: status, titleSource: titleSource})
 	}
 	return agents
 }
