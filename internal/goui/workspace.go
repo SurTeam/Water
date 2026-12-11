@@ -134,6 +134,8 @@ const (
 	hitAgentTabClose
 	hitChatSetDefaultCWD
 	hitPreviewZoomReset
+	hitDisconnectConfirm
+	hitDisconnectCancel
 )
 
 type automationHit struct {
@@ -363,9 +365,11 @@ type WorkspaceClient struct {
 	restoreTerminalFocus bool
 	remoteDestination    string
 
-	mu                  sync.RWMutex
-	state               gomodel.StateDump
-	workspaceDefaultCWD map[uuid.UUID]string
+	mu                   sync.RWMutex
+	state                gomodel.StateDump
+	workspaceDefaultCWD  map[uuid.UUID]string
+	providerAvailability map[string]bool
+	providerProbeStarted bool
 	stateCacheMu        sync.Mutex
 	stateCache      *parsedStateCache
 	selection       windowSelection
@@ -1007,6 +1011,10 @@ func automationHitKindName(kind automationHitKind) string {
 		return "remote_cancel"
 	case hitDisconnectConnection:
 		return "disconnect_connection"
+	case hitDisconnectConfirm:
+		return "disconnect_confirm"
+	case hitDisconnectCancel:
+		return "disconnect_cancel"
 	case hitSettings:
 		return "settings"
 	case hitSettingsControl:

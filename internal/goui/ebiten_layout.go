@@ -43,6 +43,17 @@ func (w *EbitengineWindow) round(dst *ebiten.Image, r image.Rectangle, radius in
 	dst.DrawRectShader(r.Dx(), r.Dy(), w.roundedShader(), op)
 }
 
+// roundBordered draws a rounded border and concentric inner fill so Retina/HiDPI
+// corners never pinch or clip the highlight stroke.
+func (w *EbitengineWindow) roundBordered(dst *ebiten.Image, r image.Rectangle, radius, borderW int, borderClr, fillClr color.NRGBA) {
+	if borderW <= 0 {
+		w.round(dst, r, radius, fillClr)
+		return
+	}
+	w.round(dst, r, radius, borderClr)
+	w.round(dst, r.Inset(borderW), max(0, radius-borderW), fillClr)
+}
+
 func (w *EbitengineWindow) label(dst *ebiten.Image, c *WorkspaceClient, r image.Rectangle, value string, size float64, clr color.NRGBA, bold bool) {
 	w.alignedLabel(dst, c, r, value, size, clr, bold, false)
 }
@@ -492,6 +503,7 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 	w.drawHyperlink(c, dst)
 	w.drawServerRestart(c, dst)
 	w.drawWorkspaceClose(c, dst)
+	w.drawDisconnectConfirm(c, dst)
 	if w.updateVisible {
 		w.drawUpdate(c, dst)
 	}

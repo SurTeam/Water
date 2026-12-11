@@ -11,6 +11,11 @@ func (u UIConfig) normalized() UIConfig {
 	if u.SidebarAgentMode != "split" {
 		u.SidebarAgentMode = "workspace"
 	}
+	switch u.ChatDefaultAgent {
+	case "pi", "claude", "codex":
+	default:
+		u.ChatDefaultAgent = "pi"
+	}
 	for _, value := range []*string{&u.SidebarHostAlignment, &u.SidebarWorkspaceAlignment, &u.SidebarAgentAlignment} {
 		if *value != "left" && *value != "right" {
 			*value = "center"

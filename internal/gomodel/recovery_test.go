@@ -41,3 +41,28 @@ func TestRecoveryPreservesTopologyAndRejectsCorruption(t *testing.T) {
 		t.Fatal("existing workspace overwritten")
 	}
 }
+
+func TestRecoveryPreservesWorkspaceDefaultCWD(t *testing.T) {
+	m := New()
+	w := m.CreateWorkspace("work")
+	if _, _, err := m.CreateTab(w, "one", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetWorkspaceDefaultCWD(w, "/tmp/project-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Dump().Workspaces[0].DefaultCWD; got != "/tmp/project-a" {
+		t.Fatalf("expected dump DefaultCWD /tmp/project-a, got %q", got)
+	}
+	layout := m.ExportLayout(uuid.NewString())
+	if layout.Workspaces[0].DefaultCWD != "/tmp/project-a" {
+		t.Fatalf("expected exported DefaultCWD /tmp/project-a, got %q", layout.Workspaces[0].DefaultCWD)
+	}
+	restored, _, err := RecoveryModel(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.Dump().Workspaces[0].DefaultCWD; got != "/tmp/project-a" {
+		t.Fatalf("expected restored DefaultCWD /tmp/project-a, got %q", got)
+	}
+}

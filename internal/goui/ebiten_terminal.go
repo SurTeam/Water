@@ -452,7 +452,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 				}
 			}
 		}
-		if focused && w.composition != "" {
+		if focused && w.composition != "" && w.terminalAcceptsIME(c) {
 			face := faces[0]
 			width, _ := text.Measure(w.composition, face, 0)
 			bounds := image.Rect(x, y, min(r.Max.X, x+int(width)+w.dp(4)), y+lh)

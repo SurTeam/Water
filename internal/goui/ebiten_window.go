@@ -152,6 +152,11 @@ type EbitengineWindow struct {
 	sidebarHostFilter         uuid.UUID
 	sidebarWorkspacesExpanded bool
 	sidebarNeedsYouExpanded   bool
+	sidebarWorkspaceOrder     []sidebarWorkspaceKey
+	sidebarWorkspaceCards     []sidebarWorkspaceCardLayout
+	sidebarWorkspaceCols      int
+	sidebarWorkspaceGridRect  image.Rectangle
+	disconnectConfirm         *disconnectPrompt
 	chatInitialized           bool
 	chatVisible               bool
 	workspaceChatVisible      map[uuid.UUID]bool

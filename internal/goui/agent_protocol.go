@@ -115,20 +115,139 @@ func resolveAgentBinary(provider string) (string, error) {
 }
 
 func detectAvailableProvider(preferred string) string {
-	if preferred != "" {
-		if _, err := resolveAgentBinary(preferred); err == nil {
-			return preferred
-		}
+	if preferred == "" {
+		preferred = "pi"
+	}
+	if _, err := resolveAgentBinary(preferred); err == nil {
+		return preferred
 	}
 	for _, p := range chatProtocolProviders {
 		if _, err := resolveAgentBinary(p); err == nil {
 			return p
 		}
 	}
-	if preferred != "" {
+	return preferred
+}
+
+func detectAvailableProviderWithAvailability(preferred string, avail map[string]bool) string {
+	if preferred == "" {
+		preferred = "pi"
+	}
+	if len(avail) == 0 {
+		return detectAvailableProvider(preferred)
+	}
+	if avail[preferred] {
 		return preferred
 	}
-	return "claude"
+	for _, p := range chatProtocolProviders {
+		if avail[p] {
+			return p
+		}
+	}
+	return preferred
+}
+
+func probeLocalProviders() map[string]bool {
+	avail := make(map[string]bool, len(chatProtocolProviders))
+	for _, p := range chatProtocolProviders {
+		_, err := resolveAgentBinary(p)
+		avail[p] = err == nil
+	}
+	return avail
+}
+
+func (c *WorkspaceClient) SetProviderAvailability(avail map[string]bool) {
+	if c == nil {
+		return
+	}
+	cp := make(map[string]bool, len(avail))
+	for k, v := range avail {
+		cp[k] = v
+	}
+	c.mu.Lock()
+	c.providerAvailability = cp
+	c.providerProbeStarted = true
+	c.mu.Unlock()
+}
+
+func (c *WorkspaceClient) ProviderAvailabilityMap() map[string]bool {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.providerAvailability == nil {
+		return nil
+	}
+	cp := make(map[string]bool, len(c.providerAvailability))
+	for k, v := range c.providerAvailability {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (c *WorkspaceClient) ProviderAvailable(provider string) bool {
+	if c == nil || provider == "" {
+		return false
+	}
+	c.mu.RLock()
+	avail := c.providerAvailability
+	c.mu.RUnlock()
+	if avail == nil {
+		return true
+	}
+	ok, known := avail[provider]
+	if !known {
+		return true
+	}
+	return ok
+}
+
+// EnsureProviderAvailability probes the target server once per connection for
+// installed agent CLIs (claude/pi/codex), falling back to local PATH probing
+// when running offline or against an older local server.
+func (c *WorkspaceClient) EnsureProviderAvailability(onUpdate func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.providerProbeStarted {
+		c.mu.Unlock()
+		return
+	}
+	c.providerProbeStarted = true
+	sess := c.session
+	c.mu.Unlock()
+
+	if sess == nil {
+		return
+	}
+	go func() {
+		var resp struct {
+			Available map[string]bool `json:"available"`
+		}
+		err := sess.Dispatch(map[string]any{
+			"type":      "agents.probe_providers",
+			"providers": chatProtocolProviders,
+		}, &resp)
+		if err == nil && len(resp.Available) > 0 {
+			c.SetProviderAvailability(resp.Available)
+			if onUpdate != nil {
+				onUpdate()
+			}
+			return
+		}
+		// Fallback to local probe only for local connections (older server binary).
+		c.connectionMu.RLock()
+		isRemote := c.remoteDestination != ""
+		c.connectionMu.RUnlock()
+		if !isRemote {
+			c.SetProviderAvailability(probeLocalProviders())
+			if onUpdate != nil {
+				onUpdate()
+			}
+		}
+	}()
 }
 
 // protocolSession drives Claude Code, Pi, and Codex uniformly by running each

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -92,6 +93,8 @@ func (s *Server) command(ss *session, msg goprotocol.WireMessage) error {
 
 func (s *Server) executeCommand(kind string, raw json.RawMessage) (any, *goprotocol.RPCError) {
 	switch kind {
+	case "agents.probe_providers":
+		return probeAgentProvidersCommand(raw), nil
 	case "terminal.send_text", "terminal.send_bytes", "terminal.resize":
 		// PTY writes and resizes are bounded per pane, but a stalled program must
 		// never hold the global command lock. Only terminal resolution and the
@@ -117,6 +120,54 @@ func (s *Server) executeCommand(kind string, raw json.RawMessage) (any, *goproto
 	}
 	defer s.commandMu.Unlock()
 	return s.executeCommandUnlocked(kind, raw)
+}
+
+func probeAgentCommand(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.ContainsAny(name, "/\\") {
+		return false
+	}
+	if _, err := exec.LookPath(name); err == nil {
+		return true
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		"/opt/homebrew/bin/" + name,
+		"/usr/local/bin/" + name,
+	}
+	if home != "" {
+		candidates = append([]string{
+			filepath.Join(home, ".local", "bin", name),
+			filepath.Join(home, ".bun", "bin", name),
+			filepath.Join(home, "bin", name),
+		}, candidates...)
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func probeAgentProvidersCommand(raw json.RawMessage) map[string]any {
+	var c struct {
+		Providers []string `json:"providers"`
+	}
+	_ = json.Unmarshal(raw, &c)
+	providers := c.Providers
+	if len(providers) == 0 {
+		providers = []string{"claude", "pi", "codex"}
+	}
+	available := make(map[string]bool, len(providers))
+	for _, p := range providers {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		available[p] = probeAgentCommand(p)
+	}
+	return map[string]any{"type": "agent_providers", "available": available}
 }
 
 func (s *Server) executeTerminalIOCommand(kind string, raw json.RawMessage) (any, *goprotocol.RPCError) {
@@ -316,6 +367,23 @@ func (s *Server) executeCommandUnlocked(kind string, raw json.RawMessage) (any, 
 			return fail("WORKSPACE_NOT_FOUND", err)
 		}
 		return map[string]any{"type": "workspace_renamed", "workspace_id": id}, nil
+
+	case "workspace.set_default_cwd":
+		var c struct {
+			WorkspaceID *uuid.UUID `json:"workspace_id"`
+			CWD         string     `json:"cwd"`
+		}
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return fail("INVALID_COMMAND", err)
+		}
+		id, err := s.model.ResolveWorkspace(c.WorkspaceID)
+		if err != nil {
+			return fail("WORKSPACE_NOT_FOUND", err)
+		}
+		if err := s.model.SetWorkspaceDefaultCWD(id, c.CWD); err != nil {
+			return fail("WORKSPACE_NOT_FOUND", err)
+		}
+		return map[string]any{"type": "none"}, nil
 
 	case "workspace.reorder":
 		var c struct {

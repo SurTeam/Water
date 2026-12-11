@@ -68,9 +68,6 @@ func (w *EbitengineWindow) ensureChatInit() {
 		if w.chatWidth <= 0 {
 			w.chatWidth = defaultChatPanelWidth
 		}
-		if w.chatProvider == "" {
-			w.chatProvider = detectAvailableProvider("")
-		}
 		if w.rightPanelTab == "" {
 			w.rightPanelTab = "agent"
 		}
@@ -167,7 +164,22 @@ func (w *EbitengineWindow) currentChatWidth() float32 {
 func (w *EbitengineWindow) currentChatProvider() string {
 	w.ensureChatInit()
 	if w.chatProvider == "" {
-		w.chatProvider = detectAvailableProvider("")
+		w.chatProvider = detectAvailableProvider("pi")
+	}
+	return w.chatProvider
+}
+
+func (w *EbitengineWindow) currentChatProviderFor(c *WorkspaceClient) string {
+	w.ensureChatInit()
+	preferred := "pi"
+	if c != nil {
+		if cfgPref := strings.TrimSpace(c.currentConfig().UI.ChatDefaultAgent); cfgPref != "" {
+			preferred = cfgPref
+		}
+	}
+	avail := c.ProviderAvailabilityMap()
+	if w.chatProvider == "" || (len(avail) > 0 && !c.ProviderAvailable(w.chatProvider)) {
+		w.chatProvider = detectAvailableProviderWithAvailability(preferred, avail)
 	}
 	return w.chatProvider
 }
@@ -521,6 +533,9 @@ func (w *EbitengineWindow) selectChatProvider(c *WorkspaceClient, provider strin
 	if provider == "" {
 		return
 	}
+	if c != nil && !c.ProviderAvailable(provider) {
+		return
+	}
 	ctx := w.chatContextFor(c)
 	w.chatMu.Lock()
 	w.chatProvider = provider
@@ -555,7 +570,7 @@ func (w *EbitengineWindow) startNewChatSession(c *WorkspaceClient) {
 	if ctx.sessionKey == uuid.Nil || !ctx.hasDefaultCWD {
 		return
 	}
-	provider := w.currentChatProvider()
+	provider := w.currentChatProviderFor(c)
 	w.chatMu.Lock()
 	sess := w.createChatSessionLocked(ctx.sessionKey, provider, ctx.defaultCWD)
 	w.chatMu.Unlock()
@@ -581,7 +596,7 @@ func (w *EbitengineWindow) handleChatOption(c *WorkspaceClient, optKey string, a
 		w.chatMenu = nil
 		return
 	}
-	provider := w.currentChatProvider()
+	provider := w.currentChatProviderFor(c)
 
 	w.chatMu.Lock()
 	sess := w.activeChatSessionLocked(ctx.sessionKey)
@@ -608,11 +623,19 @@ func (w *EbitengineWindow) handleChatOption(c *WorkspaceClient, optKey string, a
 	switch optKey {
 	case "provider":
 		upward = false
+		c.EnsureProviderAvailability(w.invalidateOutput)
 		for _, p := range chatProtocolProviders {
+			avail := c.ProviderAvailable(p)
+			sub := ""
+			if !avail {
+				sub = c.tr("Not installed")
+			}
 			items = append(items, chatDropdownItem{
 				label:    chatProviderDisplayName(p),
+				sub:      sub,
 				value:    p,
-				selected: p == provider,
+				selected: avail && p == provider,
+				disabled: !avail,
 			})
 		}
 	case "resume":
@@ -735,7 +758,7 @@ func (w *EbitengineWindow) handleChatMenuItemClick(c *WorkspaceClient, idxStr st
 		if !ctx.hasDefaultCWD {
 			return
 		}
-		provider := w.currentChatProvider()
+		provider := w.currentChatProviderFor(c)
 		w.chatMu.Lock()
 		sess := w.findResumedSessionLocked(ctx.sessionKey, provider, item.session.id)
 		alreadyActive := sess != nil
@@ -1111,7 +1134,8 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 
 	// --- Agent Tab ---
 	ctx := w.chatContextFor(c)
-	activeProvider := w.currentChatProvider()
+	c.EnsureProviderAvailability(w.invalidateOutput)
+	activeProvider := w.currentChatProviderFor(c)
 
 	w.chatMu.Lock()
 	sess := w.activeChatSessionLocked(ctx.sessionKey)
@@ -1198,8 +1222,7 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 		wp := snap.waitingPrompt
 		bannerH := w.dp(54)
 		banner := image.Rect(r.Min.X+pad, listBottom-bannerH, r.Max.X-pad, listBottom)
-		w.round(dst, banner, w.dp(8), mixColor(panelBg, amberClr, .45))
-		w.round(dst, banner.Inset(1), w.dp(7), mixColor(panelBg, amberClr, .12))
+		w.roundBordered(dst, banner, w.dp(8), max(1, w.dp(1)), mixColor(panelBg, amberClr, .45), mixColor(panelBg, amberClr, .12))
 		w.sidebarLabel(dst, c, image.Rect(banner.Min.X+w.dp(10), banner.Min.Y+w.dp(5), banner.Max.X-w.dp(10), banner.Min.Y+w.dp(22)), wp.summary, 10.5, amberClr, true, "left")
 		bx := banner.Min.X + w.dp(10)
 		by := banner.Min.Y + w.dp(25)
@@ -1544,8 +1567,7 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 	if !composerEnabled {
 		compFill = mixColor(panelBg, fg, .02)
 	}
-	w.round(dst, composerOuter, w.dp(10), compBorder)
-	w.round(dst, composerOuter.Inset(1), w.dp(9), compFill)
+		w.roundBordered(dst, composerOuter, w.dp(10), max(1, w.dp(1)), compBorder, compFill)
 
 	toolbarH := w.dp(30)
 	inputArea := image.Rect(composerOuter.Min.X+w.dp(10), composerOuter.Min.Y+w.dp(8), composerOuter.Max.X-w.dp(10), composerOuter.Max.Y-toolbarH)

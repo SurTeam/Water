@@ -343,28 +343,15 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 	if d != nil {
 		switch d.kind {
 		case hitWorkspace:
-			view := w.connectionView(nativeUUID(d.hit.Label))
-			if view == nil {
-				return
-			}
 			if d.moved {
-				for _, target := range c.hitRegions {
-					if target.Kind != hitWorkspace || target.Label != d.hit.Label || !p.In(target.Rect) {
-						continue
-					}
-					view.mu.RLock()
-					state := view.state
-					view.mu.RUnlock()
-					for index, ws := range state.Workspaces {
-						if ws.ID == target.ID {
-							_ = view.session.DispatchAsync(map[string]any{"type": "workspace.reorder", "workspace_id": d.hit.ID, "index": index})
-							return
-						}
+				w.finishWorkspaceDrag(c, d, p)
+			} else if p.In(d.hit.Rect) {
+				if view := w.connectionView(nativeUUID(d.hit.Label)); view != nil {
+					w.multi.ActivateConnection(nativeUUID(d.hit.Label))
+					if view.session != nil {
+						_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": d.hit.ID})
 					}
 				}
-			} else if p.In(d.hit.Rect) {
-				w.multi.ActivateConnection(nativeUUID(d.hit.Label))
-				_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": d.hit.ID})
 			}
 			return
 		case hitSidebarResize, hitChatResize:
@@ -410,10 +397,17 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 			activate(h.ID)
 		}
 	case hitDisconnectConnection:
-		_, remove := c.connectionActions()
-		if remove != nil {
-			go remove(h.ID)
-		}
+		c.layoutMu.Lock()
+		w.requestDisconnectConnection(c, h.ID)
+		c.layoutMu.Unlock()
+	case hitDisconnectConfirm:
+		c.layoutMu.Lock()
+		w.confirmDisconnectConnection(c)
+		c.layoutMu.Unlock()
+	case hitDisconnectCancel:
+		c.layoutMu.Lock()
+		w.disconnectConfirm = nil
+		c.layoutMu.Unlock()
 	case hitWorkspace:
 		view := w.connectionView(nativeUUID(h.Label))
 		if view != nil {
@@ -616,7 +610,7 @@ func (w *EbitengineWindow) reportPointer(c *WorkspaceClient, p image.Point, acti
 	c.connectionMu.RLock()
 	remoteVisible := c.remoteFormVisible
 	c.connectionMu.RUnlock()
-	if w.updateVisible || c.settings.visible || c.workspaceClose != nil || remoteVisible || w.view(c).rename != nil {
+	if w.updateVisible || c.settings.visible || c.workspaceClose != nil || w.disconnectConfirm != nil || remoteVisible || w.view(c).rename != nil {
 		return
 	}
 	for _, pane := range w.view(c).panes {
@@ -1075,6 +1069,13 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 	v := w.view(c)
 	if c.workspaceClose != nil {
 		return c.handleWorkspaceCloseKey(spec)
+	}
+	if w.disconnectConfirm != nil {
+		return w.handleDisconnectConfirmKey(c, spec)
+	}
+	if w.contextMenu != nil && strings.EqualFold(spec, "escape") {
+		w.contextMenu = nil
+		return true
 	}
 	if c.serverRestart != nil {
 		return c.handleServerRestartKey(spec)
@@ -1749,20 +1750,19 @@ func (w *EbitengineWindow) initComposer() {
 			if c := w.active(); c != nil {
 				c.layoutMu.Lock()
 				id := c.frameActiveTerminal
-				blocked := c.settings.visible || w.view(c).remoteFocused || w.view(c).rename != nil || (w.isChatVisible() && w.chatFocused)
-				if blocked {
-					id = uuid.Nil
-				}
+				accepts := w.terminalAcceptsIME(c)
 				c.layoutMu.Unlock()
+				if !accepts {
+					w.clearTerminalIME(c, id)
+					return
+				}
 				var term *terminalClient
-				if !blocked {
-					if agentSess := w.activeAgentTabSession(c); agentSess != nil {
-						term = agentSess.ensureTermClient(c.currentConfig())
-					} else {
-						c.mu.RLock()
-						term = c.terminals[id]
-						c.mu.RUnlock()
-					}
+				if agentSess := w.activeAgentTabSession(c); agentSess != nil {
+					term = agentSess.ensureTermClient(c.currentConfig())
+				} else {
+					c.mu.RLock()
+					term = c.terminals[id]
+					c.mu.RUnlock()
 				}
 				if term != nil {
 					term.mu.Lock()
@@ -1777,6 +1777,46 @@ func (w *EbitengineWindow) initComposer() {
 		if c := w.active(); c != nil && commit.Text() != "" {
 			w.key(c, "text:"+commit.Text())
 		}
+	}
+}
+
+func (w *EbitengineWindow) terminalAcceptsIME(c *WorkspaceClient) bool {
+	if c == nil || w.updateVisible || c.settings.visible || c.workspaceClose != nil || w.disconnectConfirm != nil {
+		return false
+	}
+	v := w.view(c)
+	if v.remoteFocused || v.rename != nil {
+		return false
+	}
+	c.connectionMu.RLock()
+	remoteVisible := c.remoteFormVisible
+	c.connectionMu.RUnlock()
+	if remoteVisible {
+		return false
+	}
+	if w.isChatVisible() && w.chatFocused {
+		return false
+	}
+	return true
+}
+
+func (w *EbitengineWindow) clearTerminalIME(c *WorkspaceClient, id uuid.UUID) {
+	if c == nil {
+		return
+	}
+	var term *terminalClient
+	if agentSess := w.activeAgentTabSession(c); agentSess != nil {
+		term = agentSess.ensureTermClient(c.currentConfig())
+	} else if id != uuid.Nil {
+		c.mu.RLock()
+		term = c.terminals[id]
+		c.mu.RUnlock()
+	}
+	if term != nil {
+		term.mu.Lock()
+		term.imePreedit = ""
+		term.imeComposing = false
+		term.mu.Unlock()
 	}
 }
 

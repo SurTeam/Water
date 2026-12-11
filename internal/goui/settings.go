@@ -54,6 +54,9 @@ func sidebarSettingChoices(f settingsField) []sidebarChoice {
 	if f.name == "SidebarAgentMode" {
 		return []sidebarChoice{{"workspace", "Under workspace"}, {"split", "Separate agents"}}
 	}
+	if f.name == "ChatDefaultAgent" {
+		return []sidebarChoice{{"pi", "Pi"}, {"claude", "Claude"}, {"codex", "Codex"}}
+	}
 	if strings.HasPrefix(f.name, "Sidebar") && strings.HasSuffix(f.name, "Alignment") {
 		return []sidebarChoice{{"left", "Left"}, {"center", "Center"}, {"right", "Right"}}
 	}

@@ -13,16 +13,29 @@ func (c *WorkspaceClient) SetWorkspaceDefaultCWD(wsID uuid.UUID, dir string) {
 		return
 	}
 	dir = strings.TrimSpace(dir)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if dir == "" {
-		delete(c.workspaceDefaultCWD, wsID)
-		return
+	if dir != "" {
+		dir = filepath.Clean(dir)
 	}
+	c.mu.Lock()
 	if c.workspaceDefaultCWD == nil {
 		c.workspaceDefaultCWD = make(map[uuid.UUID]string)
 	}
-	c.workspaceDefaultCWD[wsID] = filepath.Clean(dir)
+	c.workspaceDefaultCWD[wsID] = dir
+	for i := range c.state.Workspaces {
+		if c.state.Workspaces[i].ID == wsID {
+			c.state.Workspaces[i].DefaultCWD = dir
+			break
+		}
+	}
+	sess := c.session
+	c.mu.Unlock()
+	if sess != nil {
+		_ = sess.DispatchAsync(map[string]any{
+			"type":         "workspace.set_default_cwd",
+			"workspace_id": wsID,
+			"cwd":          dir,
+		})
+	}
 }
 
 func (c *WorkspaceClient) WorkspaceDefaultCWD(wsID uuid.UUID) string {
@@ -31,10 +44,17 @@ func (c *WorkspaceClient) WorkspaceDefaultCWD(wsID uuid.UUID) string {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.workspaceDefaultCWD == nil {
-		return ""
+	if c.workspaceDefaultCWD != nil {
+		if dir, ok := c.workspaceDefaultCWD[wsID]; ok {
+			return dir
+		}
 	}
-	return c.workspaceDefaultCWD[wsID]
+	for _, ws := range c.state.Workspaces {
+		if ws.ID == wsID {
+			return ws.DefaultCWD
+		}
+	}
+	return ""
 }
 
 // Carry the active pane's standard OSC 7 directory through AppCommand. The

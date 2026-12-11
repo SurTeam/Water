@@ -200,9 +200,20 @@ func (w *EbitengineWindow) connectionView(id uuid.UUID) *WorkspaceClient {
 	}
 	return nil
 }
+type sidebarWorkspaceKey struct {
+	connID uuid.UUID
+	wsID   uuid.UUID
+}
+
+type sidebarWorkspaceCardLayout struct {
+	key  sidebarWorkspaceKey
+	rect image.Rectangle
+}
+
 type sidebarWorkspaceItem struct {
 	host          nativeHost
 	ws            gomodel.WorkspaceDump
+	hostColor     color.NRGBA
 	runningAgents int
 	longRuns      int
 	selected      bool
@@ -212,6 +223,7 @@ type sidebarWorkspaceItem struct {
 type sidebarAgentItem struct {
 	host       nativeHost
 	agent      nativeAgent
+	hostColor  color.NRGBA
 	focused    bool
 	offline    bool
 	managedID  uuid.UUID // unique managed Agent session ID
@@ -231,14 +243,255 @@ func workspaceMonogram(title string) string {
 	return strings.ToUpper(string(runes[:1]))
 }
 
-func hostTagColor(kind string, offline bool, t goconfig.ThemeConfig) color.NRGBA {
+var remoteHostPalette = []color.NRGBA{
+	{R: 0xe0, G: 0xa4, B: 0x58, A: 0xff}, // warm amber
+	{R: 0xb5, G: 0x89, B: 0xe6, A: 0xff}, // violet
+	{R: 0x4e, G: 0xc9, B: 0xb0, A: 0xff}, // teal
+	{R: 0xe5, G: 0x7b, B: 0x9b, A: 0xff}, // rose
+	{R: 0x7d, G: 0xc4, B: 0xe4, A: 0xff}, // sky cyan
+	{R: 0xc9, G: 0xb4, B: 0x58, A: 0xff}, // olive gold
+	{R: 0xf0, G: 0x8c, B: 0x6c, A: 0xff}, // coral
+	{R: 0x95, G: 0x99, B: 0xf5, A: 0xff}, // indigo
+}
+
+func configuredRemoteHostPalette(t goconfig.ThemeConfig) []color.NRGBA {
+	palette := make([]color.NRGBA, 0, len(remoteHostPalette))
+	palette = append(palette,
+		configColor(t.SidebarWorkspaceRemoteColor1, 0xe0a458),
+		configColor(t.SidebarWorkspaceRemoteColor2, 0xb589e6),
+		configColor(t.SidebarWorkspaceRemoteColor3, 0x4ec9b0),
+		configColor(t.SidebarWorkspaceRemoteColor4, 0xe57b9b),
+	)
+	palette = append(palette, remoteHostPalette[4:]...)
+	return palette
+}
+
+func buildHostPalette(hosts []nativeHost, t goconfig.ThemeConfig) map[uuid.UUID]color.NRGBA {
+	palette := make(map[uuid.UUID]color.NRGBA, len(hosts))
+	localColor := configColor(t.SidebarWorkspaceLocalColor, 0x7aa2f7)
+	remoteColors := configuredRemoteHostPalette(t)
+	remoteIdx := 0
+	for _, host := range hosts {
+		if host.entry.Kind != "remote" {
+			palette[host.entry.ID] = localColor
+			continue
+		}
+		palette[host.entry.ID] = remoteColors[remoteIdx%len(remoteColors)]
+		remoteIdx++
+	}
+	return palette
+}
+
+func hostAccentColor(entry ConnectionEntry, palette map[uuid.UUID]color.NRGBA, offline bool, t goconfig.ThemeConfig) color.NRGBA {
 	if offline {
 		return configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
 	}
-	if kind == "remote" {
-		return configColor(t.Accent, 0x8eaeed)
+	if clr, ok := palette[entry.ID]; ok {
+		return clr
 	}
-	return color.NRGBA{R: 0x6c, G: 0xc8, B: 0x8a, A: 0xff}
+	if entry.Kind == "remote" {
+		return configColor(t.SidebarWorkspaceRemoteColor1, 0xe0a458)
+	}
+	return configColor(t.SidebarWorkspaceLocalColor, 0x7aa2f7)
+}
+
+func orderSidebarWorkspaces(items []sidebarWorkspaceItem, order []sidebarWorkspaceKey) []sidebarWorkspaceItem {
+	if len(order) == 0 || len(items) <= 1 {
+		return items
+	}
+	byKey := make(map[sidebarWorkspaceKey]sidebarWorkspaceItem, len(items))
+	for _, item := range items {
+		byKey[sidebarWorkspaceKey{connID: item.host.entry.ID, wsID: item.ws.ID}] = item
+	}
+	ordered := make([]sidebarWorkspaceItem, 0, len(items))
+	used := make(map[sidebarWorkspaceKey]bool, len(items))
+	for _, key := range order {
+		if item, ok := byKey[key]; ok && !used[key] {
+			ordered = append(ordered, item)
+			used[key] = true
+		}
+	}
+	for _, item := range items {
+		key := sidebarWorkspaceKey{connID: item.host.entry.ID, wsID: item.ws.ID}
+		if !used[key] {
+			ordered = append(ordered, item)
+		}
+	}
+	return ordered
+}
+
+// workspaceDropSlot resolves a pointer position during a workspace drag to an
+// insertion slot in [0..len(cards)], handling 1- and 2-column grids as well as
+// gaps and top/bottom edges of the workspace section.
+func workspaceDropSlot(cards []sidebarWorkspaceCardLayout, gridRect image.Rectangle, p image.Point, cols int) (int, bool) {
+	if len(cards) == 0 {
+		return 0, false
+	}
+	if !gridRect.Empty() {
+		// Allow slight vertical slack above the first row and below the last row.
+		if p.X < gridRect.Min.X || p.X > gridRect.Max.X || p.Y < gridRect.Min.Y-28 || p.Y > gridRect.Max.Y+28 {
+			return 0, false
+		}
+	}
+	if p.Y < cards[0].rect.Min.Y {
+		return 0, true
+	}
+	if p.Y > cards[len(cards)-1].rect.Max.Y {
+		return len(cards), true
+	}
+	bestIdx := 0
+	bestDist := int(^uint(0) >> 1)
+	for i, card := range cards {
+		if p.In(card.rect) {
+			bestIdx = i
+			bestDist = 0
+			break
+		}
+		cx := (card.rect.Min.X + card.rect.Max.X) / 2
+		cy := (card.rect.Min.Y + card.rect.Max.Y) / 2
+		dx := p.X - cx
+		dy := p.Y - cy
+		// Weight vertical row alignment slightly higher than horizontal offset.
+		dist := dx*dx + dy*dy*2
+		if dist < bestDist {
+			bestDist = dist
+			bestIdx = i
+		}
+	}
+	card := cards[bestIdx].rect
+	if cols > 1 {
+		if p.X < card.Min.X+card.Dx()/2 {
+			return bestIdx, true
+		}
+		return bestIdx + 1, true
+	}
+	if p.Y < card.Min.Y+card.Dy()/2 {
+		return bestIdx, true
+	}
+	return bestIdx + 1, true
+}
+
+func workspaceMoveIndex(oldIdx, insertSlot, count int) int {
+	if count <= 1 {
+		return 0
+	}
+	finalIdx := insertSlot
+	if insertSlot > oldIdx {
+		finalIdx = insertSlot - 1
+	}
+	if finalIdx < 0 {
+		return 0
+	}
+	if finalIdx >= count {
+		return count - 1
+	}
+	return finalIdx
+}
+
+func (w *EbitengineWindow) finishWorkspaceDrag(c *WorkspaceClient, d *nativeDrag, p image.Point) {
+	if c == nil || d == nil {
+		return
+	}
+	draggedKey := sidebarWorkspaceKey{connID: nativeUUID(d.hit.Label), wsID: d.hit.ID}
+	c.layoutMu.Lock()
+	cards := append([]sidebarWorkspaceCardLayout(nil), w.sidebarWorkspaceCards...)
+	gridRect := w.sidebarWorkspaceGridRect
+	cols := w.sidebarWorkspaceCols
+	inAllMode := w.sidebarHostFilter == uuid.Nil
+	oldIdx := -1
+	for i, card := range cards {
+		if card.key == draggedKey {
+			oldIdx = i
+			break
+		}
+	}
+	insertSlot, ok := workspaceDropSlot(cards, gridRect, p, cols)
+	if !ok || oldIdx < 0 {
+		c.layoutMu.Unlock()
+		return
+	}
+	finalIdx := workspaceMoveIndex(oldIdx, insertSlot, len(cards))
+	if finalIdx == oldIdx {
+		c.layoutMu.Unlock()
+		return
+	}
+	visibleKeys := make([]sidebarWorkspaceKey, 0, len(cards))
+	for i, card := range cards {
+		if i != oldIdx {
+			visibleKeys = append(visibleKeys, card.key)
+		}
+	}
+	visibleKeys = append(visibleKeys, sidebarWorkspaceKey{})
+	copy(visibleKeys[finalIdx+1:], visibleKeys[finalIdx:])
+	visibleKeys[finalIdx] = draggedKey
+
+	// Compute the dragged workspace's new index within its own host.
+	withinHostIdx := 0
+	for i := 0; i < finalIdx; i++ {
+		if visibleKeys[i].connID == draggedKey.connID {
+			withinHostIdx++
+		}
+	}
+
+	if inAllMode {
+		// Merge any folded/hidden workspaces after the reordered visible set.
+		seen := make(map[sidebarWorkspaceKey]bool, len(visibleKeys))
+		merged := make([]sidebarWorkspaceKey, 0, len(visibleKeys)+len(w.sidebarWorkspaceOrder))
+		for _, k := range visibleKeys {
+			merged = append(merged, k)
+			seen[k] = true
+		}
+		for _, k := range w.sidebarWorkspaceOrder {
+			if !seen[k] {
+				merged = append(merged, k)
+				seen[k] = true
+			}
+		}
+		if w.multi != nil {
+			for _, host := range w.hosts() {
+				for _, ws := range host.state.Workspaces {
+					k := sidebarWorkspaceKey{connID: host.entry.ID, wsID: ws.ID}
+					if !seen[k] {
+						merged = append(merged, k)
+						seen[k] = true
+					}
+				}
+			}
+		}
+		w.sidebarWorkspaceOrder = merged
+	} else if len(w.sidebarWorkspaceOrder) > 0 {
+		// Keep All-mode custom order consistent with single-host reorders.
+		visSet := make(map[sidebarWorkspaceKey]bool, len(visibleKeys))
+		for _, k := range visibleKeys {
+			visSet[k] = true
+		}
+		nextVis := 0
+		for i, k := range w.sidebarWorkspaceOrder {
+			if visSet[k] && nextVis < len(visibleKeys) {
+				w.sidebarWorkspaceOrder[i] = visibleKeys[nextVis]
+				nextVis++
+			}
+		}
+	}
+	c.layoutMu.Unlock()
+
+	if w.multi != nil {
+		if view := w.connectionView(draggedKey.connID); view != nil && view.session != nil {
+			view.mu.RLock()
+			currentIdx := -1
+			for i, ws := range view.state.Workspaces {
+				if ws.ID == draggedKey.wsID {
+					currentIdx = i
+					break
+				}
+			}
+			view.mu.RUnlock()
+			if currentIdx != withinHostIdx {
+				_ = view.session.DispatchAsync(map[string]any{"type": "workspace.reorder", "workspace_id": draggedKey.wsID, "index": withinHostIdx})
+			}
+		}
+	}
+	w.invalidateOutput()
 }
 
 func (w *EbitengineWindow) measureUIText(family string, size float64, bold bool, value string) int {
@@ -271,6 +524,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 
 	padX := w.dp(10)
 	hosts := w.hosts()
+	hostPalette := buildHostPalette(hosts, t)
 	activeID := w.multi.ActiveConnectionID()
 
 	// Validate host filter against live hosts.
@@ -299,6 +553,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		id      uuid.UUID
 		label   string
 		kind    string
+		color   color.NRGBA
 		offline bool
 		remote  bool
 	}
@@ -314,6 +569,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 			id:      host.entry.ID,
 			label:   name,
 			kind:    host.entry.Kind,
+			color:   hostAccentColor(host.entry, hostPalette, offline, t),
 			offline: offline,
 			remote:  host.entry.Kind == "remote",
 		})
@@ -321,8 +577,8 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	for _, pill := range pills {
 		tw := w.measureUIText(u.UIFontFamily, 11, true, pill.label)
 		pw := tw + w.dp(16)
-		if pill.kind != "all" {
-			pw += w.dp(10) // status dot
+		if pill.offline {
+			pw += w.dp(10) // error/offline status dot
 		}
 		if pill.remote {
 			pw += w.dp(14) // disconnect × button
@@ -334,16 +590,24 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		}
 		pr := image.Rect(px, py, min(maxX, px+pw), py+pillH)
 		selected := w.sidebarHostFilter == pill.id
-		if selected {
-			w.round(dst, pr, w.dp(6), configColor(t.SidebarConnectionActiveBorder, 0x44444d))
-			w.round(dst, pr.Inset(1), w.dp(5), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
+		borderW := max(1, w.dp(1))
+		if pill.kind != "all" {
+			if selected {
+				w.roundBordered(dst, pr, w.dp(6), borderW, mixColor(bg, pill.color, .75), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
+			} else if w.mouse.In(pr) {
+				w.roundBordered(dst, pr, w.dp(6), borderW, mixColor(bg, pill.color, .45), mixColor(bg, fg, .06))
+			} else {
+				w.roundBordered(dst, pr, w.dp(6), borderW, mixColor(bg, pill.color, .28), configColor(t.SidebarConnectionBackground, 0x1f1f22))
+			}
+		} else if selected {
+			w.roundBordered(dst, pr, w.dp(6), borderW, configColor(t.SidebarConnectionActiveBorder, 0x44444d), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
 		} else if w.mouse.In(pr) {
 			w.round(dst, pr, w.dp(6), mixColor(bg, fg, .06))
 		}
 		labelMinX := pr.Min.X + w.dp(7)
 		labelMaxX := pr.Max.X - w.dp(7)
-		if pill.kind != "all" {
-			dotClr := hostTagColor(pill.kind, pill.offline, t)
+		if pill.offline {
+			dotClr := configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
 			if dst != nil {
 				vector.FillCircle(dst, float32(labelMinX+w.dp(3)), float32(pr.Min.Y+pr.Dy()/2), float32(max(2, w.dp(2.5))), dotClr, true)
 			}
@@ -353,10 +617,12 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 			labelMaxX -= w.dp(14)
 		}
 		lblClr := muted
-		if selected {
-			lblClr = fg
-		} else if pill.offline {
+		if pill.offline {
 			lblClr = configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
+		} else if selected {
+			lblClr = fg
+		} else if pill.kind != "all" {
+			lblClr = mixColor(fg, pill.color, .35)
 		}
 		w.sidebarLabel(dst, c, image.Rect(labelMinX, pr.Min.Y, max(labelMinX, labelMaxX), pr.Max.Y), pill.label, 11, lblClr, selected, "left")
 		w.hit(c, pr, hitSidebarHostFilter, pill.id, pill.kind)
@@ -403,6 +669,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	var needsYou, working, otherAgents []sidebarAgentItem
 	for _, host := range visibleHosts {
 		offline := host.entry.Status != "" && host.entry.Status != "connected" && host.entry.Status != "online"
+		hostClr := hostAccentColor(host.entry, hostPalette, offline, t)
 		agents := host.view.sidebarAgents(host.state)
 		for _, ws := range host.state.Workspaces {
 			runCount := 0
@@ -415,6 +682,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 			wsItems = append(wsItems, sidebarWorkspaceItem{
 				host:          host,
 				ws:            ws,
+				hostColor:     hostClr,
 				runningAgents: runCount,
 				longRuns:      w.longRunWorkspaces[longRunLocation{connection: host.entry.ID, workspace: ws.ID}],
 				selected:      selected,
@@ -424,7 +692,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		if !split {
 			for _, a := range agents {
 				focused := host.entry.ID == activeID && host.state.FocusedPane != nil && *host.state.FocusedPane == a.pane
-				item := sidebarAgentItem{host: host, agent: a, focused: focused, offline: offline}
+				item := sidebarAgentItem{host: host, agent: a, hostColor: hostClr, focused: focused, offline: offline}
 				effStatus := a.status
 				if offline {
 					effStatus = "Offline"
@@ -507,7 +775,8 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 			}
 			focused := ms.isSelected && w.isChatVisible() && w.currentRightPanelTab() == "agent" && host.state.ActiveWorkspace != nil && *host.state.ActiveWorkspace == ms.wsID
 			item := sidebarAgentItem{
-				host: host,
+				host:      host,
+				hostColor: hostAccentColor(host.entry, hostPalette, false, t),
 				agent: nativeAgent{
 					kind:          ms.provider,
 					label:         label,
@@ -530,6 +799,10 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 				otherAgents = append(otherAgents, item)
 			}
 		}
+	}
+
+	if inAllMode {
+		wsItems = orderSidebarWorkspaces(wsItems, w.sidebarWorkspaceOrder)
 	}
 
 	// Calculate scroll content height.
@@ -598,41 +871,59 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 
 	gridW := max(1, list.Dx()-2*padX)
 	cardW := (gridW - (cols-1)*cardGap) / cols
+	gridTop := y
+	wsCards := make([]sidebarWorkspaceCardLayout, 0, len(visibleWS))
 	for i, item := range visibleWS {
 		col := i % cols
 		rowIdx := i / cols
 		cx0 := list.Min.X + padX + col*(cardW+cardGap)
 		cy0 := y + rowIdx*(cardH+cardGap)
 		card := image.Rect(cx0, cy0, cx0+cardW, cy0+cardH)
+		wsCards = append(wsCards, sidebarWorkspaceCardLayout{
+			key:  sidebarWorkspaceKey{connID: item.host.entry.ID, wsID: item.ws.ID},
+			rect: card,
+		})
 
-		cardBorder := configColor(t.SidebarConnectionInactiveBorder, 0x28282d)
-		cardBg := configColor(t.SidebarWorkspaceBackground, 0x202023)
+		hostClr := item.hostColor
+		baseBg := configColor(t.SidebarWorkspaceBackground, 0x202023)
+		baseBorder := configColor(t.SidebarConnectionInactiveBorder, 0x28282d)
+		cardBg := baseBg
+		cardBorder := mixColor(baseBorder, hostClr, .38)
 		if item.selected {
-			cardBorder = configColor(t.SidebarConnectionActiveBorder, 0x484854)
 			cardBg = configColor(t.SidebarWorkspaceActiveBackground, 0x2a2a2f)
+			cardBorder = mixColor(baseBorder, hostClr, .82)
 		} else if w.mouse.In(card) && card.Overlaps(list) {
-			cardBg = mixColor(cardBg, fg, .04)
+			cardBg = mixColor(baseBg, fg, .05)
+			cardBorder = mixColor(baseBorder, hostClr, .55)
 		}
 		if item.offline {
 			cardBorder = configColor(t.SidebarConnectionOfflineBorder, 0x70444a)
 		}
-		w.round(content, card, w.dp(9), cardBorder)
-		w.round(content, card.Inset(1), w.dp(8), cardBg)
+		if w.drag != nil && w.drag.kind == hitWorkspace && w.drag.moved && w.drag.hit.ID == item.ws.ID && w.drag.hit.Label == item.host.entry.ID.String() {
+			cardBg = mixColor(cardBg, bg, .40)
+		}
+		w.roundBordered(content, card, w.dp(9), max(1, w.dp(1)), cardBorder, cardBg)
 
-		// Left monogram icon tile.
+		// Left monogram icon tile tinted with the host's distinct color.
 		iconSize := w.dp(24)
 		iconRect := image.Rect(card.Min.X+w.dp(7), card.Min.Y+(card.Dy()-iconSize)/2, card.Min.X+w.dp(7)+iconSize, card.Min.Y+(card.Dy()+iconSize)/2)
-		hostClr := hostTagColor(item.host.entry.Kind, item.offline, t)
-		iconBg := mixColor(cardBg, hostClr, .18)
+		iconBg := mixColor(cardBg, hostClr, .20)
 		w.round(content, iconRect, w.dp(6), iconBg)
 		w.centeredLabel(content, c, iconRect, workspaceMonogram(item.ws.Title), 10.5, hostClr, true)
 
-		// Right side: title on top, subtitle (tabs + host tag) below.
+		// Right side: bold high-contrast title on top, subtitle (tabs + host tag) below.
 		textMinX := iconRect.Max.X + w.dp(7)
 		textMaxX := card.Max.X - w.dp(6)
+		if item.offline {
+			textMaxX -= w.dp(8)
+		}
 		midY := card.Min.Y + card.Dy()/2
-		titleRect := image.Rect(textMinX, card.Min.Y+w.dp(6), max(textMinX, textMaxX), midY+w.dp(1))
-		w.sidebarLabel(content, c, titleRect, item.ws.Title, 11, fg, item.selected, "left")
+		titleRect := image.Rect(textMinX, card.Min.Y+w.dp(5), max(textMinX, textMaxX), midY+w.dp(1))
+		titleClr := mixColor(cardBg, fg, .94)
+		if item.selected {
+			titleClr = fg
+		}
+		w.sidebarLabel(content, c, titleRect, item.ws.Title, 11.5, titleClr, true, "left")
 
 		// Subtitle: tab count + running agents + host distinction in All mode.
 		tabCount := len(item.ws.Tabs)
@@ -659,9 +950,10 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		}
 		w.sidebarLabel(content, c, subRect, subText, 9.5, subClr, false, "left")
 
-		// Top-right tiny host indicator dot in All mode for quick Local/Remote scanning.
-		if inAllMode && content != nil {
-			vector.FillCircle(content, float32(card.Max.X-w.dp(7)), float32(card.Min.Y+w.dp(8)), float32(max(2, w.dp(2.2))), hostClr, true)
+		// Show status indicator dot only on connection error / offline state.
+		if item.offline && content != nil {
+			errClr := configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
+			vector.FillCircle(content, float32(card.Max.X-w.dp(7)), float32(card.Min.Y+w.dp(8)), float32(max(2, w.dp(2.5))), errClr, true)
 		}
 		if item.longRuns > 0 {
 			badge := image.Rect(card.Max.X-w.dp(20), card.Max.Y-w.dp(16), card.Max.X-w.dp(4), card.Max.Y-w.dp(4))
@@ -674,6 +966,9 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	if wsRows > 0 {
 		y += wsRows*cardH + max(0, wsRows-1)*cardGap
 	}
+	w.sidebarWorkspaceCards = wsCards
+	w.sidebarWorkspaceCols = cols
+	w.sidebarWorkspaceGridRect = image.Rect(list.Min.X, gridTop, list.Max.X, y).Intersect(list)
 	if hiddenWS > 0 || (w.sidebarWorkspacesExpanded && len(wsItems) > maxFoldedWorkspaces) {
 		y += w.dp(4)
 		moreRect := image.Rect(list.Min.X+padX, y, list.Max.X-padX, y+moreBtnH)
@@ -754,11 +1049,30 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	}
 
 	// Workspace drag reorder indicator.
-	if w.drag != nil && w.drag.kind == hitWorkspace && w.drag.moved {
-		for _, h := range c.hitRegions[hitStart:] {
-			if h.Kind == hitWorkspace && w.mouse.In(h.Rect) && h.Label == w.drag.hit.Label {
-				nativeRect(content, image.Rect(h.Rect.Min.X, h.Rect.Min.Y, h.Rect.Max.X, h.Rect.Min.Y+w.dp(2)), configColor(t.SidebarDragIndicatorColor, 0x8eaeed))
-				break
+	if w.drag != nil && w.drag.kind == hitWorkspace && w.drag.moved && content != nil {
+		if slot, ok := workspaceDropSlot(w.sidebarWorkspaceCards, w.sidebarWorkspaceGridRect, w.mouse, w.sidebarWorkspaceCols); ok {
+			indClr := configColor(t.SidebarDragIndicatorColor, 0x8eaeed)
+			bar := max(2, w.dp(3))
+			if w.sidebarWorkspaceCols > 1 {
+				if slot < len(w.sidebarWorkspaceCards) {
+					cr := w.sidebarWorkspaceCards[slot].rect
+					x0 := cr.Min.X - cardGap/2 - bar/2
+					nativeRect(content, image.Rect(x0, cr.Min.Y+w.dp(4), x0+bar, cr.Max.Y-w.dp(4)), indClr)
+				} else if len(w.sidebarWorkspaceCards) > 0 {
+					cr := w.sidebarWorkspaceCards[len(w.sidebarWorkspaceCards)-1].rect
+					x0 := cr.Max.X + cardGap/2 - bar/2
+					nativeRect(content, image.Rect(x0, cr.Min.Y+w.dp(4), x0+bar, cr.Max.Y-w.dp(4)), indClr)
+				}
+			} else {
+				if slot < len(w.sidebarWorkspaceCards) {
+					cr := w.sidebarWorkspaceCards[slot].rect
+					y0 := cr.Min.Y - cardGap/2 - bar/2
+					nativeRect(content, image.Rect(cr.Min.X+w.dp(4), y0, cr.Max.X-w.dp(4), y0+bar), indClr)
+				} else if len(w.sidebarWorkspaceCards) > 0 {
+					cr := w.sidebarWorkspaceCards[len(w.sidebarWorkspaceCards)-1].rect
+					y0 := cr.Max.Y + cardGap/2 - bar/2
+					nativeRect(content, image.Rect(cr.Min.X+w.dp(4), y0, cr.Max.X-w.dp(4), y0+bar), indClr)
+				}
 			}
 		}
 	}
@@ -836,9 +1150,10 @@ func (w *EbitengineWindow) drawGroupedAgentRow(c *WorkspaceClient, dst *ebiten.I
 		if tagText == "" {
 			tagText = c.tr("Working")
 		}
-		tagW := min(w.dp(66), row.Dx()/3)
+		tagW := min(w.dp(88), row.Dx()*2/5)
 		tagRect := image.Rect(row.Max.X-rightPad-tagW, row.Min.Y, row.Max.X-rightPad, row.Max.Y)
-		w.sidebarLabel(dst, c, tagRect, tagText, 9.5, color.NRGBA{R: 0x6c, G: 0xc8, B: 0x8a, A: 0xff}, false, "right")
+		tagClr := mixColor(fg, it.hostColor, .35)
+		w.sidebarLabel(dst, c, tagRect, tagText, 10, tagClr, false, "right")
 		rightMinX = tagRect.Min.X - w.dp(4)
 	default:
 		tagText := a.workspaceName
@@ -848,17 +1163,21 @@ func (w *EbitengineWindow) drawGroupedAgentRow(c *WorkspaceClient, dst *ebiten.I
 		if tagText == "" {
 			tagText = c.tr(effStatus)
 		}
-		tagW := min(w.dp(68), row.Dx()/3)
+		tagW := min(w.dp(88), row.Dx()*2/5)
 		tagRect := image.Rect(row.Max.X-rightPad-tagW, row.Min.Y, row.Max.X-rightPad, row.Max.Y)
-		w.sidebarLabel(dst, c, tagRect, tagText, 9.5, subtle, false, "right")
+		tagClr := mixColor(bg, fg, .76)
+		if it.hostColor.A > 0 {
+			tagClr = mixColor(tagClr, it.hostColor, .25)
+		}
+		w.sidebarLabel(dst, c, tagRect, tagText, 10, tagClr, false, "right")
 		rightMinX = tagRect.Min.X - w.dp(4)
 	}
 
-	// Optional tiny host dot in All mode before the agent label.
+	// Show status dot in Agent rows only when host is offline / in error state.
 	nameMinX := icon.Max.X + w.dp(6)
-	if inAllMode && dst != nil {
-		hostClr := hostTagColor(it.host.entry.Kind, it.offline, t)
-		vector.FillCircle(dst, float32(nameMinX+w.dp(2)), float32(row.Min.Y+row.Dy()/2), float32(max(1.5, float64(w.dp(2)))), hostClr, true)
+	if it.offline && dst != nil {
+		errClr := configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
+		vector.FillCircle(dst, float32(nameMinX+w.dp(2)), float32(row.Min.Y+row.Dy()/2), float32(max(1.5, float64(w.dp(2)))), errClr, true)
 		nameMinX += w.dp(8)
 	}
 	nameRect := image.Rect(nameMinX, row.Min.Y, max(nameMinX, rightMinX), row.Max.Y)

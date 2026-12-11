@@ -148,6 +148,7 @@ type UIConfig struct {
 	PaneDividerWidth                float32 `json:"pane_divider_width"`
 	UIFontSize                      float32 `json:"font_size"`
 	UIFontFamily                    string  `json:"font_family"`
+	ChatDefaultAgent                string  `json:"chat_default_agent"`
 }
 
 func (u *UIConfig) UnmarshalJSON(data []byte) error {
@@ -233,6 +234,11 @@ type ThemeConfig struct {
 	SidebarConnectionActiveBackground string            `json:"sidebar_connection_active_background"`
 	SidebarWorkspaceBackground        string            `json:"sidebar_workspace_background"`
 	SidebarWorkspaceActiveBackground  string            `json:"sidebar_workspace_active_background"`
+	SidebarWorkspaceLocalColor        string            `json:"sidebar_workspace_local_color"`
+	SidebarWorkspaceRemoteColor1      string            `json:"sidebar_workspace_remote_color_1"`
+	SidebarWorkspaceRemoteColor2      string            `json:"sidebar_workspace_remote_color_2"`
+	SidebarWorkspaceRemoteColor3      string            `json:"sidebar_workspace_remote_color_3"`
+	SidebarWorkspaceRemoteColor4      string            `json:"sidebar_workspace_remote_color_4"`
 	ANSIColors                        []string          `json:"ansi_colors,omitempty"`
 	TerminalBackground                string            `json:"terminal_background"`
 	TerminalForeground                string            `json:"terminal_foreground"`
@@ -298,6 +304,7 @@ func Default() AppConfig {
 			UIFontSize:          12,
 			TabFontSize:         12,
 			TabMaxTitleLength:   32,
+			ChatDefaultAgent:    "pi",
 		},
 		Shortcuts: ShortcutConfig{
 			NewWindow: "cmd-n", ConnectRemote: "cmd-alt-k", RenameWorkspace: "cmd-shift-e", RenameTab: "cmd-shift-t",
@@ -336,6 +343,9 @@ func Default() AppConfig {
 			AccentForeground: "#ffffff", TabActiveBackground: "#26262a", TabInactiveBackground: "#141416", TabAddBackground: "#141416",
 			SidebarConnectionBackground: "#1f1f22", SidebarConnectionActiveBackground: "#2a2a2f",
 			SidebarWorkspaceBackground: "#202023", SidebarWorkspaceActiveBackground: "#2a2a2f",
+			SidebarWorkspaceLocalColor: "#7aa2f7", SidebarWorkspaceRemoteColor1: "#e0a458",
+			SidebarWorkspaceRemoteColor2: "#b589e6", SidebarWorkspaceRemoteColor3: "#4ec9b0",
+			SidebarWorkspaceRemoteColor4: "#e57b9b",
 			TerminalBackground: "#121214",
 			TerminalForeground: "#e4e4e7",
 			CursorBackground:   "#e4e4e7",

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/SurTeam/Water/internal/goagent"
@@ -194,10 +195,11 @@ type Tab struct {
 }
 
 type Workspace struct {
-	ID        uuid.UUID
-	Title     string
-	Tabs      []uuid.UUID
-	ActiveTab *uuid.UUID
+	ID         uuid.UUID
+	Title      string
+	DefaultCWD string
+	Tabs       []uuid.UUID
+	ActiveTab  *uuid.UUID
 }
 
 type Model struct {
@@ -288,6 +290,21 @@ func (m *Model) ActivateWorkspace(id uuid.UUID) error {
 	}
 	if m.activeWorkspace == nil || *m.activeWorkspace != id {
 		m.activeWorkspace = ptr(id)
+		m.bump()
+	}
+	return nil
+}
+
+func (m *Model) SetWorkspaceDefaultCWD(id uuid.UUID, dir string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w, ok := m.workspaces[id]
+	if !ok {
+		return errors.New("workspace not found")
+	}
+	dir = strings.TrimSpace(dir)
+	if w.DefaultCWD != dir {
+		w.DefaultCWD = dir
 		m.bump()
 	}
 	return nil
@@ -881,10 +898,11 @@ type StateDump struct {
 }
 
 type WorkspaceDump struct {
-	ID        uuid.UUID  `json:"id"`
-	Title     string     `json:"title"`
-	ActiveTab *uuid.UUID `json:"active_tab"`
-	Tabs      []TabDump  `json:"tabs"`
+	ID         uuid.UUID  `json:"id"`
+	Title      string     `json:"title"`
+	DefaultCWD string     `json:"default_cwd,omitempty"`
+	ActiveTab  *uuid.UUID `json:"active_tab"`
+	Tabs       []TabDump  `json:"tabs"`
 }
 
 type TabDump struct {
@@ -965,7 +983,7 @@ func (m *Model) Dump() StateDump {
 }
 
 func (m *Model) dumpWorkspaceLocked(w *Workspace) WorkspaceDump {
-	out := WorkspaceDump{ID: w.ID, Title: w.Title}
+	out := WorkspaceDump{ID: w.ID, Title: w.Title, DefaultCWD: w.DefaultCWD}
 	if w.ActiveTab != nil {
 		v := *w.ActiveTab
 		out.ActiveTab = &v

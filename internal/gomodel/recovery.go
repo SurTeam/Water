@@ -21,10 +21,11 @@ type RecoveryLayout struct {
 	Workspaces      []RecoveryWorkspace `json:"workspaces"`
 }
 type RecoveryWorkspace struct {
-	ID        uuid.UUID     `json:"id"`
-	Title     string        `json:"title"`
-	ActiveTab *uuid.UUID    `json:"active_tab"`
-	Tabs      []RecoveryTab `json:"tabs"`
+	ID         uuid.UUID     `json:"id"`
+	Title      string        `json:"title"`
+	DefaultCWD string        `json:"default_cwd,omitempty"`
+	ActiveTab  *uuid.UUID    `json:"active_tab"`
+	Tabs       []RecoveryTab `json:"tabs"`
 }
 type RecoveryTab struct {
 	ID            uuid.UUID     `json:"id"`
@@ -79,7 +80,7 @@ func (m *Model) ExportLayout(instance string) RecoveryLayout {
 	}
 	for _, wid := range m.workspaceOrder {
 		w := m.workspaces[wid]
-		rw := RecoveryWorkspace{ID: w.ID, Title: w.Title, Tabs: []RecoveryTab{}}
+		rw := RecoveryWorkspace{ID: w.ID, Title: w.Title, DefaultCWD: w.DefaultCWD, Tabs: []RecoveryTab{}}
 		if w.ActiveTab != nil {
 			rw.ActiveTab = ptr(*w.ActiveTab)
 		}
@@ -206,7 +207,7 @@ func RecoveryModel(d RecoveryLayout) (*Model, []RecoveryPane, error) {
 		return &Node{Axis: n.Axis, Ratio: n.Ratio, First: tree(n.First), Second: tree(n.Second)}
 	}
 	for _, w := range d.Workspaces {
-		mw := &Workspace{ID: w.ID, Title: w.Title, ActiveTab: w.ActiveTab}
+		mw := &Workspace{ID: w.ID, Title: w.Title, DefaultCWD: w.DefaultCWD, ActiveTab: w.ActiveTab}
 		for _, t := range w.Tabs {
 			mw.Tabs = append(mw.Tabs, t.ID)
 			m.tabs[t.ID] = &Tab{ID: t.ID, Title: t.Title, TitleOverride: t.TitleOverride, ActivePane: t.ActivePane, Root: tree(t.Tree)}

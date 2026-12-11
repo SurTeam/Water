@@ -30,11 +30,14 @@ import (
 )
 
 type paneContextMenu struct {
+	kind        string // "pane" or "workspace"
 	pos         image.Point
 	rect        image.Rectangle
+	connID      uuid.UUID
 	workspaceID uuid.UUID
 	paneID      uuid.UUID
 	hasDefault  bool
+	isRemote    bool
 }
 
 const (
@@ -743,7 +746,7 @@ func (w *EbitengineWindow) resolvePaneCWD(c *WorkspaceClient, paneID uuid.UUID) 
 }
 
 func (w *EbitengineWindow) tryOpenContextMenu(c *WorkspaceClient, p image.Point) bool {
-	if c == nil || c.settings.visible || w.updateVisible {
+	if c == nil || c.settings.visible || w.updateVisible || c.workspaceClose != nil || w.disconnectConfirm != nil {
 		return false
 	}
 	c.layoutMu.Lock()
@@ -752,6 +755,26 @@ func (w *EbitengineWindow) tryOpenContextMenu(c *WorkspaceClient, p image.Point)
 		h := c.hitRegions[i]
 		if !p.In(h.Rect) {
 			continue
+		}
+		if h.Kind == hitWorkspace {
+			connID := nativeUUID(h.Label)
+			isRemote := false
+			for _, host := range w.hosts() {
+				if host.entry.ID == connID {
+					isRemote = host.entry.Kind == "remote"
+					break
+				}
+			}
+			w.chatMenu = nil
+			w.contextMenu = &paneContextMenu{
+				kind:        "workspace",
+				pos:         p,
+				connID:      connID,
+				workspaceID: h.ID,
+				isRemote:    isRemote,
+			}
+			w.invalidateOutput()
+			return true
 		}
 		if h.Kind == hitPane {
 			pane, ok := w.view(c).panes[h.ID]
@@ -774,6 +797,7 @@ func (w *EbitengineWindow) tryOpenContextMenu(c *WorkspaceClient, p image.Point)
 			}
 			w.chatMenu = nil
 			w.contextMenu = &paneContextMenu{
+				kind:        "pane",
 				pos:         p,
 				workspaceID: wsID,
 				paneID:      h.ID,
@@ -843,6 +867,15 @@ func (w *EbitengineWindow) handleContextMenuAction(c *WorkspaceClient, action st
 	if menu == nil || c == nil {
 		return
 	}
+	targetView := func() *WorkspaceClient {
+		if menu.connID != uuid.Nil && w.multi != nil {
+			if view := w.connectionView(menu.connID); view != nil {
+				w.multi.ActivateConnection(menu.connID)
+				return view
+			}
+		}
+		return c
+	}
 	switch action {
 	case "set-default-cwd":
 		w.applyWorkspaceDefaultFromPane(c, menu.workspaceID, menu.paneID)
@@ -858,6 +891,25 @@ func (w *EbitengineWindow) handleContextMenuAction(c *WorkspaceClient, action st
 			rf.mu.Unlock()
 		}
 		w.invalidateOutput()
+	case "ws-rename":
+		view := targetView()
+		w.openRename(view, "workspace", menu.workspaceID)
+		w.invalidateOutput()
+	case "ws-new-tab":
+		view := targetView()
+		if view.session != nil {
+			_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": menu.workspaceID})
+			cmd := view.creationCommand("tab.new")
+			cmd["workspace_id"] = menu.workspaceID
+			_ = view.session.DispatchAsync(cmd)
+		}
+		w.invalidateOutput()
+	case "ws-close":
+		view := targetView()
+		view.requestWorkspaceClose(menu.workspaceID)
+		w.invalidateOutput()
+	case "ws-disconnect":
+		w.requestDisconnectConnection(c, menu.connID)
 	}
 }
 
@@ -870,26 +922,50 @@ func (w *EbitengineWindow) drawContextMenu(c *WorkspaceClient, dst *ebiten.Image
 	fg := configColor(cfg.Theme.UIForeground, 0xececef)
 	chrome := configColor(cfg.Theme.ChromeBackground, 0x141416)
 	muted := mixColor(chrome, fg, .48)
+	danger := configColor(cfg.Theme.SidebarConnectionOfflineColor, 0xef7d83)
 	menuBg := mixColor(chrome, fg, .07)
 	menuBorder := mixColor(chrome, fg, .18)
 
 	type ctxItem struct {
 		action string
 		label  string
+		danger bool
+		muted  bool
 	}
-	items := []ctxItem{
-		{action: "set-default-cwd", label: c.tr("Set as workspace folder")},
-	}
-	if menu.hasDefault {
-		items = append(items, ctxItem{
-			action: "clear-default-cwd",
-			label:  c.tr("Clear workspace folder"),
-		})
+	var items []ctxItem
+	if menu.kind == "workspace" {
+		items = []ctxItem{
+			{action: "ws-rename", label: c.tr("Rename workspace")},
+			{action: "ws-new-tab", label: c.tr("New tab")},
+			{action: "ws-close", label: c.tr("Close workspace"), danger: true},
+		}
+		if menu.isRemote {
+			items = append(items, ctxItem{
+				action: "ws-disconnect",
+				label:  c.tr("Disconnect host"),
+				danger: true,
+			})
+		}
+	} else {
+		items = []ctxItem{
+			{action: "set-default-cwd", label: c.tr("Set as workspace folder")},
+		}
+		if menu.hasDefault {
+			items = append(items, ctxItem{
+				action: "clear-default-cwd",
+				label:  c.tr("Clear workspace folder"),
+				muted:  true,
+			})
+		}
 	}
 
 	rowH := w.dp(26)
 	padY := w.dp(4)
 	menuW := w.dp(176)
+	for _, it := range items {
+		tw := w.measureUIText(cfg.UI.UIFontFamily, 10.5, false, it.label)
+		menuW = max(menuW, tw+w.dp(28))
+	}
 	menuH := len(items)*rowH + 2*padY
 	x0 := menu.pos.X
 	if x0+menuW > w.size.X-w.dp(8) {
@@ -911,7 +987,9 @@ func (w *EbitengineWindow) drawContextMenu(c *WorkspaceClient, dst *ebiten.Image
 			w.round(dst, row, w.dp(5), mixColor(menuBg, fg, .10))
 		}
 		clr := fg
-		if it.action == "clear-default-cwd" {
+		if it.danger {
+			clr = danger
+		} else if it.muted {
 			clr = muted
 		}
 		w.sidebarLabel(dst, c, image.Rect(row.Min.X+w.dp(8), row.Min.Y, row.Max.X-w.dp(8), row.Max.Y), it.label, 10.5, clr, false, "left")
