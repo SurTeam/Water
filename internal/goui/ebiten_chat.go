@@ -61,6 +61,8 @@ type chatContext struct {
 }
 
 func (w *EbitengineWindow) ensureChatInit() {
+	w.chatMu.Lock()
+	defer w.chatMu.Unlock()
 	if !w.chatInitialized {
 		w.chatInitialized = true
 		if w.chatWidth <= 0 {
@@ -110,10 +112,22 @@ func (w *EbitengineWindow) setChatVisibleForWorkspace(wsID uuid.UUID, visible bo
 
 func (w *EbitengineWindow) currentRightPanelTab() string {
 	w.ensureChatInit()
+	w.chatMu.Lock()
+	defer w.chatMu.Unlock()
 	if w.rightPanelTab == "" {
 		w.rightPanelTab = "agent"
 	}
 	return w.rightPanelTab
+}
+
+func (w *EbitengineWindow) setRightPanelTab(tab string) {
+	if tab == "" {
+		tab = "agent"
+	}
+	w.ensureChatInit()
+	w.chatMu.Lock()
+	w.rightPanelTab = tab
+	w.chatMu.Unlock()
 }
 
 func (w *EbitengineWindow) isChatVisible() bool {
@@ -850,7 +864,12 @@ func (w *EbitengineWindow) closeAllChatSessions() {
 	w.chatSessionOrder = nil
 	w.workspaceActiveAgent = nil
 	w.workspaceActiveAgentTab = nil
+	watchCancel := w.rightFilesWatchCancel
+	w.rightFilesWatchCancel = nil
 	w.chatMu.Unlock()
+	if watchCancel != nil {
+		watchCancel()
+	}
 	for _, s := range sessions {
 		if s != nil {
 			s.close()
@@ -1030,8 +1049,11 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 	nativeRect(dst, image.Rect(r.Min.X, r.Min.Y, r.Min.X+1, r.Max.Y), borderClr)
 
 	// Top bar: major right-panel category pills (Agent | Files | Preview) + close ×.
+	// Emit hitTitlebar first so empty header space drags/maximizes the window identically
+	// to the main titlebar, while tabs and the close button remain clickable on top.
 	header := image.Rect(r.Min.X+1, r.Min.Y, r.Max.X, r.Min.Y+titleHeight)
 	nativeRect(dst, image.Rect(header.Min.X, header.Max.Y-1, header.Max.X, header.Max.Y), borderClr)
+	w.hit(c, header, hitTitlebar, uuid.Nil, "chat-header")
 
 	btnH := w.dp(22)
 	btnY := header.Min.Y + (header.Dy()-btnH)/2

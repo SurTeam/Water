@@ -133,6 +133,7 @@ const (
 	hitAgentTab
 	hitAgentTabClose
 	hitChatSetDefaultCWD
+	hitPreviewZoomReset
 )
 
 type automationHit struct {

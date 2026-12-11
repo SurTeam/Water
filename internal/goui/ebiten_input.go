@@ -538,7 +538,7 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 		w.startNewChatSession(c)
 	case hitRightPanelTab:
 		w.chatMenu = nil
-		w.rightPanelTab = h.Label
+		w.setRightPanelTab(h.Label)
 		if h.Label != "agent" {
 			w.chatFocused = false
 		}
@@ -547,7 +547,9 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 	case hitFileUp:
 		w.handleFileUpClick(c)
 	case hitPreviewBack:
-		w.rightPanelTab = "files"
+		w.setRightPanelTab("files")
+	case hitPreviewZoomReset:
+		w.resetPreviewZoom()
 	case hitContextMenuAction:
 		w.handleContextMenuAction(c, h.Label)
 	case hitChatTUIAction:
@@ -580,7 +582,7 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 			targetWS = sess.workspaceID
 		}
 		w.setChatVisibleForWorkspace(targetWS, true)
-		w.rightPanelTab = "agent"
+		w.setRightPanelTab("agent")
 		w.chatMenu = nil
 	}
 }
@@ -758,7 +760,16 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 			}
 		case "preview":
 			if w.rightFiles != nil {
-				w.rightFiles.previewScroll = max(0, w.rightFiles.previewScroll+int(dy))
+				if ebiten.IsKeyPressed(ebiten.KeyMeta) || ebiten.IsKeyPressed(ebiten.KeyControl) {
+					if dy != 0 {
+						w.zoomPreviewAt(p, math.Exp(-dy*0.0025))
+					}
+				} else {
+					w.rightFiles.mu.Lock()
+					w.rightFiles.previewScroll = max(0, w.rightFiles.previewScroll+int(dy))
+					w.rightFiles.previewScrollX = max(0, w.rightFiles.previewScrollX+int(dx))
+					w.rightFiles.mu.Unlock()
+				}
 			}
 		default:
 			w.chatScroll = max(0, w.chatScroll+int(dy))
@@ -1191,6 +1202,14 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 			return w.editEditor(&c.settings.fields[i].editor, spec)
 		}
 		return true
+	}
+	if !c.settings.visible {
+		if ev, ok := automationInputEvent(spec); ok {
+			if pressed, ok := ev.(key.Event); ok && shortcutMatches(pressed, c.currentConfig().Shortcuts.ToggleRightSidebar) {
+				w.toggleChatPanel()
+				return true
+			}
+		}
 	}
 	if c.dispatchShortcut(spec) {
 		return true

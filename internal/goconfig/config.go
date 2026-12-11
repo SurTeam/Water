@@ -186,7 +186,8 @@ type ShortcutConfig struct {
 	SplitDown         string `json:"split_down"`
 	NextTab           string `json:"next_tab"`
 	PreviousTab       string `json:"previous_tab"`
-	ToggleSidebar     string `json:"toggle_sidebar"`
+	ToggleSidebar      string `json:"toggle_sidebar"`
+	ToggleRightSidebar string `json:"toggle_right_sidebar"`
 	NewTerminalTab    string `json:"new_terminal_tab"`
 	NewWorkspace      string `json:"new_workspace"`
 	CloseWorkspace    string `json:"close_workspace"`
@@ -303,7 +304,7 @@ func Default() AppConfig {
 			HideWindow: "cmd-w", MinimizeWindow: "cmd-m", IgnoreQuit: "cmd-q",
 			SwitchTab: "cmd-#", NextWorkspace: "ctrl-tab", PreviousWorkspace: "ctrl-shift-tab",
 			OpenSettings: "cmd-,", SplitRight: "cmd-\\", SplitDown: "cmd--",
-			NextTab: "cmd-]", PreviousTab: "cmd-[", ToggleSidebar: "cmd-e",
+			NextTab: "cmd-]", PreviousTab: "cmd-[", ToggleSidebar: "cmd-e", ToggleRightSidebar: "cmd-r",
 			NewTerminalTab:   "cmd-t",
 			NewWorkspace:     "cmd-shift-n",
 			CloseWorkspace:   "ctrl-alt-w",
@@ -696,7 +697,7 @@ func windowsDefaultShortcuts() ShortcutConfig {
 		HideWindow: "ctrl-alt-shift-h", MinimizeWindow: "ctrl-alt-m", IgnoreQuit: "ctrl-alt-q",
 		SwitchTab: "alt-#", NextWorkspace: "ctrl-tab", PreviousWorkspace: "ctrl-shift-tab",
 		OpenSettings: "ctrl-,", SplitRight: "ctrl-shift-\\", SplitDown: "ctrl-shift--",
-		NextTab: "ctrl-pagedown", PreviousTab: "ctrl-pageup", ToggleSidebar: "ctrl-shift-b",
+		NextTab: "ctrl-pagedown", PreviousTab: "ctrl-pageup", ToggleSidebar: "ctrl-shift-b", ToggleRightSidebar: "ctrl-shift-r",
 		NewTerminalTab: "ctrl-shift-t", NewWorkspace: "ctrl-alt-n", CloseWorkspace: "ctrl-alt-w",
 		ClosePane: "ctrl-shift-w", PromotePaneToTab: "ctrl-shift-enter",
 		PaneNarrower: "ctrl-shift-h", PaneWider: "ctrl-shift-l", PaneShorter: "ctrl-shift-j", PaneTaller: "ctrl-shift-k",

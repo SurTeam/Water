@@ -3,6 +3,8 @@
 package goui
 
 import (
+	"image"
+	"math"
 	"sync/atomic"
 
 	"github.com/ebitengine/purego"
@@ -16,6 +18,8 @@ var (
 	nativeDragActive   atomic.Bool
 	originalMouseDown  uintptr
 	windowDragCallback uintptr
+	originalMagnify    uintptr
+	magnifyCallback    uintptr
 )
 
 func noteLiveWindow(w *EbitengineWindow) { liveWindow.Store(w) }
@@ -35,9 +39,11 @@ func ensureWindowDragHook() {
 	var (
 		getMethod func(uintptr, uintptr) uintptr
 		setImpl   func(uintptr, uintptr) uintptr
+		addMethod func(uintptr, uintptr, uintptr, string) bool
 	)
 	purego.RegisterLibFunc(&getMethod, lib, "class_getInstanceMethod")
 	purego.RegisterLibFunc(&setImpl, lib, "method_setImplementation")
+	purego.RegisterLibFunc(&addMethod, lib, "class_addMethod")
 	method := getMethod(uintptr(class), uintptr(objc.RegisterName("mouseDown:")))
 	if method == 0 {
 		return
@@ -51,7 +57,47 @@ func ensureWindowDragHook() {
 		}
 	})
 	originalMouseDown = setImpl(method, windowDragCallback)
+
+	// Hook macOS trackpad pinch-to-zoom (NSEventTypeMagnify -> magnifyWithEvent:).
+	magnifySel := uintptr(objc.RegisterName("magnifyWithEvent:"))
+	magnifyCallback = purego.NewCallback(func(self, cmd, event uintptr) {
+		if handleNativeMagnify(objc.ID(self), objc.ID(event)) {
+			return
+		}
+		if imp := originalMagnify; imp != 0 {
+			purego.SyscallN(imp, self, cmd, event)
+		}
+	})
+	if !addMethod(uintptr(class), magnifySel, magnifyCallback, "v@:@") {
+		if magMethod := getMethod(uintptr(class), magnifySel); magMethod != 0 {
+			originalMagnify = setImpl(magMethod, magnifyCallback)
+		}
+	}
+
 	windowDragHooked.Store(true)
+}
+
+func handleNativeMagnify(view, event objc.ID) bool {
+	w := liveWindow.Load()
+	if w == nil || view == 0 || event == 0 {
+		return false
+	}
+	delta := objc.Send[float64](event, objc.RegisterName("magnification"))
+	if delta == 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return false
+	}
+	frame := objc.Send[macRect](view, objc.RegisterName("frame"))
+	loc := objc.Send[macPoint](event, objc.RegisterName("locationInWindow"))
+	scale := w.scale
+	if scale <= 0 {
+		scale = 1
+	}
+	pt := image.Pt(
+		int(math.Round(loc.x*scale)),
+		int(math.Round((frame.size.height-loc.y)*scale)),
+	)
+	w.enqueuePinch(delta, pt)
+	return true
 }
 
 // startNativeTitlebarDrag moves the window inside AppKit's mouse-down tracking

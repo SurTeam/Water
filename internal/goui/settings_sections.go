@@ -47,7 +47,7 @@ func settingsSection(f settingsField) string {
 		if strings.Contains(f.name, "Pane") || strings.HasPrefix(f.name, "Focus") || strings.HasPrefix(f.name, "Split") {
 			return "Panes"
 		}
-		if strings.Contains(f.name, "Window") || f.name == "OpenSettings" || f.name == "IgnoreQuit" || f.name == "ToggleSidebar" {
+		if strings.Contains(f.name, "Window") || f.name == "OpenSettings" || f.name == "IgnoreQuit" || f.name == "ToggleSidebar" || f.name == "ToggleRightSidebar" {
 			return "Windows and settings"
 		}
 		return "Terminal input"

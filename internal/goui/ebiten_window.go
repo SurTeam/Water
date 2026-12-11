@@ -173,6 +173,9 @@ type EbitengineWindow struct {
 	chatMenu                  *chatDropdownMenu
 	contextMenu               *paneContextMenu
 	rightFiles                *rightFilesState
+	rightFilesWatchCancel     func()
+	pinchMu                   sync.Mutex
+	pendingPinches            []previewPinchEvent
 	quitServer              func() error
 	newWindow               func() error
 	windowResult            chan error
@@ -637,6 +640,9 @@ func (w *EbitengineWindow) Update() error {
 	ensureWindowDragHook()
 	if w.consumeTitlebarZoom() {
 		w.toggleMaximize()
+	}
+	if w.drainPinchEvents() {
+		w.invalidateOutput()
 	}
 	ensureTextCommandHook()
 	applySystemKeyRepeat(&w.keyRepeat)

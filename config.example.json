@@ -164,6 +164,7 @@
     "new_workspace": "cmd-shift-n",
     "connect_remote": "cmd-alt-k",
     "toggle_sidebar": "cmd-e",
+    "toggle_right_sidebar": "cmd-r",
     "switch_tab": "cmd-#",
     "next_tab": "cmd-]",
     "previous_tab": "cmd-[",

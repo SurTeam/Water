@@ -1,8 +1,12 @@
 package goui
 
 import (
+	"context"
+	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -312,7 +316,7 @@ func TestRightChatPanelToggleSendAndMirror(t *testing.T) {
 	paneDir := t.TempDir()
 	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: termID, ProcessName: "zsh", CWD: paneDir})
 	view.state = model.Dump()
-	w.rightPanelTab = "files"
+	w.setRightPanelTab("files")
 	view.hitRegions = nil
 	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
 	if w.rightFiles != nil {
@@ -345,13 +349,13 @@ func TestRightChatPanelToggleSendAndMirror(t *testing.T) {
 	if tabCmd["cwd"] != rootDir {
 		t.Fatalf("expected tab.new cwd=%q, got %v", rootDir, tabCmd["cwd"])
 	}
-	w.rightPanelTab = "files"
+	w.setRightPanelTab("files")
 	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
 	w.handleFileUpClick(view)
 	if w.rightFiles == nil || w.rightFiles.currentDir != rootDir {
 		t.Fatalf("expected Files browser clamped at rootDir=%q, got %v", rootDir, w.rightFiles)
 	}
-	w.rightPanelTab = "preview"
+	w.setRightPanelTab("preview")
 	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
 
 	w.closeAllChatSessions()
@@ -951,5 +955,449 @@ func TestRightPanelPerWorkspaceVisibilityPersistence(t *testing.T) {
 	view.state = model.Dump()
 	if !w.isChatVisible() {
 		t.Fatal("expected wsB right panel to restore visible")
+	}
+}
+
+func writeTestPNG(t *testing.T, path string, width, height int, fill color.NRGBA) {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.SetNRGBA(x, y, fill)
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+}
+
+func writeMinimalValidPDF(t *testing.T, path string) {
+	t.Helper()
+	// Minimal valid single-page PDF 1.4 document.
+	const pdf = "%PDF-1.4\n" +
+		"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" +
+		"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" +
+		"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n" +
+		"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n" +
+		"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n"
+	if err := os.WriteFile(path, []byte(pdf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRightPanelImagePDFPreviewAndAutoReload(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("proj")
+	_, paneID, err := model.CreateTab(wsID, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: uuid.New(), ProcessName: "zsh"})
+	view.state = model.Dump()
+
+	rootDir := t.TempDir()
+	view.SetWorkspaceDefaultCWD(wsID, rootDir)
+
+	connID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: connID, Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	defer w.closeAllChatSessions()
+
+	// 1. PNG and JPEG image decoding & proportional layout.
+	pngPath := filepath.Join(rootDir, "chart.png")
+	writeTestPNG(t, pngPath, 600, 300, color.NRGBA{R: 40, G: 120, B: 220, A: 255})
+	jpgPath := filepath.Join(rootDir, "photo.jpg")
+	{
+		img := image.NewNRGBA(image.Rect(0, 0, 200, 100))
+		f, err := os.Create(jpgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := jpeg.Encode(f, img, nil); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+
+	st := w.ensureRightFiles(rootDir)
+	st.openPreview(pngPath)
+	st.mu.Lock()
+	kind := st.previewKind
+	pageCount := len(st.previewPages)
+	bounds := image.Rectangle{}
+	if pageCount > 0 {
+		bounds = st.previewPages[0].Bounds()
+	}
+	meta := st.previewMeta
+	st.mu.Unlock()
+	if kind != previewKindImage || pageCount != 1 || bounds.Dx() != 600 || bounds.Dy() != 300 || !strings.Contains(meta, "600×300") {
+		t.Fatalf("unexpected PNG preview state: kind=%v pages=%d bounds=%v meta=%q", kind, pageCount, bounds, meta)
+	}
+	// Headless draw computes scaled content height (availW=320 -> 600x300 scales to 320x160).
+	w.drawRightPreviewTab(view, nil, image.Rect(600, 36, 940, 700), color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255})
+	if st.previewContentHeight <= 160 {
+		t.Fatalf("expected scaled image previewContentHeight > 160, got %d", st.previewContentHeight)
+	}
+
+	st.openPreview(jpgPath)
+	st.mu.Lock()
+	jpgKind, jpgPages := st.previewKind, len(st.previewPages)
+	st.mu.Unlock()
+	if jpgKind != previewKindImage || jpgPages != 1 {
+		t.Fatalf("expected JPEG preview decoded, got kind=%v pages=%d", jpgKind, jpgPages)
+	}
+
+	// 2. Auto-reload on image overwrite (e.g. terminal re-renders chart.png with new dimensions).
+	st.openPreview(pngPath)
+	st.previewScroll = 25
+	writeTestPNG(t, pngPath, 300, 150, color.NRGBA{R: 220, G: 60, B: 60, A: 255})
+	reloaded := false
+	if !st.checkForUpdates(func() { reloaded = true }) || !reloaded {
+		t.Fatal("expected checkForUpdates to detect modified PNG and invoke onReload")
+	}
+	st.mu.Lock()
+	newBounds := st.previewPages[0].Bounds()
+	st.mu.Unlock()
+	if newBounds.Dx() != 300 || newBounds.Dy() != 150 {
+		t.Fatalf("expected reloaded PNG dimensions 300x150, got %v", newBounds)
+	}
+	if st.previewScroll != 25 {
+		t.Fatalf("expected previewScroll preserved on same-file reload, got %d", st.previewScroll)
+	}
+
+	// 3. Auto-reload on text file update and new directory artifact creation.
+	txtPath := filepath.Join(rootDir, "output.txt")
+	if err := os.WriteFile(txtPath, []byte("build v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st.reloadEntries()
+	st.openPreview(txtPath)
+	st.previewScroll = 18
+	if err := os.WriteFile(txtPath, []byte("build v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newArtifact := filepath.Join(rootDir, "fresh-artifact.txt")
+	if err := os.WriteFile(newArtifact, []byte("compiled!\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !st.checkForUpdates(nil) {
+		t.Fatal("expected checkForUpdates to detect updated text file and new directory artifact")
+	}
+	st.mu.Lock()
+	gotTxt := st.previewContent
+	foundArtifact := false
+	for _, e := range st.entries {
+		if e.name == "fresh-artifact.txt" {
+			foundArtifact = true
+			break
+		}
+	}
+	st.mu.Unlock()
+	if gotTxt != "build v2\n" || st.previewScroll != 18 || !foundArtifact {
+		t.Fatalf("expected text reload + scroll preserved + new dir entry: txt=%q scroll=%d found=%v", gotTxt, st.previewScroll, foundArtifact)
+	}
+
+	// 4. PDF preview: multi-page rendering + real host PDF rendering + missing-backend fallback.
+	pdfPath := filepath.Join(rootDir, "paper.pdf")
+	writeMinimalValidPDF(t, pdfPath)
+
+	// 4a. Multi-page injected renderer verifies async load, metadata, and stacked layout.
+	done := make(chan struct{}, 2)
+	st.mu.Lock()
+	st.pdfRenderer = func(ctx context.Context, path string, maxPages int) ([]image.Image, error) {
+		return []image.Image{
+			image.NewNRGBA(image.Rect(0, 0, 400, 500)),
+			image.NewNRGBA(image.Rect(0, 0, 400, 500)),
+		}, nil
+	}
+	st.mu.Unlock()
+	st.openPreviewWithNotify(pdfPath, func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st.mu.Lock()
+		ready := !st.previewLoading && st.previewKind == previewKindPDF && len(st.previewPages) == 2
+		st.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st.mu.Lock()
+	pdfKind, pdfPages, pdfMeta := st.previewKind, len(st.previewPages), st.previewMeta
+	st.mu.Unlock()
+	if pdfKind != previewKindPDF || pdfPages != 2 || !strings.HasPrefix(pdfMeta, "2p ·") {
+		t.Fatalf("expected 2-page PDF preview, got kind=%v pages=%d meta=%q", pdfKind, pdfPages, pdfMeta)
+	}
+	w.drawRightPreviewTab(view, nil, image.Rect(600, 36, 940, 700), color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255}, color.NRGBA{A: 255})
+	if st.previewContentHeight < 600 {
+		t.Fatalf("expected 2-page PDF previewContentHeight >= 600, got %d", st.previewContentHeight)
+	}
+
+	// 4b. Graceful fallback when no PDF renderer is available.
+	st.mu.Lock()
+	st.pdfRenderer = func(ctx context.Context, path string, maxPages int) ([]image.Image, error) {
+		return nil, fmt.Errorf("PDF renderer unavailable (install pdftoppm, mutool, or gs)")
+	}
+	st.mu.Unlock()
+	st.openPreview(pdfPath)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st.mu.Lock()
+		doneErr := !st.previewLoading && st.previewKind == previewKindError
+		st.mu.Unlock()
+		if doneErr {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st.mu.Lock()
+	errKind, errMsg := st.previewKind, st.previewError
+	st.mu.Unlock()
+	if errKind != previewKindError || !strings.Contains(errMsg, "PDF renderer unavailable") {
+		t.Fatalf("expected graceful PDF fallback error, got kind=%v err=%q", errKind, errMsg)
+	}
+
+	// 4c. Real defaultRenderPDFPages on host when a backend is installed.
+	if pages, err := defaultRenderPDFPages(context.Background(), pdfPath, 4); err == nil {
+		if len(pages) < 1 {
+			t.Fatal("expected at least 1 rendered page from defaultRenderPDFPages")
+		}
+	}
+
+	// 5. Concurrent tab switching + preview file updates while watchRightFilesLoop is active.
+	w.setChatVisibleForWorkspace(wsID, true)
+	w.setRightPanelTab("preview")
+	st.openPreview(txtPath)
+	doneConc := make(chan struct{})
+	go func() {
+		defer close(doneConc)
+		for i := 0; i < 40; i++ {
+			switch i % 3 {
+			case 0:
+				w.setRightPanelTab("agent")
+			case 1:
+				w.setRightPanelTab("files")
+			default:
+				w.setRightPanelTab("preview")
+			}
+			_ = w.currentRightPanelTab()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	for i := 0; i < 6; i++ {
+		_ = os.WriteFile(txtPath, []byte(fmt.Sprintf("build iter %d\n", i)), 0o644)
+		st.checkForUpdates(nil)
+		time.Sleep(15 * time.Millisecond)
+	}
+	<-doneConc
+}
+
+func TestPreviewZoomPanReloadAndRightHeaderDrag(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("proj")
+	_, paneID, err := model.CreateTab(wsID, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: uuid.New(), ProcessName: "zsh"})
+	view.state = model.Dump()
+
+	rootDir := t.TempDir()
+	view.SetWorkspaceDefaultCWD(wsID, rootDir)
+
+	connID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: connID, Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	defer w.closeAllChatSessions()
+
+	w.setChatVisibleForWorkspace(wsID, true)
+	w.setRightPanelTab("preview")
+
+	pngPath := filepath.Join(rootDir, "diagram.png")
+	otherPath := filepath.Join(rootDir, "other.png")
+	writeTestPNG(t, pngPath, 600, 400, color.NRGBA{R: 30, G: 100, B: 200, A: 255})
+	writeTestPNG(t, otherPath, 200, 200, color.NRGBA{R: 80, G: 180, B: 90, A: 255})
+
+	st := w.ensureRightFiles(rootDir)
+	st.openPreview(pngPath)
+
+	// Initial layout at 100% zoom.
+	view.hitRegions = nil
+	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
+	baseH := st.previewContentHeight
+
+	// 1. Right panel header emits hitTitlebar behind tabs and close button.
+	// Check an empty point between the Preview tab pill and the close button (x=860, y=18).
+	emptyHeaderPt := image.Pt(860, 18)
+	var topAtEmpty automationHitKind
+	var hasTabHit, hasCloseHit bool
+	for i := len(view.hitRegions) - 1; i >= 0; i-- {
+		h := view.hitRegions[i]
+		if emptyHeaderPt.In(h.Rect) && topAtEmpty == 0 {
+			topAtEmpty = h.Kind
+		}
+		if h.Kind == hitRightPanelTab {
+			hasTabHit = true
+		}
+		if h.Kind == hitChatToggle {
+			hasCloseHit = true
+		}
+	}
+	if topAtEmpty != hitTitlebar || !hasTabHit || !hasCloseHit {
+		t.Fatalf("expected right panel empty header to hit hitTitlebar (got %v) while keeping tabs=%v close=%v", topAtEmpty, hasTabHit, hasCloseHit)
+	}
+
+	// 2. Trackpad pinch queue + anchored zoom scales content and shows zoom reset badge.
+	anchor := image.Pt(770, 220)
+	w.enqueuePinch(0.69314718, anchor) // exp(ln(2)) = 2.0x
+	if !w.drainPinchEvents() {
+		t.Fatal("expected drainPinchEvents to apply queued pinch zoom")
+	}
+	st.mu.Lock()
+	zoomAfterPinch := st.previewZoom
+	scrollYAfterPinch := st.previewScroll
+	scrollXAfterPinch := st.previewScrollX
+	st.mu.Unlock()
+	if zoomAfterPinch < 1.9 || zoomAfterPinch > 2.1 {
+		t.Fatalf("expected ~2.0x zoom after pinch, got %v", zoomAfterPinch)
+	}
+	if scrollYAfterPinch <= 0 || scrollXAfterPinch <= 0 {
+		t.Fatalf("expected anchored zoom to advance scrollX/scrollY, got x=%d y=%d", scrollXAfterPinch, scrollYAfterPinch)
+	}
+
+	view.hitRegions = nil
+	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
+	if st.previewContentHeight <= baseH || st.previewContentWidth <= 340 {
+		t.Fatalf("expected zoomed content dimensions > base (baseH=%d, h=%d, w=%d)", baseH, st.previewContentHeight, st.previewContentWidth)
+	}
+	var hasZoomReset bool
+	for _, h := range view.hitRegions {
+		if h.Kind == hitPreviewZoomReset {
+			hasZoomReset = true
+			break
+		}
+	}
+	if !hasZoomReset {
+		t.Fatal("expected zoom reset badge hit region when zoomed != 100%")
+	}
+
+	// 3. Auto-reload of the same file preserves zoom scale and scrollX/scrollY position.
+	st.mu.Lock()
+	st.previewScroll = 55
+	st.previewScrollX = 77
+	st.mu.Unlock()
+	writeTestPNG(t, pngPath, 600, 400, color.NRGBA{R: 200, G: 50, B: 50, A: 255})
+	if !st.checkForUpdates(nil) {
+		t.Fatal("expected checkForUpdates to reload updated diagram.png")
+	}
+	st.mu.Lock()
+	zReload, syReload, sxReload := st.previewZoom, st.previewScroll, st.previewScrollX
+	st.mu.Unlock()
+	if zReload != zoomAfterPinch || syReload != 55 || sxReload != 77 {
+		t.Fatalf("expected reload to preserve zoom/scroll (want z=%v y=55 x=77, got z=%v y=%d x=%d)", zoomAfterPinch, zReload, syReload, sxReload)
+	}
+
+	// 4. Reset zoom returns to 1.0 and scrollX=0; opening another file also resets zoom.
+	w.resetPreviewZoom()
+	st.mu.Lock()
+	if st.previewZoom != 1.0 || st.previewScrollX != 0 {
+		st.mu.Unlock()
+		t.Fatalf("expected resetPreviewZoom to restore 1.0/0, got z=%v x=%d", st.previewZoom, st.previewScrollX)
+	}
+	st.mu.Unlock()
+
+	w.zoomPreviewAt(anchor, 1.5)
+	st.openPreview(otherPath)
+	st.mu.Lock()
+	if st.previewZoom != 1.0 || st.previewScroll != 0 || st.previewScrollX != 0 {
+		st.mu.Unlock()
+		t.Fatalf("expected opening a different file to reset zoom/scroll, got z=%v y=%d x=%d", st.previewZoom, st.previewScroll, st.previewScrollX)
+	}
+	st.mu.Unlock()
+}
+
+func TestToggleRightSidebarShortcutAndSettings(t *testing.T) {
+	cfg := goconfig.Default()
+	if cfg.Shortcuts.ToggleRightSidebar == "" {
+		t.Fatal("expected non-empty default ToggleRightSidebar shortcut")
+	}
+	// Ensure ToggleRightSidebar is configured as cmd-r on darwin (or non-empty default on other OSes)
+	// and sits adjacent to ToggleSidebar in the same Settings section.
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	cfg.Shortcuts.ToggleRightSidebar = "cmd-r"
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("proj")
+	_, paneID, err := model.CreateTab(wsID, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: uuid.New(), ProcessName: "zsh"})
+	view.state = model.Dump()
+
+	connID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: connID, Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	view.openSettings()
+	leftIdx, rightIdx := -1, -1
+	var leftSec, rightSec string
+	for i, f := range view.settings.fields {
+		if f.group == "Shortcuts" && f.name == "ToggleSidebar" {
+			leftIdx = i
+			leftSec = settingsSection(f)
+		}
+		if f.group == "Shortcuts" && f.name == "ToggleRightSidebar" {
+			rightIdx = i
+			rightSec = settingsSection(f)
+		}
+	}
+	if leftIdx < 0 || rightIdx != leftIdx+1 || leftSec != rightSec {
+		t.Fatalf("expected ToggleRightSidebar directly next to ToggleSidebar in same section: left=(%d,%q) right=(%d,%q)", leftIdx, leftSec, rightIdx, rightSec)
+	}
+	view.settings.visible = false
+
+	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	defer w.closeAllChatSessions()
+
+	if w.isChatVisible() {
+		t.Fatal("expected right sidebar hidden by default")
+	}
+	if !w.key(view, "cmd-r") || !w.isChatVisible() {
+		t.Fatal("expected cmd-r to open right sidebar")
+	}
+	if !w.key(view, "cmd-r") || w.isChatVisible() {
+		t.Fatal("expected second cmd-r to hide right sidebar")
 	}
 }

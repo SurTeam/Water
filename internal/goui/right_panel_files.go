@@ -2,18 +2,31 @@ package goui
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"fmt"
 	"image"
 	"image/color"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/text/v2"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
 )
 
 type paneContextMenu struct {
@@ -27,6 +40,28 @@ type paneContextMenu struct {
 const (
 	maxFileBrowserEntries = 400
 	maxPreviewBytes       = 128 * 1024
+	maxImagePreviewBytes  = 32 * 1024 * 1024
+	maxHashCheckBytes     = 8 * 1024 * 1024
+	maxPDFPreviewPages    = 24
+	minPreviewZoom        = 0.25
+	maxPreviewZoom        = 5.0
+)
+
+type previewPinchEvent struct {
+	delta float64
+	pos   image.Point
+}
+
+type previewKind uint8
+
+const (
+	previewKindNone previewKind = iota
+	previewKindText
+	previewKindMarkdown
+	previewKindImage
+	previewKindPDF
+	previewKindBinary
+	previewKindError
 )
 
 type rightFileEntry struct {
@@ -37,62 +72,128 @@ type rightFileEntry struct {
 }
 
 type rightFilesState struct {
+	mu                   sync.Mutex
 	rootDir              string
 	currentDir           string
+	dirDigest            string
 	entries              []rightFileEntry
 	scroll               int
 	contentHeight        int
 	listRect             image.Rectangle
 	previewPath          string
 	previewName          string
+	previewKind          previewKind
 	previewContent       string
+	previewMeta          string
+	previewError         string
+	previewLoading       bool
 	previewBinary        bool
 	previewMarkdown      bool
+	previewPages         []image.Image
+	previewTextures      []*ebiten.Image
+	previewTexturesDirty bool
+	previewGen           uint64
+	previewModTime       time.Time
+	previewSize          int64
+	previewHash          [32]byte
+	previewHasHash       bool
+	previewZoom          float64
 	previewScroll        int
+	previewScrollX       int
+	previewContentWidth  int
 	previewContentHeight int
 	previewRect          image.Rectangle
+	pdfRenderer          func(ctx context.Context, path string, maxPages int) ([]image.Image, error)
 }
 
 func (w *EbitengineWindow) ensureRightFiles(cwd string) *rightFilesState {
+	w.chatMu.Lock()
 	if w.rightFiles == nil {
 		w.rightFiles = &rightFilesState{}
 	}
 	st := w.rightFiles
-	if cwd != "" && st.rootDir != cwd {
+	needWatch := w.rightFilesWatchCancel == nil
+	var watchCtx context.Context
+	if needWatch {
+		var cancel context.CancelFunc
+		watchCtx, cancel = context.WithCancel(context.Background())
+		w.rightFilesWatchCancel = cancel
+	}
+	w.chatMu.Unlock()
+
+	if needWatch {
+		go w.watchRightFilesLoop(watchCtx)
+	}
+
+	st.mu.Lock()
+	rootDir := st.rootDir
+	curDir := st.currentDir
+	st.mu.Unlock()
+	if cwd != "" && rootDir != cwd {
+		st.mu.Lock()
 		st.rootDir = cwd
 		st.currentDir = cwd
 		st.scroll = 0
+		st.mu.Unlock()
 		st.reloadEntries()
-	} else if st.currentDir == "" && cwd != "" {
+	} else if curDir == "" && cwd != "" {
+		st.mu.Lock()
 		st.currentDir = cwd
+		st.mu.Unlock()
 		st.reloadEntries()
 	}
 	return st
 }
 
-func (st *rightFilesState) reloadEntries() {
-	if st.currentDir == "" {
-		st.entries = nil
-		return
+func (w *EbitengineWindow) watchRightFilesLoop(ctx context.Context) {
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !w.isChatVisible() {
+				continue
+			}
+			tab := w.currentRightPanelTab()
+			if tab != "files" && tab != "preview" {
+				continue
+			}
+			w.chatMu.Lock()
+			st := w.rightFiles
+			w.chatMu.Unlock()
+			if st != nil {
+				st.checkForUpdates(w.invalidateOutput)
+			}
+		}
 	}
-	dirEntries, err := os.ReadDir(st.currentDir)
+}
+
+func readDirSnapshot(dir string) ([]rightFileEntry, string) {
+	if dir == "" {
+		return nil, ""
+	}
+	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
-		st.entries = nil
-		return
+		return nil, ""
 	}
 	var dirs, files []rightFileEntry
+	var digestParts []string
 	for _, e := range dirEntries {
 		name := e.Name()
 		if name == ".git" || name == ".DS_Store" {
 			continue
 		}
 		var sz int64
+		var modNano int64
 		if info, err := e.Info(); err == nil {
 			sz = info.Size()
+			modNano = info.ModTime().UnixNano()
 		}
 		entry := rightFileEntry{
 			name:  name,
-			path:  filepath.Join(st.currentDir, name),
+			path:  filepath.Join(dir, name),
 			isDir: e.IsDir(),
 			size:  sz,
 		}
@@ -101,47 +202,441 @@ func (st *rightFilesState) reloadEntries() {
 		} else {
 			files = append(files, entry)
 		}
+		digestParts = append(digestParts, fmt.Sprintf("%t:%s:%d:%d", entry.isDir, name, sz, modNano))
 	}
 	sort.Slice(dirs, func(i, j int) bool { return strings.ToLower(dirs[i].name) < strings.ToLower(dirs[j].name) })
 	sort.Slice(files, func(i, j int) bool { return strings.ToLower(files[i].name) < strings.ToLower(files[j].name) })
+	sort.Strings(digestParts)
 	all := append(dirs, files...)
 	if len(all) > maxFileBrowserEntries {
 		all = all[:maxFileBrowserEntries]
 	}
+	return all, strings.Join(digestParts, "|")
+}
+
+func (st *rightFilesState) reloadEntries() {
+	st.mu.Lock()
+	dir := st.currentDir
+	st.mu.Unlock()
+	all, digest := readDirSnapshot(dir)
+	st.mu.Lock()
 	st.entries = all
+	st.dirDigest = digest
+	st.mu.Unlock()
+}
+
+func isPreviewImageExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff":
+		return true
+	default:
+		return false
+	}
+}
+
+func fileSHA256IfSmall(path string, size int64) ([32]byte, bool) {
+	var zero [32]byte
+	if size < 0 || size > maxHashCheckBytes {
+		return zero, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return zero, false
+	}
+	return sha256.Sum256(data), true
 }
 
 func (st *rightFilesState) openPreview(path string) {
+	st.loadPreview(path, false, nil)
+}
+
+func (st *rightFilesState) openPreviewWithNotify(path string, onUpdate func()) {
+	st.loadPreview(path, false, onUpdate)
+}
+
+func (st *rightFilesState) loadPreview(path string, preserveScroll bool, onUpdate func()) {
+	info, statErr := os.Stat(path)
+	var modTime time.Time
+	var fileSize int64
+	var hash [32]byte
+	var hasHash bool
+	if statErr == nil {
+		modTime = info.ModTime()
+		fileSize = info.Size()
+		hash, hasHash = fileSHA256IfSmall(path, fileSize)
+	}
+
+	ext := strings.ToLower(filepath.Ext(path))
+
+	st.mu.Lock()
+	samePath := st.previewPath == path
 	st.previewPath = path
 	st.previewName = filepath.Base(path)
-	st.previewScroll = 0
-	st.previewBinary = false
-	ext := strings.ToLower(filepath.Ext(path))
-	st.previewMarkdown = ext == ".md" || ext == ".markdown"
+	if !preserveScroll || !samePath {
+		st.previewZoom = 1.0
+		st.previewScroll = 0
+		st.previewScrollX = 0
+	} else if st.previewZoom <= 0 {
+		st.previewZoom = 1.0
+	}
+	st.previewModTime = modTime
+	st.previewSize = fileSize
+	st.previewHash = hash
+	st.previewHasHash = hasHash
+	st.previewGen++
+	gen := st.previewGen
+	renderer := st.pdfRenderer
+	if renderer == nil {
+		renderer = defaultRenderPDFPages
+	}
+	st.mu.Unlock()
 
-	f, err := os.Open(path)
-	if err != nil {
-		st.previewContent = err.Error()
+	if statErr != nil {
+		st.mu.Lock()
+		if st.previewGen == gen {
+			st.previewKind = previewKindError
+			st.previewError = statErr.Error()
+			st.previewContent = statErr.Error()
+			st.previewMeta = ""
+			st.previewLoading = false
+			st.previewBinary = false
+			st.previewMarkdown = false
+			st.previewPages = nil
+			st.previewTexturesDirty = true
+		}
+		st.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate()
+		}
 		return
 	}
-	defer f.Close()
+
+	// 1. Image files (PNG / JPEG / GIF / WebP / BMP / TIFF).
+	if isPreviewImageExt(ext) {
+		if fileSize > maxImagePreviewBytes {
+			st.mu.Lock()
+			if st.previewGen == gen {
+				st.previewKind = previewKindError
+				st.previewError = fmt.Sprintf("Image too large to preview (%s)", formatCompactSize(fileSize))
+				st.previewMeta = formatCompactSize(fileSize)
+				st.previewLoading = false
+				st.previewBinary = false
+				st.previewMarkdown = false
+				st.previewPages = nil
+				st.previewTexturesDirty = true
+			}
+			st.mu.Unlock()
+			if onUpdate != nil {
+				onUpdate()
+			}
+			return
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			st.mu.Lock()
+			if st.previewGen == gen {
+				st.previewKind = previewKindError
+				st.previewError = err.Error()
+				st.previewLoading = false
+				st.previewPages = nil
+				st.previewTexturesDirty = true
+			}
+			st.mu.Unlock()
+			if onUpdate != nil {
+				onUpdate()
+			}
+			return
+		}
+		img, _, decErr := image.Decode(f)
+		_ = f.Close()
+		st.mu.Lock()
+		if st.previewGen == gen {
+			st.previewBinary = false
+			st.previewMarkdown = false
+			st.previewLoading = false
+			st.previewContent = ""
+			if decErr != nil {
+				st.previewKind = previewKindError
+				st.previewError = decErr.Error()
+				st.previewMeta = formatCompactSize(fileSize)
+				st.previewPages = nil
+			} else {
+				b := img.Bounds()
+				st.previewKind = previewKindImage
+				st.previewError = ""
+				st.previewMeta = fmt.Sprintf("%d×%d · %s", b.Dx(), b.Dy(), formatCompactSize(fileSize))
+				st.previewPages = []image.Image{img}
+			}
+			st.previewTexturesDirty = true
+		}
+		st.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate()
+		}
+		return
+	}
+
+	// 2. PDF files: render pages asynchronously so UI never stalls.
+	if ext == ".pdf" {
+		st.mu.Lock()
+		if st.previewGen == gen {
+			st.previewKind = previewKindPDF
+			st.previewBinary = false
+			st.previewMarkdown = false
+			st.previewContent = ""
+			st.previewError = ""
+			st.previewLoading = true
+			if !preserveScroll || !samePath {
+				st.previewPages = nil
+				st.previewTexturesDirty = true
+				st.previewMeta = formatCompactSize(fileSize)
+			}
+		}
+		st.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate()
+		}
+		go func(targetPath string, expectedGen uint64, size int64) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			pages, err := renderer(ctx, targetPath, maxPDFPreviewPages)
+			st.mu.Lock()
+			if st.previewGen != expectedGen {
+				st.mu.Unlock()
+				return
+			}
+			st.previewLoading = false
+			if err != nil || len(pages) == 0 {
+				st.previewKind = previewKindError
+				if err != nil {
+					st.previewError = err.Error()
+				} else {
+					st.previewError = "PDF has no renderable pages"
+				}
+				st.previewPages = nil
+				st.previewMeta = formatCompactSize(size)
+				st.previewTexturesDirty = true
+			} else {
+				st.previewKind = previewKindPDF
+				st.previewError = ""
+				st.previewPages = pages
+				st.previewMeta = fmt.Sprintf("%dp · %s", len(pages), formatCompactSize(size))
+				st.previewTexturesDirty = true
+			}
+			st.mu.Unlock()
+			if onUpdate != nil {
+				onUpdate()
+			}
+		}(path, gen, fileSize)
+		return
+	}
+
+	// 3. Text / Markdown / binary files.
+	f, err := os.Open(path)
+	if err != nil {
+		st.mu.Lock()
+		if st.previewGen == gen {
+			st.previewKind = previewKindError
+			st.previewError = err.Error()
+			st.previewContent = err.Error()
+			st.previewLoading = false
+			st.previewBinary = false
+			st.previewMarkdown = false
+			st.previewPages = nil
+			st.previewTexturesDirty = true
+		}
+		st.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate()
+		}
+		return
+	}
 	buf := make([]byte, maxPreviewBytes+1)
 	n, _ := f.Read(buf)
+	_ = f.Close()
 	data := buf[:n]
 	truncated := len(data) > maxPreviewBytes
 	if truncated {
 		data = data[:maxPreviewBytes]
 	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		st.previewBinary = true
-		st.previewContent = ""
-		return
+
+	st.mu.Lock()
+	if st.previewGen == gen {
+		st.previewLoading = false
+		st.previewError = ""
+		st.previewPages = nil
+		st.previewTexturesDirty = true
+		st.previewMeta = formatCompactSize(fileSize)
+		if bytes.IndexByte(data, 0) >= 0 {
+			st.previewKind = previewKindBinary
+			st.previewBinary = true
+			st.previewMarkdown = false
+			st.previewContent = ""
+		} else {
+			textVal := string(data)
+			if truncated {
+				textVal += "\n\n… (truncated)"
+			}
+			st.previewBinary = false
+			st.previewMarkdown = ext == ".md" || ext == ".markdown"
+			if st.previewMarkdown {
+				st.previewKind = previewKindMarkdown
+			} else {
+				st.previewKind = previewKindText
+			}
+			st.previewContent = textVal
+		}
 	}
-	text := string(data)
-	if truncated {
-		text += "\n\n… (truncated)"
+	st.mu.Unlock()
+	if onUpdate != nil {
+		onUpdate()
 	}
-	st.previewContent = text
+}
+
+// checkForUpdates polls the current directory and open preview file on disk,
+// reloading automatically when artifacts are created or modified (e.g. from a
+// terminal build) while preserving preview scroll position.
+func (st *rightFilesState) checkForUpdates(onReload func()) bool {
+	st.mu.Lock()
+	curDir := st.currentDir
+	prevDigest := st.dirDigest
+	prevPath := st.previewPath
+	prevMod := st.previewModTime
+	prevSize := st.previewSize
+	prevHash := st.previewHash
+	prevHasHash := st.previewHasHash
+	st.mu.Unlock()
+
+	changed := false
+	if curDir != "" {
+		entries, digest := readDirSnapshot(curDir)
+		if digest != prevDigest {
+			st.mu.Lock()
+			if st.currentDir == curDir {
+				st.entries = entries
+				st.dirDigest = digest
+				changed = true
+			}
+			st.mu.Unlock()
+		}
+	}
+
+	if prevPath != "" {
+		info, err := os.Stat(prevPath)
+		if err == nil {
+			fileChanged := !info.ModTime().Equal(prevMod) || info.Size() != prevSize
+			if !fileChanged && prevHasHash && info.Size() <= maxHashCheckBytes {
+				if h, ok := fileSHA256IfSmall(prevPath, info.Size()); ok && h != prevHash {
+					fileChanged = true
+				}
+			}
+			if fileChanged {
+				st.loadPreview(prevPath, true, onReload)
+				changed = true
+			}
+		}
+	}
+
+	if changed && onReload != nil {
+		onReload()
+	}
+	return changed
+}
+
+func defaultRenderPDFPages(ctx context.Context, path string, maxPages int) ([]image.Image, error) {
+	if maxPages <= 0 {
+		maxPages = maxPDFPreviewPages
+	}
+	tmpDir, err := os.MkdirTemp("", "water-pdf-preview-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	prefix := filepath.Join(tmpDir, "page")
+	var lastErr error
+	rendered := false
+
+	// 1. Poppler pdftoppm (fast, crisp, multi-page).
+	if bin, err := exec.LookPath("pdftoppm"); err == nil {
+		cmd := exec.CommandContext(ctx, bin, "-png", "-r", "144", "-f", "1", "-l", fmt.Sprint(maxPages), path, prefix)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			rendered = true
+		} else {
+			lastErr = fmt.Errorf("pdftoppm: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	// 2. MuPDF mutool.
+	if !rendered {
+		if bin, err := exec.LookPath("mutool"); err == nil {
+			cmd := exec.CommandContext(ctx, bin, "draw", "-q", "-r", "144", "-F", "png", "-o", prefix+"-%03d.png", path, fmt.Sprintf("1-%d", maxPages))
+			if out, err := cmd.CombinedOutput(); err == nil {
+				rendered = true
+			} else {
+				lastErr = fmt.Errorf("mutool: %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+
+	// 3. Ghostscript gs.
+	if !rendered {
+		if bin, err := exec.LookPath("gs"); err == nil {
+			cmd := exec.CommandContext(ctx, bin, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=png16m", "-r144", "-dFirstPage=1", fmt.Sprintf("-dLastPage=%d", maxPages), "-sOutputFile="+prefix+"-%03d.png", path)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				rendered = true
+			} else {
+				lastErr = fmt.Errorf("gs: %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+
+	// 4. macOS built-in QuickLook thumbnail fallback.
+	if !rendered && runtime.GOOS == "darwin" {
+		if bin, err := exec.LookPath("qlmanage"); err == nil {
+			cmd := exec.CommandContext(ctx, bin, "-t", "-s", "1200", "-o", tmpDir, path)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				rendered = true
+			} else {
+				lastErr = fmt.Errorf("qlmanage: %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+
+	if !rendered {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("PDF renderer unavailable (install pdftoppm, mutool, or gs)")
+	}
+
+	matches, _ := filepath.Glob(filepath.Join(tmpDir, "*.png"))
+	sort.Strings(matches)
+	if len(matches) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("PDF rendered no pages")
+	}
+	if len(matches) > maxPages {
+		matches = matches[:maxPages]
+	}
+	pages := make([]image.Image, 0, len(matches))
+	for _, p := range matches {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		img, _, err := image.Decode(f)
+		_ = f.Close()
+		if err == nil && img != nil {
+			pages = append(pages, img)
+		}
+	}
+	if len(pages) == 0 {
+		return nil, fmt.Errorf("failed to decode rendered PDF pages")
+	}
+	return pages, nil
 }
 
 func formatCompactSize(n int64) string {
@@ -182,33 +677,41 @@ func (w *EbitengineWindow) handleFileEntryClick(c *WorkspaceClient, target strin
 		return
 	}
 	if info.IsDir() {
+		st.mu.Lock()
 		st.currentDir = target
 		st.scroll = 0
+		st.mu.Unlock()
 		st.reloadEntries()
 		return
 	}
-	st.openPreview(target)
-	w.rightPanelTab = "preview"
+	st.openPreviewWithNotify(target, w.invalidateOutput)
+	w.setRightPanelTab("preview")
 }
 
 func (w *EbitengineWindow) handleFileUpClick(c *WorkspaceClient) {
 	ctx := w.chatContextFor(c)
 	st := w.ensureRightFiles(ctx.cwd)
-	if st.currentDir == "" || st.rootDir == "" {
+	st.mu.Lock()
+	curDir := st.currentDir
+	rootDir := st.rootDir
+	st.mu.Unlock()
+	if curDir == "" || rootDir == "" {
 		return
 	}
 	// Never allow navigating above the fixed workspace root directory.
-	if filepath.Clean(st.currentDir) == filepath.Clean(st.rootDir) {
+	if filepath.Clean(curDir) == filepath.Clean(rootDir) {
 		return
 	}
-	parent := filepath.Dir(st.currentDir)
-	if parent != "" && parent != st.currentDir {
-		rel, err := filepath.Rel(st.rootDir, parent)
+	parent := filepath.Dir(curDir)
+	if parent != "" && parent != curDir {
+		rel, err := filepath.Rel(rootDir, parent)
 		if err != nil || strings.HasPrefix(rel, "..") {
-			parent = st.rootDir
+			parent = rootDir
 		}
+		st.mu.Lock()
 		st.currentDir = parent
 		st.scroll = 0
+		st.mu.Unlock()
 		st.reloadEntries()
 	}
 }
@@ -303,12 +806,15 @@ func (w *EbitengineWindow) applyWorkspaceDefaultFromPane(c *WorkspaceClient, wsI
 				"title":        base,
 			})
 		}
-		w.chatMu.Lock()
-		if w.rightFiles != nil {
-			w.rightFiles.rootDir = ""
-			w.rightFiles.currentDir = ""
-		}
-		w.chatMu.Unlock()
+			w.chatMu.Lock()
+			rf := w.rightFiles
+			w.chatMu.Unlock()
+			if rf != nil {
+				rf.mu.Lock()
+				rf.rootDir = ""
+				rf.currentDir = ""
+				rf.mu.Unlock()
+			}
 		w.invalidateOutput()
 	}
 	if c.session == nil {
@@ -342,9 +848,14 @@ func (w *EbitengineWindow) handleContextMenuAction(c *WorkspaceClient, action st
 		w.applyWorkspaceDefaultFromPane(c, menu.workspaceID, menu.paneID)
 	case "clear-default-cwd":
 		c.SetWorkspaceDefaultCWD(menu.workspaceID, "")
-		if w.rightFiles != nil {
-			w.rightFiles.rootDir = ""
-			w.rightFiles.currentDir = ""
+		w.chatMu.Lock()
+		rf := w.rightFiles
+		w.chatMu.Unlock()
+		if rf != nil {
+			rf.mu.Lock()
+			rf.rootDir = ""
+			rf.currentDir = ""
+			rf.mu.Unlock()
 		}
 		w.invalidateOutput()
 	}
@@ -441,6 +952,12 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	}
 
 	st := w.ensureRightFiles(wsDefaultDir)
+	st.mu.Lock()
+	rootDir := st.rootDir
+	curDir := st.currentDir
+	entries := append([]rightFileEntry(nil), st.entries...)
+	curPreviewPath := st.previewPath
+	st.mu.Unlock()
 
 	// Sub-header: [..] [dir path] [Refresh]
 	subH := w.dp(30)
@@ -450,7 +967,7 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	btnH := w.dp(20)
 	btnY := subBar.Min.Y + (subH-btnH)/2
 
-	atRoot := st.rootDir != "" && filepath.Clean(st.currentDir) == filepath.Clean(st.rootDir)
+	atRoot := rootDir != "" && filepath.Clean(curDir) == filepath.Clean(rootDir)
 	upBtn := image.Rect(subBar.Min.X+pad, btnY, subBar.Min.X+pad+w.dp(26), btnY+btnH)
 	if !atRoot && w.mouse.In(upBtn) {
 		w.round(dst, upBtn, w.dp(5), mixColor(panelBg, fg, .08))
@@ -471,9 +988,9 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	w.centeredLabel(dst, c, refBtn, c.tr("Refresh"), 10, muted, false)
 	w.hit(c, refBtn, hitFileEntry, uuid.Nil, "__refresh__")
 
-	dirDisplay := filepath.Base(st.currentDir)
-	if rel, err := filepath.Rel(st.rootDir, st.currentDir); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		dirDisplay = filepath.Base(st.rootDir) + "/" + rel
+	dirDisplay := filepath.Base(curDir)
+	if rel, err := filepath.Rel(rootDir, curDir); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+		dirDisplay = filepath.Base(rootDir) + "/" + rel
 	}
 	w.sidebarLabel(dst, c, image.Rect(upBtn.Max.X+w.dp(6), subBar.Min.Y, max(upBtn.Max.X+w.dp(6), refBtn.Min.X-w.dp(6)), subBar.Max.Y), dirDisplay, 10.5, fg, false, "left")
 
@@ -487,22 +1004,22 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	if dst != nil {
 		listImg = dst.SubImage(listRect.Intersect(dst.Bounds())).(*ebiten.Image)
 	}
-	if len(st.entries) == 0 {
+	if len(entries) == 0 {
 		w.centeredLabel(listImg, c, listRect, c.tr("Empty directory"), 11, subtle, false)
 		return
 	}
 	rowH := w.dp(26)
-	totalH := len(st.entries)*rowH + w.dp(12)
+	totalH := len(entries)*rowH + w.dp(12)
 	st.contentHeight = totalH
 	maxScroll := max(0, totalH-listRect.Dy())
 	st.scroll = min(max(0, st.scroll), maxScroll)
 
 	y := listRect.Min.Y + w.dp(6) - st.scroll
 	hitStart := len(c.hitRegions)
-	for _, ent := range st.entries {
+	for _, ent := range entries {
 		row := image.Rect(listRect.Min.X+w.dp(6), y, listRect.Max.X-w.dp(6), y+rowH)
 		if row.Max.Y >= listRect.Min.Y && row.Min.Y <= listRect.Max.Y {
-			if st.previewPath == ent.path {
+			if curPreviewPath == ent.path {
 				w.round(listImg, row, w.dp(6), mixColor(panelBg, fg, .10))
 			} else if w.mouse.In(row) && row.Overlaps(listRect) {
 				w.round(listImg, row, w.dp(6), mixColor(panelBg, fg, .05))
@@ -530,11 +1047,154 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	}
 }
 
+func (w *EbitengineWindow) enqueuePinch(delta float64, pos image.Point) {
+	if w == nil || delta == 0 {
+		return
+	}
+	w.pinchMu.Lock()
+	w.pendingPinches = append(w.pendingPinches, previewPinchEvent{delta: delta, pos: pos})
+	if len(w.pendingPinches) > 64 {
+		w.pendingPinches = w.pendingPinches[len(w.pendingPinches)-64:]
+	}
+	w.pinchMu.Unlock()
+	w.invalidateOutput()
+}
+
+func (w *EbitengineWindow) drainPinchEvents() bool {
+	if w == nil {
+		return false
+	}
+	w.pinchMu.Lock()
+	if len(w.pendingPinches) == 0 {
+		w.pinchMu.Unlock()
+		return false
+	}
+	events := append([]previewPinchEvent(nil), w.pendingPinches...)
+	w.pendingPinches = w.pendingPinches[:0]
+	w.pinchMu.Unlock()
+
+	if !w.isChatVisible() || w.currentRightPanelTab() != "preview" {
+		return false
+	}
+	changed := false
+	for _, ev := range events {
+		if w.zoomPreviewAt(ev.pos, math.Exp(ev.delta)) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (w *EbitengineWindow) zoomPreviewAt(p image.Point, factor float64) bool {
+	if w == nil || factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
+		return false
+	}
+	w.chatMu.Lock()
+	st := w.rightFiles
+	w.chatMu.Unlock()
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.previewKind != previewKindImage && st.previewKind != previewKindPDF {
+		return false
+	}
+	viewRect := st.previewRect
+	if !viewRect.Empty() && p != (image.Point{}) && !p.In(viewRect) {
+		return false
+	}
+	oldZoom := st.previewZoom
+	if oldZoom <= 0 {
+		oldZoom = 1.0
+	}
+	newZoom := oldZoom * factor
+	if newZoom < minPreviewZoom {
+		newZoom = minPreviewZoom
+	} else if newZoom > maxPreviewZoom {
+		newZoom = maxPreviewZoom
+	}
+	if math.Abs(newZoom-oldZoom) < 1e-4 {
+		return false
+	}
+	ratio := newZoom / oldZoom
+	if !viewRect.Empty() {
+		ax := float64(viewRect.Dx()) / 2
+		ay := float64(viewRect.Dy()) / 2
+		if p != (image.Point{}) && p.In(viewRect) {
+			ax = float64(p.X - viewRect.Min.X)
+			ay = float64(p.Y - viewRect.Min.Y)
+		}
+		st.previewScroll = max(0, int(math.Round((float64(st.previewScroll)+ay)*ratio-ay)))
+		st.previewScrollX = max(0, int(math.Round((float64(st.previewScrollX)+ax)*ratio-ax)))
+	}
+	st.previewZoom = newZoom
+	return true
+}
+
+func (w *EbitengineWindow) resetPreviewZoom() {
+	if w == nil {
+		return
+	}
+	w.chatMu.Lock()
+	st := w.rightFiles
+	w.chatMu.Unlock()
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.previewZoom = 1.0
+	st.previewScrollX = 0
+	st.mu.Unlock()
+	w.invalidateOutput()
+}
+
 func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.Image, body image.Rectangle, panelBg, fg, muted, subtle, borderClr, accent color.NRGBA) {
 	ctx := w.chatContextFor(c)
 	st := w.ensureRightFiles(ctx.cwd)
 
-	// Sub-header: [← Files] [filename]
+	st.mu.Lock()
+	previewPath := st.previewPath
+	previewName := st.previewName
+	kind := st.previewKind
+	content := st.previewContent
+	meta := st.previewMeta
+	errMsg := st.previewError
+	loading := st.previewLoading
+	isBinary := st.previewBinary
+	isMarkdown := st.previewMarkdown
+	zoom := st.previewZoom
+	if zoom <= 0 {
+		zoom = 1.0
+	}
+	pages := append([]image.Image(nil), st.previewPages...)
+	texturesDirty := st.previewTexturesDirty
+	gen := st.previewGen
+	st.mu.Unlock()
+
+	// Refresh cached GPU textures strictly on the draw thread when dst != nil.
+	if dst != nil && texturesDirty {
+		for _, tex := range st.previewTextures {
+			if tex != nil {
+				tex.Deallocate()
+			}
+		}
+		st.previewTextures = nil
+		for _, img := range pages {
+			if img != nil {
+				st.previewTextures = append(st.previewTextures, ebiten.NewImageFromImage(img))
+			} else {
+				st.previewTextures = append(st.previewTextures, nil)
+			}
+		}
+		st.mu.Lock()
+		if st.previewGen == gen {
+			st.previewTexturesDirty = false
+		}
+		st.mu.Unlock()
+	}
+
+	// Sub-header: [← Files] [filename] [zoom%] [meta]
 	subH := w.dp(30)
 	subBar := image.Rect(body.Min.X, body.Min.Y, body.Max.X, body.Min.Y+subH)
 	nativeRect(dst, image.Rect(subBar.Min.X, subBar.Max.Y-1, subBar.Max.X, subBar.Max.Y), borderClr)
@@ -549,14 +1209,35 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 	w.centeredLabel(dst, c, backBtn, "← "+c.tr("Files"), 10, muted, false)
 	w.hit(c, backBtn, hitPreviewBack, uuid.Nil, "back")
 
-	title := st.previewName
+	title := previewName
 	if title == "" {
 		title = c.tr("Preview")
 	}
-	w.sidebarLabel(dst, c, image.Rect(backBtn.Max.X+w.dp(8), subBar.Min.Y, subBar.Max.X-pad, subBar.Max.Y), title, 10.5, fg, true, "left")
+	rightEdge := subBar.Max.X - pad
+	if meta != "" {
+		metaW := min(w.dp(120), w.measureUIText(c.currentConfig().UI.UIFontFamily, 9.5, false, meta)+w.dp(8))
+		w.sidebarLabel(dst, c, image.Rect(rightEdge-metaW, subBar.Min.Y, rightEdge, subBar.Max.Y), meta, 9.5, subtle, false, "right")
+		rightEdge -= metaW + w.dp(4)
+	}
+	if (kind == previewKindImage || kind == previewKindPDF) && math.Abs(zoom-1.0) >= 0.01 {
+		zoomLabel := fmt.Sprintf("%d%%", int(math.Round(zoom*100)))
+		zoomW := w.measureUIText(c.currentConfig().UI.UIFontFamily, 9.5, true, zoomLabel) + w.dp(10)
+		zoomRect := image.Rect(rightEdge-zoomW, btnY, rightEdge, btnY+btnH)
+		bgClr := mixColor(panelBg, accent, .18)
+		if w.mouse.In(zoomRect) {
+			bgClr = mixColor(panelBg, accent, .28)
+		}
+		w.round(dst, zoomRect, w.dp(5), bgClr)
+		w.centeredLabel(dst, c, zoomRect, zoomLabel, 9.5, accent, true)
+		w.hit(c, zoomRect, hitPreviewZoomReset, uuid.Nil, "zoom-reset")
+		rightEdge -= zoomW + w.dp(4)
+	}
+	w.sidebarLabel(dst, c, image.Rect(backBtn.Max.X+w.dp(8), subBar.Min.Y, max(backBtn.Max.X+w.dp(8), rightEdge), subBar.Max.Y), title, 10.5, fg, true, "left")
 
 	viewRect := image.Rect(body.Min.X, subBar.Max.Y, body.Max.X, body.Max.Y)
+	st.mu.Lock()
 	st.previewRect = viewRect
+	st.mu.Unlock()
 	w.chatListRect = viewRect
 	if viewRect.Empty() {
 		return
@@ -565,17 +1246,112 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 	if dst != nil {
 		viewImg = dst.SubImage(viewRect.Intersect(dst.Bounds())).(*ebiten.Image)
 	}
-	if st.previewPath == "" {
+	if previewPath == "" {
 		w.centeredLabel(viewImg, c, viewRect.Inset(pad), c.tr("Select a file in Files to preview it here."), 11, subtle, false)
 		return
 	}
-	if st.previewBinary {
+	if kind == previewKindError {
+		msg := errMsg
+		if msg == "" {
+			msg = c.tr("Binary file cannot be previewed")
+		}
+		w.centeredLabel(viewImg, c, viewRect.Inset(pad), msg, 10.5, muted, false)
+		return
+	}
+	if kind == previewKindPDF && loading && len(pages) == 0 {
+		w.centeredLabel(viewImg, c, viewRect.Inset(pad), c.tr("Rendering PDF…"), 11, subtle, false)
+		return
+	}
+	if kind == previewKindImage || kind == previewKindPDF {
+		availW := max(w.dp(60), viewRect.Dx()-2*pad)
+		pageGap := w.dp(12)
+		pageHdrH := w.dp(18)
+		showPageLabels := kind == previewKindPDF && len(pages) > 1
+
+		type pageLayout struct {
+			drawW int
+			drawH int
+		}
+		layouts := make([]pageLayout, len(pages))
+		totalH := pad
+		maxPageW := 0
+		for i, img := range pages {
+			if img == nil {
+				continue
+			}
+			b := img.Bounds()
+			iw, ih := max(1, b.Dx()), max(1, b.Dy())
+			baseScale := 1.0
+			if kind == previewKindPDF || iw > availW {
+				baseScale = float64(availW) / float64(iw)
+			}
+			effScale := baseScale * zoom
+			dw := max(1, int(math.Round(float64(iw)*effScale)))
+			dh := max(1, int(math.Round(float64(ih)*effScale)))
+			layouts[i] = pageLayout{drawW: dw, drawH: dh}
+			if dw > maxPageW {
+				maxPageW = dw
+			}
+			if showPageLabels {
+				totalH += pageHdrH
+			}
+			totalH += dh + pageGap
+		}
+		totalH += pad
+		contentW := maxPageW + 2*pad
+		st.mu.Lock()
+		st.previewContentHeight = totalH
+		st.previewContentWidth = contentW
+		maxScrollY := max(0, totalH-viewRect.Dy())
+		maxScrollX := max(0, contentW-viewRect.Dx())
+		st.previewScroll = min(max(0, st.previewScroll), maxScrollY)
+		st.previewScrollX = min(max(0, st.previewScrollX), maxScrollX)
+		scrollY := st.previewScroll
+		scrollX := st.previewScrollX
+		st.mu.Unlock()
+
+		y := viewRect.Min.Y + pad - scrollY
+		for i, img := range pages {
+			if img == nil {
+				continue
+			}
+			pl := layouts[i]
+			if showPageLabels {
+				hdrRect := image.Rect(viewRect.Min.X+pad, y, viewRect.Max.X-pad, y+pageHdrH)
+				if hdrRect.Max.Y >= viewRect.Min.Y && hdrRect.Min.Y <= viewRect.Max.Y {
+					w.sidebarLabel(viewImg, c, hdrRect, c.trf("Page %d / %d", i+1, len(pages)), 9.5, subtle, false, "left")
+				}
+				y += pageHdrH
+			}
+			x0 := viewRect.Min.X + (viewRect.Dx()-pl.drawW)/2
+			if pl.drawW+2*pad > viewRect.Dx() {
+				x0 = viewRect.Min.X + pad - scrollX
+			}
+			pageRect := image.Rect(x0, y, x0+pl.drawW, y+pl.drawH)
+			if pageRect.Max.Y >= viewRect.Min.Y && pageRect.Min.Y <= viewRect.Max.Y && viewImg != nil {
+				if kind == previewKindPDF {
+					nativeRect(viewImg, pageRect, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+				}
+				if i < len(st.previewTextures) && st.previewTextures[i] != nil {
+					tex := st.previewTextures[i]
+					tb := tex.Bounds()
+					op := &ebiten.DrawImageOptions{Filter: ebiten.FilterLinear}
+					op.GeoM.Scale(float64(pl.drawW)/float64(max(1, tb.Dx())), float64(pl.drawH)/float64(max(1, tb.Dy())))
+					op.GeoM.Translate(float64(x0), float64(y))
+					viewImg.DrawImage(tex, op)
+				}
+			}
+			y += pl.drawH + pageGap
+		}
+		return
+	}
+	if isBinary || kind == previewKindBinary {
 		w.centeredLabel(viewImg, c, viewRect.Inset(pad), c.tr("Binary file cannot be previewed"), 11, subtle, false)
 		return
 	}
 
 	cfg := c.currentConfig()
-	if st.previewMarkdown {
+	if isMarkdown || kind == previewKindMarkdown {
 		mdStyle := mdRenderStyle{
 			uiFamily:   cfg.UI.UIFontFamily,
 			monoFamily: cfg.Terminal.FontFamily,
@@ -588,7 +1364,7 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 			codeBorder: mixColor(panelBg, fg, .15),
 			accentClr:  accent,
 		}
-		blocks, mdH := w.layoutMarkdown(st.previewContent, mdStyle, max(w.dp(60), viewRect.Dx()-2*pad))
+		blocks, mdH := w.layoutMarkdown(content, mdStyle, max(w.dp(60), viewRect.Dx()-2*pad))
 		st.previewContentHeight = mdH + 2*pad
 		maxScroll := max(0, st.previewContentHeight-viewRect.Dy())
 		st.previewScroll = min(max(0, st.previewScroll), maxScroll)
@@ -607,7 +1383,7 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 		monoFace = w.fonts.face(fam, float64(w.dp(10.5)), true, false, false)
 		lineH = max(w.dp(15), int(monoFace.Metrics().HAscent+monoFace.Metrics().HDescent)+w.dp(3))
 	}
-	rawLines := strings.Split(strings.ReplaceAll(st.previewContent, "\r\n", "\n"), "\n")
+	rawLines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	st.previewContentHeight = len(rawLines)*lineH + 2*pad
 	maxScroll := max(0, st.previewContentHeight-viewRect.Dy())
 	st.previewScroll = min(max(0, st.previewScroll), maxScroll)
