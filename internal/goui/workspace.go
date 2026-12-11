@@ -106,6 +106,16 @@ const (
 	hitCloseWorkspaceCancel
 	hitServerRestartConfirm
 	hitServerRestartCancel
+	hitSidebarHostFilter
+	hitSidebarToggleWorkspaces
+	hitSidebarToggleNeedsYou
+	hitSidebarToggle
+	hitChatToggle
+	hitChatResize
+	hitChatField
+	hitChatSend
+	hitChatClear
+	hitChatSync
 )
 
 type automationHit struct {

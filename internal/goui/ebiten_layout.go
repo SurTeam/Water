@@ -146,7 +146,7 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 	c.hitRegions = c.hitRegions[:0]
 	v.panes = map[uuid.UUID]nativePane{}
 	v.splits = map[string]nativeSplit{}
-	chrome, sidebar, fg := configColor(cfg.Theme.ChromeBackground, 0x28282b), configColor(cfg.Theme.SidebarBackground, 0x252528), configColor(cfg.Theme.UIForeground, 0xe6eaea)
+	chrome, sidebar, fg := configColor(cfg.Theme.ChromeBackground, 0x141416), configColor(cfg.Theme.SidebarBackground, 0x19191b), configColor(cfg.Theme.UIForeground, 0xececef)
 	muted := mixColor(chrome, fg, .48)
 	line := mixColor(chrome, fg, .09)
 	if dst != nil {
@@ -172,11 +172,28 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 	cell := measureNativeCell(w.terminalFaces(c), w.dp(float64(cfg.Terminal.LineHeight)))
 	minimumContent := 2*cell.width + 2*w.dp(float64(cfg.UI.PanePadding)) + w.dp(float64(cfg.UI.SidebarResizeHandleWidth))
 	sideWidth = min(sideWidth, max(0, w.size.X-minimumContent))
+
+	// Right-side Chat Panel width (clamped so terminal always keeps minimumContent).
+	chatWidth := 0
+	if w.isChatVisible() {
+		desired := w.dp(float64(w.currentChatWidth()))
+		maxAvail := w.size.X - sideWidth - minimumContent - w.dp(float64(cfg.UI.WindowPadding))
+		if maxAvail >= w.dp(float64(minChatPanelWidth)) {
+			chatWidth = min(desired, maxAvail)
+		}
+	}
+	mainRight := w.size.X - chatWidth
+
 	// The undecorated window's titlebar is entirely ours, including controls.
-	titlebar := image.Rect(0, 0, w.size.X, titleHeight)
+	titlebar := image.Rect(0, 0, mainRight, titleHeight)
 	nativeRect(dst, titlebar, chrome)
+	if sideWidth > 0 {
+		// Seamlessly extend the sidebar surface into the top-left behind the traffic lights.
+		nativeRect(dst, image.Rect(0, 0, sideWidth, titleHeight), sidebar)
+		nativeRect(dst, image.Rect(sideWidth-1, 0, sideWidth, titleHeight), mixColor(sidebar, fg, .10))
+	}
 	controlsEnd := w.dp(float64(cfg.UI.TitlebarPadding)*2 + 33 + float64(cfg.UI.TitlebarGap)*2)
-	w.hit(c, image.Rect(controlsEnd, 0, w.size.X, titleHeight), hitTitlebar, uuid.Nil, "")
+	w.hit(c, image.Rect(controlsEnd, 0, mainRight, titleHeight), hitTitlebar, uuid.Nil, "")
 	for i, item := range []struct {
 		kind  automationHitKind
 		clr   color.NRGBA
@@ -196,16 +213,47 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 		}
 		w.hit(c, r, item.kind, uuid.Nil, "")
 	}
+	// Sidebar collapse/expand toggle icon button in the top bar.
+	btnS := w.dp(22)
+	btnTop := (baseHeight - btnS) / 2
+	sideToggleRect := image.Rect(controlsEnd+w.dp(4), btnTop, controlsEnd+w.dp(4)+btnS, btnTop+btnS)
+	if sideWidth > 0 {
+		sideToggleRect = image.Rect(max(controlsEnd+w.dp(2), sideWidth-w.dp(30)), btnTop, sideWidth-w.dp(8), btnTop+btnS)
+	}
+	if w.mouse.In(sideToggleRect) {
+		w.round(dst, sideToggleRect, w.dp(5), mixColor(sidebar, fg, .08))
+	}
+	w.drawSidebarToggleGlyph(dst, sideToggleRect, muted, sideWidth > 0)
+	w.hit(c, sideToggleRect, hitSidebarToggle, uuid.Nil, "sidebar-toggle")
+
 	workspace := activeWorkspace(state)
 	if sideWidth > 0 {
-		w.centeredLabel(dst, c, image.Rect(controlsEnd, 0, sideWidth-w.dp(14), baseHeight), w.windowTitle(), float64(min(11, cfg.UI.TitlebarHeight-2)), muted, true)
+		titleLabelMaxX := sideToggleRect.Min.X - w.dp(4)
+		if titleLabelMaxX > controlsEnd+w.dp(24) {
+			w.centeredLabel(dst, c, image.Rect(controlsEnd, 0, titleLabelMaxX, baseHeight), w.windowTitle(), float64(min(11, cfg.UI.TitlebarHeight-2)), muted, true)
+		}
 		w.drawSidebar(c, dst, image.Rect(0, titleHeight, sideWidth, w.size.Y), sidebar)
 		handle := w.dp(float64(cfg.UI.SidebarResizeHandleWidth))
-		edge := sideWidth - w.dp(float64(cfg.UI.WindowPadding))
+		edge := sideWidth - handle/2
 		w.hit(c, image.Rect(edge, titleHeight, edge+handle, w.size.Y), hitSidebarResize, uuid.Nil, "sidebar-resize")
 	} else {
 		v.sidebarRect = image.Rectangle{}
 	}
+
+	// Chat panel toggle button on the far right of the main titlebar.
+	chatToggleBtn := image.Rect(mainRight-w.dp(32), btnTop, mainRight-w.dp(8), btnTop+btnS)
+	if chatWidth > 0 {
+		w.round(dst, chatToggleBtn, w.dp(5), mixColor(chrome, fg, .10))
+	} else if w.mouse.In(chatToggleBtn) {
+		w.round(dst, chatToggleBtn, w.dp(5), mixColor(chrome, fg, .07))
+	}
+	chatGlyphClr := muted
+	if chatWidth > 0 {
+		chatGlyphClr = fg
+	}
+	w.drawChatToggleGlyph(dst, chatToggleBtn, chatGlyphClr, chatWidth > 0)
+	w.hit(c, chatToggleBtn, hitChatToggle, uuid.Nil, "chat-toggle")
+
 	if workspace != nil {
 		if tab := activeTab(*workspace); tab != nil {
 			if root := c.cachedTabTree(state, *tab); root != nil {
@@ -214,15 +262,21 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 				if sideWidth > 0 {
 					left = sideWidth - pad + w.dp(float64(cfg.UI.SidebarResizeHandleWidth))
 				}
-				w.layoutNativePane(c, dst, root, *tab, image.Rect(left, titleHeight+pad, w.size.X-pad, w.size.Y-pad), nil)
+				rightPad := pad
+				if chatWidth > 0 {
+					rightPad = max(w.dp(4), pad/2)
+				}
+				w.layoutNativePane(c, dst, root, *tab, image.Rect(left, titleHeight+pad, max(left+1, mainRight-rightPad), w.size.Y-pad), nil)
 			}
 		}
 		x := w.dp(float64(cfg.UI.WindowPadding))
 		if sideWidth > 0 {
 			x = sideWidth - w.dp(float64(cfg.UI.WindowPadding)) + w.dp(float64(cfg.UI.SidebarResizeHandleWidth))
+		} else {
+			x = max(x, sideToggleRect.Max.X+w.dp(8))
 		}
 		x = max(x, controlsEnd)
-		available := max(0, w.size.X-x-w.dp(float64(26+cfg.UI.WindowPadding+cfg.UI.TabGap)))
+		available := max(0, chatToggleBtn.Min.X-x-w.dp(float64(26+cfg.UI.TabGap+6)))
 		if v.tabTitleRevision != state.StateRevision || v.tabTitles == nil {
 			v.tabTitles = map[uuid.UUID]string{}
 			for _, ws := range state.Workspaces {
@@ -321,15 +375,28 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 		w.centeredLabel(dst, c, add, "+", 12, muted, false)
 		w.hit(c, add, hitNewTab, uuid.Nil, "")
 	} else {
-		w.label(dst, c, image.Rect(sideWidth+w.dp(30), titleHeight+w.dp(30), w.size.X, w.size.Y), c.tr("Creating workspace…"), 13, muted, false)
+		w.label(dst, c, image.Rect(sideWidth+w.dp(30), titleHeight+w.dp(30), mainRight, w.size.Y), c.tr("Creating workspace…"), 13, muted, false)
 	}
-	nativeRect(dst, image.Rect(0, titleHeight-1, w.size.X, titleHeight), line)
+	nativeRect(dst, image.Rect(sideWidth, titleHeight-1, mainRight, titleHeight), line)
+
+	// Right-side Chat Panel and its left-edge resize handle.
+	if chatWidth > 0 {
+		chatRect := image.Rect(mainRight, 0, w.size.X, w.size.Y)
+		w.drawChatPanel(c, dst, chatRect, titleHeight)
+		handle := w.dp(6)
+		w.hit(c, image.Rect(mainRight-handle/2, titleHeight, mainRight+handle/2, w.size.Y), hitChatResize, uuid.Nil, "chat-resize")
+	} else {
+		w.chatRect = image.Rectangle{}
+		w.chatListRect = image.Rectangle{}
+		w.chatInputRect = image.Rectangle{}
+	}
+
 	notice := w.quitError
 	if notice == "" && connectionError != "" {
 		notice = c.trf("Connection closed: %s", connectionError)
 	}
 	if notice != "" {
-		r := image.Rect(sideWidth+w.dp(12), titleHeight+w.dp(10), w.size.X-w.dp(12), titleHeight+w.dp(42))
+		r := image.Rect(sideWidth+w.dp(12), titleHeight+w.dp(10), mainRight-w.dp(12), titleHeight+w.dp(42))
 		w.round(dst, r, w.dp(7), chrome)
 		w.label(dst, c, r.Inset(w.dp(8)), notice, 11, configColor("#ef766f", 0), false)
 	}
@@ -803,6 +870,40 @@ func diagnosticLines(value string, fits func(string) bool) []string {
 		lines = append(lines, current)
 	}
 	return lines
+}
+
+func (w *EbitengineWindow) drawSidebarToggleGlyph(dst *ebiten.Image, r image.Rectangle, clr color.NRGBA, active bool) {
+	if dst == nil || r.Empty() {
+		return
+	}
+	box := r.Inset(w.dp(4))
+	if box.Dx() < 6 || box.Dy() < 6 {
+		return
+	}
+	stroke := float32(max(1, int(w.scale+.5)))
+	vector.StrokeRect(dst, float32(box.Min.X), float32(box.Min.Y), float32(box.Dx()), float32(box.Dy()), stroke, clr, false)
+	divX := float32(box.Min.X) + float32(box.Dx())*0.35
+	if active {
+		vector.FillRect(dst, float32(box.Min.X), float32(box.Min.Y), divX-float32(box.Min.X), float32(box.Dy()), mixColor(clr, color.NRGBA{A: 255}, .55), false)
+	}
+	vector.StrokeLine(dst, divX, float32(box.Min.Y), divX, float32(box.Max.Y), stroke, clr, false)
+}
+
+func (w *EbitengineWindow) drawChatToggleGlyph(dst *ebiten.Image, r image.Rectangle, clr color.NRGBA, active bool) {
+	if dst == nil || r.Empty() {
+		return
+	}
+	box := r.Inset(w.dp(4))
+	if box.Dx() < 6 || box.Dy() < 6 {
+		return
+	}
+	stroke := float32(max(1, int(w.scale+.5)))
+	vector.StrokeRect(dst, float32(box.Min.X), float32(box.Min.Y), float32(box.Dx()), float32(box.Dy()), stroke, clr, false)
+	divX := float32(box.Max.X) - float32(box.Dx())*0.35
+	if active {
+		vector.FillRect(dst, divX, float32(box.Min.Y), float32(box.Max.X)-divX, float32(box.Dy()), mixColor(clr, color.NRGBA{A: 255}, .55), false)
+	}
+	vector.StrokeLine(dst, divX, float32(box.Min.Y), divX, float32(box.Max.Y), stroke, clr, false)
 }
 
 func (w *EbitengineWindow) drawRemote(c *WorkspaceClient, dst *ebiten.Image) {

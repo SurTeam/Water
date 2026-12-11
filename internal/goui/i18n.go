@@ -162,6 +162,15 @@ var chineseText = map[string]string{
 	"Switch Tab: use a modifier followed by #, such as cmd-#":             "切换标签页：请使用修饰键加 #，例如 cmd-#",
 	"Shortcut conflict: %s and %s":                                        "快捷键冲突：%s 与 %s",
 	"Appearance and shortcuts apply now. Other settings require restart.": "外观与快捷键立即生效，其他设置需重启。",
+	"All": "全部", "Needs you": "需要关注", "Needs input": "等待输入", "Working": "进行中", "Other agents": "其他 Agent",
+	"%d more": "展开其余 %d 项", "Show less": "收起",
+	"%d tabs": "%d 个标签", "1 tab": "1 个标签", "0 tabs": "0 个标签",
+	"Chat": "对话", "Clear": "清空", "Sync": "同步输出", "Send": "发送",
+	"Message %s…": "给 %s 发消息…", "Message terminal…": "向终端发送消息…",
+	"Send a message to %s": "向 %s 发送消息", "Send a message to the active terminal": "向当前终端发送消息",
+	"Messages are sent directly to the focused pane and mirrored here.": "消息将直接发送到当前聚焦窗格，并在此同步终端输出。",
+	"No active terminal": "无活动终端", "You": "你", "Remote": "远程",
+	"+ Workspace": "+ 工作区", "+ Remote": "+ 远程",
 }
 
 var chineseFields = map[string]string{

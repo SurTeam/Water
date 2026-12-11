@@ -94,6 +94,12 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 			}
 		case hitSidebarResize:
 			w.drag = &nativeDrag{kind: hitSidebarResize, hit: h, start: p, sidebarWidth: w.view(c).sidebarWidth}
+		case hitChatResize:
+			w.drag = &nativeDrag{kind: hitChatResize, hit: h, start: p, chatWidth: w.currentChatWidth()}
+		case hitChatField:
+			w.chatFocused = true
+			w.view(c).remoteFocused = false
+			return true
 		case hitWorkspace:
 			if count == 2 {
 				if view := w.connectionView(nativeUUID(h.Label)); view != nil {
@@ -117,6 +123,7 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 			}
 			_ = c.session.DispatchAsync(map[string]any{"type": "pane.focus", "pane_id": h.ID})
 			w.view(c).remoteFocused = false
+			w.chatFocused = false
 			col, row := (p.X-pane.rect.Min.X)/pane.cw, (p.Y-pane.rect.Min.Y)/pane.lh
 			pane.term.mu.RLock()
 			uri := hyperlinkURIAt(pane.term.snapshot, col, row)
@@ -270,6 +277,9 @@ func (w *EbitengineWindow) pointerMove(c *WorkspaceClient, p image.Point) {
 		cfg := c.currentConfig()
 		width := d.sidebarWidth + float32(float64(p.X-d.start.X)/w.scale)
 		w.view(c).sidebarWidth = min(cfg.UI.SidebarMaxWidth, max(cfg.UI.SidebarMinWidth, width))
+	case hitChatResize:
+		width := d.chatWidth - float32(float64(p.X-d.start.X)/w.scale)
+		w.chatWidth = min(maxChatPanelWidth, max(minChatPanelWidth, width))
 	case hitTitlebar:
 		// Cursor coordinates are relative to the moving window. Convert back
 		// to desktop coordinates each tick so a stationary cursor stays stable.
@@ -343,7 +353,7 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 				_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": d.hit.ID})
 			}
 			return
-		case hitSidebarResize:
+		case hitSidebarResize, hitChatResize:
 			return
 		case hitDivider:
 			_ = c.session.DispatchAsync(map[string]any{"type": "pane.resize_split", "tab_id": d.split.tab, "path": d.split.path, "ratio": d.split.ratio})
@@ -463,6 +473,30 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 			c.hyperlinkPrompt = nil
 		}
 		c.hyperlinkMu.Unlock()
+	case hitSidebarHostFilter:
+		w.sidebarHostFilter = h.ID
+		w.view(c).sidebarScroll = 0
+		w.chatFocused = false
+		if h.ID != uuid.Nil {
+			_, _, activate := c.connectionSnapshot()
+			if activate != nil {
+				activate(h.ID)
+			}
+		}
+	case hitSidebarToggleWorkspaces:
+		w.sidebarWorkspacesExpanded = !w.sidebarWorkspacesExpanded
+	case hitSidebarToggleNeedsYou:
+		w.sidebarNeedsYouExpanded = !w.sidebarNeedsYouExpanded
+	case hitSidebarToggle:
+		c.sidebarHidden = !c.sidebarHidden
+	case hitChatToggle:
+		w.toggleChatPanel()
+	case hitChatSend:
+		w.sendChatMessage(c)
+	case hitChatClear:
+		w.clearChatThread(c)
+	case hitChatSync:
+		w.syncChatTerminalOutput(c, true)
 	}
 }
 func (w *EbitengineWindow) toggleMaximize() {
@@ -549,7 +583,7 @@ func (w *EbitengineWindow) updateCursor(c *WorkspaceClient) {
 			continue
 		}
 		switch h.Kind {
-		case hitSidebarResize:
+		case hitSidebarResize, hitChatResize:
 			shape = ebiten.CursorShapeEWResize
 		case hitDivider:
 			if w.view(c).splits[h.Label].vertical {
@@ -557,7 +591,7 @@ func (w *EbitengineWindow) updateCursor(c *WorkspaceClient) {
 			} else {
 				shape = ebiten.CursorShapeEWResize
 			}
-		case hitPane, hitRemoteField, hitRenameField:
+		case hitPane, hitRemoteField, hitRenameField, hitChatField:
 			shape = ebiten.CursorShapeText
 		case hitSettingsControl:
 			if strings.HasPrefix(h.Label, "field:") {
@@ -619,6 +653,10 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 	}
 	if !c.sidebarHidden && p.In(v.sidebarRect) {
 		v.sidebarScroll = max(0, v.sidebarScroll+int(dy))
+		return true
+	}
+	if w.isChatVisible() && p.In(w.chatListRect) {
+		w.chatScroll = max(0, w.chatScroll+int(dy))
 		return true
 	}
 	for _, pane := range v.panes {
@@ -1050,6 +1088,21 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 	}
 	if c.dispatchShortcut(spec) {
 		return true
+	}
+	if !c.settings.visible && w.isChatVisible() && w.chatFocused {
+		if strings.EqualFold(spec, "escape") {
+			w.chatFocused = false
+			return true
+		}
+		if strings.EqualFold(spec, "shift-enter") || strings.EqualFold(spec, "shift-return") {
+			w.chatEditor.Insert("\n")
+			return true
+		}
+		if strings.EqualFold(spec, "enter") || strings.EqualFold(spec, "return") {
+			w.sendChatMessage(c)
+			return true
+		}
+		return w.editEditor(&w.chatEditor, spec)
 	}
 	if c.settings.visible {
 		if strings.EqualFold(spec, "escape") {
@@ -1511,6 +1564,11 @@ func (w *EbitengineWindow) initComposer() {
 					break
 				}
 			}
+		} else if w.isChatVisible() && w.chatFocused {
+			editor = &w.chatEditor
+			if !w.chatInputRect.Empty() {
+				r = w.chatInputRect
+			}
 		}
 		if editor != nil {
 			value := []rune(editor.Text())
@@ -1542,7 +1600,7 @@ func (w *EbitengineWindow) initComposer() {
 		if c := w.active(); c != nil {
 			c.layoutMu.Lock()
 			id := c.frameActiveTerminal
-			if c.settings.visible || w.view(c).remoteFocused || w.view(c).rename != nil {
+			if c.settings.visible || w.view(c).remoteFocused || w.view(c).rename != nil || (w.isChatVisible() && w.chatFocused) {
 				id = uuid.Nil
 			}
 			c.layoutMu.Unlock()
@@ -1586,6 +1644,8 @@ func (w *EbitengineWindow) updateComposer(c *WorkspaceClient) (bool, error) {
 		target = inputTargetID{client: c, kind: 2, focus: c.settings.focus}
 	} else if w.view(c).remoteFocused {
 		target = inputTargetID{client: c, kind: 3}
+	} else if w.isChatVisible() && w.chatFocused {
+		target = inputTargetID{client: c, kind: 4}
 	}
 	c.layoutMu.Unlock()
 	focused := w.isFocused()

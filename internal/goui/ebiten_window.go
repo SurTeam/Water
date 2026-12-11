@@ -88,6 +88,7 @@ type textInputFrame struct {
 type nativeDrag struct {
 	editor                          *widget.Editor
 	sidebarWidth                    float32
+	chatWidth                       float32
 	kind                            automationHitKind
 	hit                             automationHit
 	split                           nativeSplit
@@ -102,7 +103,7 @@ type nativeDrag struct {
 
 type inputTargetID struct {
 	client *WorkspaceClient
-	kind   uint8 // 0: terminal, 1: rename, 2: settings, 3: remote
+	kind   uint8 // 0: terminal, 1: rename, 2: settings, 3: remote, 4: chat
 	id     uuid.UUID
 	focus  int
 }
@@ -148,6 +149,20 @@ type EbitengineWindow struct {
 	longRunTabs             map[longRunLocation]int
 	longRunWorkspaces       map[longRunLocation]int
 	menuEvents              chan string
+	sidebarHostFilter         uuid.UUID
+	sidebarWorkspacesExpanded bool
+	sidebarNeedsYouExpanded   bool
+	chatInitialized           bool
+	chatVisible               bool
+	chatWidth                 float32
+	chatFocused               bool
+	chatScroll                int
+	chatContentHeight         int
+	chatRect                  image.Rectangle
+	chatListRect              image.Rectangle
+	chatInputRect             image.Rectangle
+	chatEditor                widget.Editor
+	chatThreads               map[uuid.UUID]*chatThread
 	quitServer              func() error
 	newWindow               func() error
 	windowResult            chan error
@@ -1125,6 +1140,9 @@ func (w *EbitengineWindow) handleRequest(r nativeRequest) {
 		state["sidebar_agents"] = sidebarAgents
 		state["sidebar_width"] = w.dp(float64(w.view(c).sidebarWidth))
 		state["sidebar_visible"] = !c.sidebarHidden
+		state["sidebar_host_filter"] = w.sidebarHostFilter
+		state["chat_visible"] = w.isChatVisible()
+		state["chat_width"] = w.dp(float64(w.currentChatWidth()))
 		state["rename_visible"] = w.view(c).rename != nil
 		state["server_status"] = c.ServerPanelState()
 		if c.settings.visible {

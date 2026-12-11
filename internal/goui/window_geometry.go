@@ -35,7 +35,11 @@ func (w *EbitengineWindow) InitialWindowSize() image.Point {
 	w.refreshDisplayScale()
 	c := w.active()
 	cell := measureNativeCell(w.terminalFaces(c), w.dp(float64(w.cfg.Terminal.LineHeight)))
-	return windowGridSize(w.cfg, w.scale, cell, w.cfg.Startup.WindowColumns, w.cfg.Startup.WindowRows)
+	size := windowGridSize(w.cfg, w.scale, cell, w.cfg.Startup.WindowColumns, w.cfg.Startup.WindowRows)
+	if w.isChatVisible() {
+		size.X += int(math.Ceil(float64(w.currentChatWidth())))
+	}
+	return size
 }
 
 func (w *EbitengineWindow) refreshDisplayScale() {
