@@ -127,6 +127,9 @@ const (
 	hitFileUp
 	hitPreviewBack
 	hitContextMenuAction
+	hitChatTUIAction
+	hitChatDebugTUI
+	hitManagedAgent
 )
 
 type automationHit struct {

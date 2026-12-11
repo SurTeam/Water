@@ -268,6 +268,7 @@ func (w *EbitengineWindow) startNewChatSession(c *WorkspaceClient) {
 	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, true)
 	w.chatMu.Unlock()
 	if sess != nil {
+		sess.setCWD(ctx.cwd)
 		sess.startNewSession()
 		w.chatFocused = true
 	}
@@ -348,20 +349,12 @@ func (w *EbitengineWindow) handleChatOption(c *WorkspaceClient, optKey string, a
 	case "model":
 		switch provider {
 		case "pi":
-			if len(snap.availableModels) > 0 {
-				for _, m := range snap.availableModels {
-					items = append(items, chatDropdownItem{
-						label:    m.name,
-						sub:      m.provider,
-						value:    m.provider + "|" + m.id,
-						selected: snap.model == m.id || snap.model == m.name,
-					})
+			for _, m := range piModels {
+				lbl := m
+				if lbl == "" {
+					lbl = c.tr("Default")
 				}
-			} else {
-				items = append(items, chatDropdownItem{
-					label: "Cycle model (RPC)",
-					value: "__cycle__",
-				})
+				items = append(items, chatDropdownItem{label: lbl, value: m, selected: snap.opts.model == m})
 			}
 		case "claude":
 			for _, m := range claudeModels {
@@ -453,12 +446,29 @@ func (w *EbitengineWindow) handleChatMenuItemClick(c *WorkspaceClient, idxStr st
 		return
 	}
 	if menu.kind == "resume" && item.session != nil {
+		sess.setCWD(ctx.cwd)
 		go sess.resumeSession(*item.session)
 		w.chatFocused = true
 		w.chatScroll = 1 << 29
 		return
 	}
 	sess.setOptionValue(menu.kind, item.value)
+}
+
+func (w *EbitengineWindow) handleChatTUIAction(c *WorkspaceClient, keySeq string) {
+	if c == nil || keySeq == "" {
+		return
+	}
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
+		return
+	}
+	w.chatMu.Lock()
+	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	w.chatMu.Unlock()
+	if sess != nil {
+		sess.respondToWaitingPrompt(keySeq)
+	}
 }
 
 func (w *EbitengineWindow) toggleChatTool(c *WorkspaceClient, idxStr string) {
@@ -610,27 +620,35 @@ func buildProviderOptionChips(provider string, snap protocolSnapshot) []chatOpti
 
 	switch provider {
 	case "pi":
-		modelLbl := snap.model
+		modelLbl := opts.model
+		if modelLbl == "" {
+			modelLbl = snap.model
+		}
 		if modelLbl == "" {
 			modelLbl = "model"
 		}
-		thinkLbl := snap.thinking
+		thinkLbl := opts.thinking
+		if thinkLbl == "" {
+			thinkLbl = snap.thinking
+		}
 		if thinkLbl == "" {
 			thinkLbl = "think"
 		}
 		return []chatOptionChip{
-			{key: "model", label: shortModel(modelLbl) + " ▾", active: snap.model != ""},
-			{key: "thinking", label: thinkLbl + " ▾", active: snap.thinking != "" && snap.thinking != "off"},
-			{key: "compact", label: "compact", active: false},
+			{key: "model", label: shortModel(modelLbl) + " ▾", active: opts.model != "" || snap.model != ""},
+			{key: "thinking", label: thinkLbl + " ▾", active: (opts.thinking != "" || snap.thinking != "") && thinkLbl != "off"},
 		}
 	case "claude":
 		modelLbl := opts.model
 		if modelLbl == "" {
 			modelLbl = snap.model
 		}
-		effortLbl := "effort"
-		if opts.thinking != "" {
-			effortLbl = opts.thinking
+		effortLbl := opts.thinking
+		if effortLbl == "" {
+			effortLbl = snap.thinking
+		}
+		if effortLbl == "" {
+			effortLbl = "effort"
 		}
 		permLbl := opts.permissionMode
 		if permLbl == "" {
@@ -643,17 +661,23 @@ func buildProviderOptionChips(provider string, snap protocolSnapshot) []chatOpti
 		}
 		return []chatOptionChip{
 			{key: "model", label: shortModel(modelLbl) + " ▾", active: opts.model != "" || snap.model != ""},
-			{key: "thinking", label: effortLbl + " ▾", active: opts.thinking != ""},
+			{key: "thinking", label: effortLbl + " ▾", active: opts.thinking != "" || snap.thinking != ""},
 			{key: "permission", label: permLbl + " ▾", active: opts.permissionMode != "" && opts.permissionMode != "default"},
 		}
 	case "codex":
 		modelLbl := opts.model
 		if modelLbl == "" {
+			modelLbl = snap.model
+		}
+		if modelLbl == "" {
 			modelLbl = "model"
 		}
-		reasonLbl := "effort"
-		if opts.thinking != "" {
-			reasonLbl = opts.thinking
+		reasonLbl := opts.thinking
+		if reasonLbl == "" {
+			reasonLbl = snap.thinking
+		}
+		if reasonLbl == "" {
+			reasonLbl = "effort"
 		}
 		sbLbl := opts.sandbox
 		switch sbLbl {
@@ -663,8 +687,8 @@ func buildProviderOptionChips(provider string, snap protocolSnapshot) []chatOpti
 			sbLbl = "full"
 		}
 		return []chatOptionChip{
-			{key: "model", label: shortModel(modelLbl) + " ▾", active: opts.model != ""},
-			{key: "thinking", label: reasonLbl + " ▾", active: opts.thinking != ""},
+			{key: "model", label: shortModel(modelLbl) + " ▾", active: opts.model != "" || snap.model != ""},
+			{key: "thinking", label: reasonLbl + " ▾", active: opts.thinking != "" || snap.thinking != ""},
 			{key: "sandbox", label: sbLbl + " ▾", active: opts.sandbox != "" && opts.sandbox != "workspace-write"},
 		}
 	default:
@@ -773,7 +797,7 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 		}
 	}
 
-	// Agent sub-toolbar: [Provider ▾]   [+ New] [Resume ▾]
+	// Agent sub-toolbar: [Provider ▾]   [>_] [+ New] [Resume ▾]
 	subH := w.dp(30)
 	subBar := image.Rect(body.Min.X, body.Min.Y, body.Max.X, body.Min.Y+subH)
 	nativeRect(dst, image.Rect(subBar.Min.X, subBar.Max.Y-1, subBar.Max.X, subBar.Max.Y), borderClr)
@@ -807,15 +831,57 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 	w.centeredLabel(dst, c, newBtn, newLabel, 10, muted, false)
 	w.hit(c, newBtn, hitChatNewSession, uuid.Nil, "new-session")
 
+	// Live PTY TUI debug toggle button (>_).
+	debugW := w.dp(24)
+	debugBtn := image.Rect(newBtn.Min.X-w.dp(4)-debugW, subBtnY, newBtn.Min.X-w.dp(4), subBtnY+subBtnH)
+	if w.chatDebugTUI {
+		w.round(dst, debugBtn, w.dp(5), mixColor(panelBg, accent, .20))
+	} else if w.mouse.In(debugBtn) {
+		w.round(dst, debugBtn, w.dp(5), surfaceBg)
+	}
+	debugClr := muted
+	if w.chatDebugTUI {
+		debugClr = accent
+	}
+	w.centeredLabel(dst, c, debugBtn, ">_", 9.5, debugClr, w.chatDebugTUI)
+	w.hit(c, debugBtn, hitChatDebugTUI, uuid.Nil, "debug-tui")
+
 	// Composer area pinned at the bottom.
 	pad := w.dp(12)
 	composerH := w.dp(96)
 	composerOuter := image.Rect(r.Min.X+pad, r.Max.Y-pad-composerH, r.Max.X-pad, r.Max.Y-pad)
 	w.chatInputRect = composerOuter
 
-	// Optional error or status banner right above composer.
+	// Optional waiting-user interactive TUI prompt banner (trust / approval / choice) or error/status banner.
 	listBottom := composerOuter.Min.Y - w.dp(8)
-	if snap.lastError != "" {
+	if snap.waitingPrompt != nil {
+		wp := snap.waitingPrompt
+		bannerH := w.dp(54)
+		banner := image.Rect(r.Min.X+pad, listBottom-bannerH, r.Max.X-pad, listBottom)
+		w.round(dst, banner, w.dp(8), mixColor(panelBg, amberClr, .45))
+		w.round(dst, banner.Inset(1), w.dp(7), mixColor(panelBg, amberClr, .12))
+		w.sidebarLabel(dst, c, image.Rect(banner.Min.X+w.dp(10), banner.Min.Y+w.dp(5), banner.Max.X-w.dp(10), banner.Min.Y+w.dp(22)), wp.summary, 10.5, amberClr, true, "left")
+		bx := banner.Min.X + w.dp(10)
+		by := banner.Min.Y + w.dp(25)
+		bh := w.dp(22)
+		for _, ch := range wp.choices {
+			bw := w.measureUIText(cfg.UI.UIFontFamily, 10, true, ch.label) + w.dp(14)
+			if bx+bw > banner.Max.X-w.dp(8) {
+				break
+			}
+			br := image.Rect(bx, by, bx+bw, by+bh)
+			bBg := mixColor(panelBg, fg, .08)
+			if w.mouse.In(br) {
+				bBg = mixColor(panelBg, amberClr, .26)
+			}
+			w.round(dst, br, w.dp(5), mixColor(panelBg, amberClr, .35))
+			w.round(dst, br.Inset(1), w.dp(4), bBg)
+			w.centeredLabel(dst, c, br, ch.label, 10, fg, false)
+			w.hit(c, br, hitChatTUIAction, uuid.Nil, ch.key)
+			bx = br.Max.X + w.dp(6)
+		}
+		listBottom = banner.Min.Y - w.dp(6)
+	} else if snap.lastError != "" {
 		errH := w.dp(26)
 		errRect := image.Rect(r.Min.X+pad, listBottom-errH, r.Max.X-pad, listBottom)
 		w.round(dst, errRect, w.dp(6), mixColor(panelBg, errClr, .16))
@@ -838,7 +904,55 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 		if dst != nil {
 			listImg = dst.SubImage(listRect.Intersect(dst.Bounds())).(*ebiten.Image)
 		}
-		if len(snap.messages) == 0 && !snap.running {
+		if w.chatDebugTUI {
+			// Live interactive PTY TUI debug view connected directly to the running managed TUI.
+			termBg := configColor(cfg.Theme.TerminalBackground, 0x121214)
+			nativeRect(listImg, listRect, termBg)
+			var lines []string
+			var debugHeader string
+			if sess != nil {
+				lines, debugHeader = sess.tuiDebugLines()
+			}
+			var monoFace text.Face
+			lineH := w.dp(13)
+			if w.fonts != nil {
+				fam := cfg.Terminal.FontFamily
+				if fam == "" {
+					fam = cfg.UI.UIFontFamily
+				}
+				monoFace = w.fonts.face(fam, float64(w.dp(9.5)), true, false, false)
+				lineH = max(w.dp(12), int(monoFace.Metrics().HAscent+monoFace.Metrics().HDescent)+w.dp(2))
+			}
+			ly := listRect.Min.Y + w.dp(4)
+			if debugHeader != "" {
+				hdrBar := image.Rect(listRect.Min.X+w.dp(6), ly, listRect.Max.X-w.dp(6), ly+w.dp(16))
+				w.sidebarLabel(listImg, c, hdrBar, debugHeader, 9.5, muted, false, "left")
+				ly = hdrBar.Max.Y + w.dp(4)
+				nativeRect(listImg, image.Rect(listRect.Min.X, ly-w.dp(2), listRect.Max.X, ly-w.dp(1)), borderClr)
+			}
+			if len(lines) == 0 {
+				msg := "TUI PTY is idle (click + New or Resume)"
+				if sess != nil && sess.isActive() {
+					msg = "Starting TUI PTY…"
+				}
+				w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, ly, listRect.Max.X-pad, listRect.Max.Y), msg, 10.5, subtle, false)
+			} else if monoFace != nil && listImg != nil {
+				termFg := configColor(cfg.Theme.TerminalForeground, 0xe4e4e7)
+				for _, ln := range lines {
+					if ly > listRect.Max.Y {
+						break
+					}
+					if ln != "" {
+						op := &text.DrawOptions{}
+						op.GeoM.Translate(float64(listRect.Min.X+w.dp(8)), float64(ly))
+						op.ColorScale.ScaleWithColor(termFg)
+						text.Draw(listImg, ln, monoFace, op)
+					}
+					ly += lineH
+				}
+			}
+			w.hit(c, listRect, hitChatField, uuid.Nil, "chat-debug-pty")
+		} else if len(snap.messages) == 0 && !snap.running {
 			provName := chatProviderDisplayName(activeProvider)
 			dirLabel := ctx.cwdName
 			if dirLabel == "" {

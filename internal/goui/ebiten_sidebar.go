@@ -210,10 +210,12 @@ type sidebarWorkspaceItem struct {
 }
 
 type sidebarAgentItem struct {
-	host    nativeHost
-	agent   nativeAgent
-	focused bool
-	offline bool
+	host       nativeHost
+	agent      nativeAgent
+	focused    bool
+	offline    bool
+	managedWS  uuid.UUID // non-nil when backed by a Water-managed TUI session
+	managedSub string
 }
 
 func workspaceMonogram(title string) string {
@@ -438,6 +440,86 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		}
 	}
 
+	// Also include active Water-managed TUI sessions as running Agents in the sidebar.
+	if !split {
+		w.chatMu.Lock()
+		type managedSnap struct {
+			wsID     uuid.UUID
+			provider string
+			snap     protocolSnapshot
+		}
+		var managed []managedSnap
+		for wsID, sess := range w.chatSessions {
+			if sess != nil && sess.isActive() {
+				managed = append(managed, managedSnap{wsID: wsID, provider: sess.provider, snap: sess.snapshot()})
+			}
+		}
+		w.chatMu.Unlock()
+		for _, ms := range managed {
+			var host nativeHost
+			var wsTitle string
+			matchedHost := false
+			for _, h := range visibleHosts {
+				for _, ws := range h.state.Workspaces {
+					if ws.ID == ms.wsID {
+						host = h
+						wsTitle = ws.Title
+						matchedHost = true
+						break
+					}
+				}
+				if matchedHost {
+					break
+				}
+			}
+			if !matchedHost {
+				continue
+			}
+			label := chatProviderDisplayName(ms.provider)
+			if ms.snap.model != "" {
+				m := ms.snap.model
+				if idx := strings.LastIndex(m, "/"); idx >= 0 && idx+1 < len(m) {
+					m = m[idx+1:]
+				}
+				label += " · " + m
+			}
+			status := "Idle"
+			switch ms.snap.phase {
+			case tuiPhaseWaitingUser:
+				status = "Paused"
+			case tuiPhaseRunning, tuiPhaseSubmitting:
+				status = "Running"
+			case tuiPhaseBooting, tuiPhaseReady:
+				status = "Idle"
+			case tuiPhaseExited:
+				status = "Offline"
+			}
+			focused := w.isChatVisible() && w.currentRightPanelTab() == "agent" && host.state.ActiveWorkspace != nil && *host.state.ActiveWorkspace == ms.wsID
+			item := sidebarAgentItem{
+				host: host,
+				agent: nativeAgent{
+					kind:          ms.provider,
+					label:         label,
+					workspace:     ms.wsID,
+					workspaceName: wsTitle,
+					status:        status,
+					running:       status == "Running" || status == "Paused",
+				},
+				focused:    focused,
+				managedWS:  ms.wsID,
+				managedSub: wsTitle,
+			}
+			switch status {
+			case "Paused", "Error":
+				needsYou = append(needsYou, item)
+			case "Running":
+				working = append(working, item)
+			default:
+				otherAgents = append(otherAgents, item)
+			}
+		}
+	}
+
 	// Calculate scroll content height.
 	const maxFoldedWorkspaces = 6
 	const maxFoldedNeedsYou = 4
@@ -612,7 +694,11 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 				w.round(content, row, w.dp(7), rowBg)
 			}
 			w.drawGroupedAgentRow(c, content, row, it, groupKind, inAllMode, bg, fg, muted, subtle, accent)
-			w.hit(c, row, hitAgent, it.agent.pane, it.host.entry.ID.String()+":"+it.agent.tab.String())
+			if it.managedWS != uuid.Nil {
+				w.hit(c, row, hitManagedAgent, it.managedWS, it.host.entry.ID.String())
+			} else {
+				w.hit(c, row, hitAgent, it.agent.pane, it.host.entry.ID.String()+":"+it.agent.tab.String())
+			}
 			y += agentRowH + agentRowGap
 		}
 	}

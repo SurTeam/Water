@@ -9,12 +9,12 @@
 Go 桌面左侧栏顶部提供 `All` / `Local` / 远端主机切换胶囊（`All` 汇总全部连接并以颜色圆点与主机标签区分归属）；下方以 2 列圆角卡片网格展示 workspaces（超出 6 个折叠为 `N more`，保留双击重命名与拖拽排序），并在默认 `workspace` 模式下按 `Needs you`（`Paused`/`Error`）、`Working`（`Running`）与其余 Agent 分组展示（同时兼容 `split` 底部 Agent 架模式）。
 
 右侧栏可由顶栏按钮或面板内 `×` 开关，左边缘支持拖拽调宽，顶部提供 `Agent` / `Files` / `Preview` 三个分类标签：
-- **Agent**：提供 Provider 下拉、`+ New` 新建会话与按需触发的 `Resume ▾` 历史会话恢复（不后台轮询）；在显式新建或恢复前输入框禁用；支持 Markdown 渲染、可点击展开/折叠的工具调用详情卡、可滚动且拦截滚轮穿透的下拉选项菜单，并与终端共用统一的焦点与光标形状/闪烁设置（聚焦右侧消息区时终端失焦）。
+- **Agent**：Claude Code、Pi 与 Codex 统一由 Water 托管 PTY（`gopty` + `govt`）运行各自交互式 TUI，并按精确会话路径监听结构化对话记录。顶部子栏提供 Provider 下拉、`>_` 实时 PTY 调试视图开关（透传按键并保留退出画面与命令状态）、`+ New` 新建会话与按需触发的 `Resume ▾` 历史会话恢复；显式新建或恢复前输入框禁用。状态机基于底部屏幕区域识别就绪提示符、实时模型/思考强度、以及信任目录/权限审批/提问等交互弹窗（绝不静默代点同意，而是呈现可点击操作条并按实际光标位置发送方向键 + 回车）；已激活的托管会话同时纳入左侧栏 Agent 分组列表。支持 Markdown 渲染、可点击展开/折叠的工具调用详情卡、可滚动且拦截滚轮穿透的下拉选项菜单，并与终端共用统一的焦点与光标形状/闪烁设置（聚焦右侧消息区时终端失焦）。
 - **Files / Preview**：在终端窗格右键菜单中通过服务端 `pane.cwd`（与 `pane.split` 共用实时目录解析）将当前目录设为工作区默认文件夹并自动以目录名重命名 workspace；新建 Tab 继承该工作区默认目录，Split Pane 仍沿用当前 pane 目录。`Files` 固定以工作区默认目录为根（不得上越根目录；未设置时展示引导），点击文件在 `Preview` 中渲染 Markdown 或带行号文本预览。
 
 导航操作必须路由到所属 connection；多窗口各自保留选择。Agent 使用前台进程和可用 OSC 信息呈现状态，不能把进程存活猜成任务正在工作，不能把 Paused 猜成正在等待审批。Web/TUI 使用同一模型边界，但各自具有明确的布局与设置限制。
 
-当前入口：`internal/goui/ebiten_layout.go`、`ebiten_sidebar.go`、`ebiten_chat.go`、`right_panel_files.go`、`chat_markdown.go`、`ebiten_window.go`；Web/TUI 分别见 [Web](browser-access.md)、[TUI](terminal-ui.md)。
+当前入口：`internal/goui/ebiten_layout.go`、`ebiten_sidebar.go`、`ebiten_chat.go`、`agent_protocol.go`、`agent_sessions.go`、`tui_state_machine.go`、`right_panel_files.go`、`chat_markdown.go`、`ebiten_window.go`；Web/TUI 分别见 [Web](browser-access.md)、[TUI](terminal-ui.md)。
 
 ## 视觉与弹窗规则
 

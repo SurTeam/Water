@@ -54,7 +54,7 @@ func encodeDashPath(cwd string) string {
 	var sb strings.Builder
 	for _, r := range cleaned {
 		switch r {
-		case '/', '\\', ':', ' ', '.':
+		case '/', '\\', ':', ' ', '.', '_':
 			sb.WriteByte('-')
 		default:
 			sb.WriteRune(r)
@@ -423,6 +423,55 @@ func loadSessionHistoryMessages(provider, path string) ([]chatMessage, string) {
 	return parseHistoryReader(provider, bufio.NewReaderSize(f, 64*1024))
 }
 
+func buildNewSessionPath(provider, cwd, sessionID, homeDir string) string {
+	if strings.TrimSpace(cwd) == "" || sessionID == "" {
+		return ""
+	}
+	if homeDir == "" {
+		var err error
+		homeDir, err = os.UserHomeDir()
+		if err != nil || homeDir == "" {
+			return ""
+		}
+	}
+	switch provider {
+	case "claude":
+		encoded := encodeDashPath(cwd)
+		if encoded == "" {
+			return ""
+		}
+		dir := findSubdirCaseInsensitive(filepath.Join(homeDir, ".claude", "projects"), encoded)
+		if dir == "" {
+			dir = filepath.Join(homeDir, ".claude", "projects", encoded)
+		}
+		return filepath.Join(dir, sessionID+".jsonl")
+	case "pi":
+		cleaned := strings.TrimPrefix(filepath.Clean(strings.TrimSpace(cwd)), string(filepath.Separator))
+		if cleaned == "" || cleaned == "." {
+			return ""
+		}
+		encoded := "--" + strings.ReplaceAll(strings.ReplaceAll(cleaned, "/", "-"), "\\", "-") + "--"
+		dir := findSubdirCaseInsensitive(filepath.Join(homeDir, ".pi", "agent", "sessions"), encoded)
+		if dir == "" {
+			dir = filepath.Join(homeDir, ".pi", "agent", "sessions", encoded)
+		}
+		ts := time.Now().UTC().Format("2006-01-02T15-04-05.000Z")
+		return filepath.Join(dir, ts+"_"+sessionID+".jsonl")
+	default:
+		return ""
+	}
+}
+
+func findNewCodexSessionAfter(cwd, homeDir string, since time.Time) (id, path string) {
+	items := listCWDProtocolSessions("codex", cwd, homeDir)
+	for _, it := range items {
+		if !it.modTime.Before(since.Add(-2 * time.Second)) {
+			return it.id, it.path
+		}
+	}
+	return "", ""
+}
+
 func parseHistoryReader(provider string, r *bufio.Reader) ([]chatMessage, string) {
 	var msgs []chatMessage
 	var model string
@@ -439,6 +488,25 @@ func parseHistoryReader(provider string, r *bufio.Reader) ([]chatMessage, string
 		m := &msgs[toolGroupIdx]
 		m.tools = append(m.tools, chatToolCall{id: id, name: name, summary: summary, done: true})
 		m.text = summarizeToolEntries(m.tools)
+	}
+	finishTool := func(id, output string, isError bool) {
+		output = truncateToolOutput(output, 600)
+		for mi := len(msgs) - 1; mi >= 0; mi-- {
+			if msgs[mi].role != "tool" {
+				continue
+			}
+			for ti := len(msgs[mi].tools) - 1; ti >= 0; ti-- {
+				tc := &msgs[mi].tools[ti]
+				if (id != "" && tc.id == id) || (id == "" && tc.output == "") {
+					tc.done = true
+					tc.isError = isError
+					if output != "" {
+						tc.output = output
+					}
+					return
+				}
+			}
+		}
 	}
 	addMsg := func(role, textVal string, ts time.Time) {
 		textVal = strings.TrimSpace(textVal)
@@ -481,7 +549,28 @@ func parseHistoryReader(provider string, r *bufio.Reader) ([]chatMessage, string
 							model = msg.Model
 						}
 						if rec.Type == "user" {
-							if txt := cleanSessionPrompt(extractJSONText(msg.Content)); txt != "" {
+							var blocks []struct {
+								Type      string          `json:"type"`
+								ToolUseID string          `json:"tool_use_id"`
+								Text      string          `json:"text"`
+								Content   json.RawMessage `json:"content"`
+								IsError   bool            `json:"is_error"`
+							}
+							if json.Unmarshal(msg.Content, &blocks) == nil {
+								var userTexts []string
+								for _, b := range blocks {
+									if b.Type == "tool_result" {
+										finishTool(b.ToolUseID, extractToolResultText(b.Content), b.IsError)
+									} else if b.Type == "text" {
+										if txt := cleanSessionPrompt(b.Text); txt != "" {
+											userTexts = append(userTexts, txt)
+										}
+									}
+								}
+								if len(userTexts) > 0 {
+									addMsg("user", strings.Join(userTexts, "\n"), ts.Local())
+								}
+							} else if txt := cleanSessionPrompt(extractJSONText(msg.Content)); txt != "" {
 								addMsg("user", txt, ts.Local())
 							}
 						} else if rec.Type == "assistant" {
@@ -517,15 +606,20 @@ func parseHistoryReader(provider string, r *bufio.Reader) ([]chatMessage, string
 					} else if rec.Type == "message" {
 						ts, _ := time.Parse(time.RFC3339Nano, rec.Timestamp)
 						var msg struct {
-							Role    string          `json:"role"`
-							Content json.RawMessage `json:"content"`
+							Role       string          `json:"role"`
+							ToolCallID string          `json:"toolCallId"`
+							IsError    bool            `json:"isError"`
+							Content    json.RawMessage `json:"content"`
 						}
 						if json.Unmarshal(rec.Message, &msg) == nil {
-							if msg.Role == "user" {
+							switch msg.Role {
+							case "user":
 								if txt := cleanSessionPrompt(extractJSONText(msg.Content)); txt != "" {
 									addMsg("user", txt, ts.Local())
 								}
-							} else if msg.Role == "assistant" {
+							case "toolResult":
+								finishTool(msg.ToolCallID, extractToolResultText(msg.Content), msg.IsError)
+							case "assistant":
 								var blocks []struct {
 									Type      string          `json:"type"`
 									ID        string          `json:"id"`
@@ -555,15 +649,21 @@ func parseHistoryReader(provider string, r *bufio.Reader) ([]chatMessage, string
 				if json.Unmarshal(line, &rec) == nil && rec.Type == "response_item" {
 					ts, _ := time.Parse(time.RFC3339Nano, rec.Timestamp)
 					var p struct {
-						Type    string          `json:"type"`
-						Role    string          `json:"role"`
-						Name    string          `json:"name"`
-						Content json.RawMessage `json:"content"`
+						Type      string          `json:"type"`
+						Role      string          `json:"role"`
+						CallID    string          `json:"call_id"`
+						Name      string          `json:"name"`
+						Arguments string          `json:"arguments"`
+						Output    string          `json:"output"`
+						Content   json.RawMessage `json:"content"`
 					}
 					if json.Unmarshal(rec.Payload, &p) == nil {
-						if p.Type == "function_call" || p.Type == "custom_tool_call" {
-							addTool("", p.Name, "")
-						} else if p.Type == "message" {
+						switch p.Type {
+						case "function_call", "custom_tool_call":
+							addTool(p.CallID, p.Name, summarizeToolArgs(json.RawMessage(p.Arguments)))
+						case "function_call_output", "custom_tool_call_output":
+							finishTool(p.CallID, p.Output, false)
+						case "message":
 							if p.Role == "user" {
 								if txt := cleanSessionPrompt(extractJSONText(p.Content)); txt != "" {
 									addMsg("user", txt, ts.Local())

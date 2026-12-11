@@ -536,6 +536,21 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 		w.rightPanelTab = "files"
 	case hitContextMenuAction:
 		w.handleContextMenuAction(c, h.Label)
+	case hitChatTUIAction:
+		w.handleChatTUIAction(c, h.Label)
+	case hitChatDebugTUI:
+		w.chatDebugTUI = !w.chatDebugTUI
+		w.chatMenu = nil
+	case hitManagedAgent:
+		connID := nativeUUID(h.Label)
+		if view := w.connectionView(connID); view != nil {
+			w.multi.ActivateConnection(connID)
+			_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": h.ID})
+		}
+		w.ensureChatInit()
+		w.chatVisible = true
+		w.rightPanelTab = "agent"
+		w.chatMenu = nil
 	}
 }
 func (w *EbitengineWindow) toggleMaximize() {
@@ -1158,6 +1173,19 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 		return true
 	}
 	if !c.settings.visible && w.isChatVisible() && w.chatFocused && w.chatSessionActive(c) {
+		if w.chatDebugTUI {
+			// Forward keystrokes directly to the live managed TUI PTY for debugging.
+			ctx := w.chatContextFor(c)
+			w.chatMu.Lock()
+			sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+			w.chatMu.Unlock()
+			if sess != nil {
+				if data := debugTUIKeyBytes(spec); len(data) > 0 {
+					_ = sess.writeRawToTUI(data)
+					return true
+				}
+			}
+		}
 		if strings.EqualFold(spec, "escape") {
 			w.chatFocused = false
 			return true

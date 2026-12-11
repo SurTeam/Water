@@ -3,8 +3,11 @@ package goui
 import (
 	"image"
 	"image/color"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/gomodel"
@@ -330,152 +333,143 @@ func TestRightChatPanelToggleSendAndMirror(t *testing.T) {
 	}
 }
 
-func TestNativeProtocolParsersClaudePiCodex(t *testing.T) {
-	// 1. Pi RPC protocol stream with tool args/results and thinkingLevel.
-	piSess := newProtocolSession("pi", "/tmp", nil)
-	piSess.running = true
-	for _, line := range []string{
-		`{"id":"init-state","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-s1","thinkingLevel":"high","model":{"id":"gemini-4-neon"}}}`,
-		`{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"main.go"}}`,
-		`{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","result":{"content":[{"type":"text","text":"package main"}]},"isError":false}`,
-		`{"type":"tool_execution_start","toolCallId":"t2","toolName":"bash","args":{"command":"go test ./..."}}`,
-		`{"type":"tool_execution_end","toolCallId":"t2","toolName":"bash","result":"ok","isError":false}`,
-		`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}`,
-		`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"from Pi!"}}`,
-		`{"type":"agent_settled"}`,
-	} {
-		piSess.handlePiRPCLineLocked([]byte(line))
-	}
-	snap := piSess.snapshot()
-	if snap.model != "gemini-4-neon" || snap.thinking != "high" || snap.sessionID != "pi-s1" || snap.lastError != "" || snap.running {
-		t.Fatalf("pi state mismatch: %+v", snap)
-	}
-	if len(snap.messages) != 2 || snap.messages[0].role != "tool" || len(snap.messages[0].tools) != 2 ||
-		snap.messages[0].tools[0].summary != "main.go" || snap.messages[0].tools[0].output != "package main" ||
-		snap.messages[0].tools[1].summary != "go test ./..." || !snap.messages[0].tools[1].done ||
-		snap.messages[1].text != "Hello from Pi!" {
-		t.Fatalf("unexpected pi messages: %#v", snap.messages)
-	}
-	// Expand & collapse tool call row.
-	piSess.toggleToolExpanded(0)
-	if !piSess.snapshot().messages[0].expanded {
-		t.Fatal("expected tool row expanded after toggle")
-	}
-	piSess.toggleToolExpanded(0)
-	if piSess.snapshot().messages[0].expanded {
-		t.Fatal("expected tool row collapsed after second toggle")
-	}
+func TestUnifiedTUISessionArgsAndTranscriptResults(t *testing.T) {
+	tmp := t.TempDir()
 
-	// 2. Claude Code stream-json protocol with tool_use + tool_result.
-	claudeSess := newProtocolSession("claude", "/tmp", nil)
-	claudeSess.running = true
-	for _, line := range []string{
-		`{"type":"system","subtype":"init","session_id":"cl-1","model":"claude-opus-4-5"}`,
-		`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Checking "}}}`,
-		`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"now."}}}`,
-		`{"type":"assistant","message":{"model":"claude-opus-4-5","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"git status"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"On branch main","is_error":false}]}}`,
-		`{"type":"assistant","message":{"model":"claude-opus-4-5","content":[{"type":"text","text":"All green!"}]}}`,
-		`{"type":"result","subtype":"success","session_id":"cl-1","is_error":false}`,
-	} {
-		claudeSess.handleClaudeStreamLineLocked([]byte(line))
-	}
-	snap = claudeSess.snapshot()
-	if snap.model != "claude-opus-4-5" || snap.sessionID != "cl-1" || snap.lastError != "" || snap.running {
-		t.Fatalf("claude state mismatch: %+v", snap)
-	}
-	if len(snap.messages) != 3 || snap.messages[0].text != "Checking now." || snap.messages[1].role != "tool" ||
-		len(snap.messages[1].tools) != 1 || snap.messages[1].tools[0].summary != "git status" || snap.messages[1].tools[0].output != "On branch main" ||
-		snap.messages[2].text != "All green!" {
-		t.Fatalf("unexpected claude messages: %#v", snap.messages)
-	}
-
-	// 3. Codex exec --json protocol with command output.
-	codexSess := newProtocolSession("codex", "/tmp", nil)
-	codexSess.running = true
-	for _, line := range []string{
-		`{"type":"thread.started","thread_id":"cx-99"}`,
-		`{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls -la"}}`,
-		`{"type":"item.completed","item":{"id":"c1","type":"command_execution","aggregated_output":"README.md","exit_code":0}}`,
-		`{"type":"item.completed","item":{"type":"agent_message","text":"Patched 1 file."}}`,
-		`{"type":"turn.completed"}`,
-	} {
-		codexSess.handleCodexExecLineLocked([]byte(line))
-	}
-	snap = codexSess.snapshot()
-	if snap.sessionID != "cx-99" || snap.lastError != "" || snap.running {
-		t.Fatalf("codex state mismatch: %+v", snap)
-	}
-	if len(snap.messages) != 2 || snap.messages[0].role != "tool" || len(snap.messages[0].tools) != 1 ||
-		snap.messages[0].tools[0].summary != "ls -la" || snap.messages[0].tools[0].output != "README.md" ||
-		snap.messages[1].text != "Patched 1 file." {
-		t.Fatalf("unexpected codex messages: %#v", snap.messages)
-	}
-
-	// 4. Trailing newlines & whitespace-only deltas before tool calls do not leave blank gaps.
-	trimSess := newProtocolSession("pi", "/tmp", nil)
-	trimSess.running = true
-	trimSess.appendAssistantDeltaLocked("\n\n")
-	trimSess.appendAssistantDeltaLocked("挑几个演示一下：\n\n\n")
-	trimSess.recordToolStartLocked("x1", "bash", "ls")
-	trimSess.appendAssistantDeltaLocked("\n\n再试几个：\n\n")
-	trimSess.recordToolStartLocked("x2", "ffgrep", "foo")
-	trimSess.closeToolGroupLocked()
-	snap = trimSess.snapshot()
-	if len(snap.messages) != 4 || snap.messages[0].text != "挑几个演示一下：" || snap.messages[1].role != "tool" || snap.messages[2].text != "再试几个：" || snap.messages[3].role != "tool" {
-		t.Fatalf("expected trimmed messages without blank gaps, got %#v", snap.messages)
-	}
-}
-
-func TestPerAgentNativeProtocolOptionsAndArgs(t *testing.T) {
-	// Claude unique options: model, effort, permission-mode, continue.
-	cl := newProtocolSession("claude", "/tmp", nil)
+	// 1. Claude TUI launch args (new --session-id vs existing --resume).
+	cl := newProtocolSession("claude", tmp, nil)
+	cl.sessionID = "11111111-1111-1111-1111-111111111111"
+	cl.sessionPath = filepath.Join(tmp, "missing.jsonl")
 	cl.applyOption("model")      // "" -> "sonnet"
 	cl.applyOption("thinking")   // "" -> "low"
 	cl.applyOption("permission") // "default" -> "plan"
-	cl.applyOption("resume")     // false -> true
 	clArgs := strings.Join(cl.buildLaunchArgsLocked(), " ")
-	for _, want := range []string{"--model sonnet", "--effort low", "--permission-mode plan", "--continue"} {
+	for _, want := range []string{"--session-id 11111111-1111-1111-1111-111111111111", "--model sonnet", "--effort low", "--permission-mode plan"} {
 		if !strings.Contains(clArgs, want) {
-			t.Fatalf("claude launch args missing %q: %s", want, clArgs)
+			t.Fatalf("claude TUI args missing %q: %s", want, clArgs)
 		}
 	}
-	clChips := buildProviderOptionChips("claude", cl.snapshot())
-	if len(clChips) != 3 || clChips[2].key != "permission" || !strings.HasPrefix(clChips[2].label, "plan") {
-		t.Fatalf("unexpected claude chips: %#v", clChips)
+	// When session file exists, switches cleanly to --resume.
+	existingFile := filepath.Join(tmp, "existing.jsonl")
+	_ = os.WriteFile(existingFile, []byte("{}\n"), 0o644)
+	cl.sessionPath = existingFile
+	if got := strings.Join(cl.buildLaunchArgsLocked(), " "); !strings.Contains(got, "--resume 11111111-1111-1111-1111-111111111111") {
+		t.Fatalf("expected --resume for existing claude session, got %s", got)
 	}
 
-	// Codex unique options: model, model_reasoning_effort, sandbox, resume --last.
-	cx := newProtocolSession("codex", "/tmp", nil)
+	// 2. Pi TUI launch args (--session, --model, --thinking).
+	pi := newProtocolSession("pi", tmp, nil)
+	pi.sessionPath = filepath.Join(tmp, "pi-s1.jsonl")
+	pi.opts.model = "claude-sonnet-4-5"
+	pi.opts.thinking = "high"
+	piArgs := strings.Join(pi.buildLaunchArgsLocked(), " ")
+	for _, want := range []string{"--session " + pi.sessionPath, "--model claude-sonnet-4-5", "--thinking high"} {
+		if !strings.Contains(piArgs, want) {
+			t.Fatalf("pi TUI args missing %q: %s", want, piArgs)
+		}
+	}
+
+	// 3. Codex TUI launch args (new vs resume <id>).
+	cx := newProtocolSession("codex", tmp, nil)
 	cx.applyOption("model")    // "" -> "gpt-5.3-codex"
 	cx.applyOption("thinking") // "" -> "low"
 	cx.applyOption("sandbox")  // "workspace-write" -> "read-only"
 	cxArgs := strings.Join(cx.buildLaunchArgsLocked(), " ")
 	for _, want := range []string{"-m gpt-5.3-codex", "model_reasoning_effort=low", "-s read-only"} {
 		if !strings.Contains(cxArgs, want) {
-			t.Fatalf("codex launch args missing %q: %s", want, cxArgs)
+			t.Fatalf("codex TUI args missing %q: %s", want, cxArgs)
 		}
 	}
-	cx.applyOption("resume")
-	cxResumeArgs := strings.Join(cx.buildLaunchArgsLocked(), " ")
-	if !strings.Contains(cxResumeArgs, "exec resume --last --json") {
-		t.Fatalf("codex resume args mismatch: %s", cxResumeArgs)
-	}
-	cxChips := buildProviderOptionChips("codex", cx.snapshot())
-	if len(cxChips) != 3 || cxChips[2].key != "sandbox" || !strings.HasPrefix(cxChips[2].label, "read-only") {
-		t.Fatalf("unexpected codex chips: %#v", cxChips)
+	cx.sessionID = "cx-thread-1"
+	if got := strings.Join(cx.buildLaunchArgsLocked(), " "); !strings.Contains(got, "resume cx-thread-1") {
+		t.Fatalf("expected codex resume <id>, got %s", got)
 	}
 
-	// Pi unique options: compact + live model/thinking + --session resume.
-	pi := newProtocolSession("pi", "/tmp", nil)
-	pi.sessionPath = "/tmp/s1.jsonl"
-	piArgs := strings.Join(pi.buildLaunchArgsLocked(), " ")
-	if !strings.Contains(piArgs, "--mode rpc --session /tmp/s1.jsonl") {
-		t.Fatalf("pi launch args mismatch: %s", piArgs)
+	// 4. Transcript parser captures tool args + results for Claude, Pi, and Codex.
+	claudeFile := filepath.Join(tmp, "cl.jsonl")
+	_ = os.WriteFile(claudeFile, []byte(strings.Join([]string{
+		`{"type":"user","timestamp":"2026-12-11T02:00:00Z","message":{"content":"Check git"}}`,
+		`{"type":"assistant","timestamp":"2026-12-11T02:00:02Z","message":{"model":"claude-opus-4-5","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"git status"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-11T02:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"On branch main","is_error":false}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-11T02:00:05Z","message":{"model":"claude-opus-4-5","content":[{"type":"text","text":"Clean tree."}]}}`,
+	}, "\n")+"\n"), 0o644)
+	msgs, model := loadSessionHistoryMessages("claude", claudeFile)
+	if model != "claude-opus-4-5" || len(msgs) != 3 || msgs[1].role != "tool" || len(msgs[1].tools) != 1 ||
+		msgs[1].tools[0].summary != "git status" || msgs[1].tools[0].output != "On branch main" || msgs[2].text != "Clean tree." {
+		t.Fatalf("unexpected claude history parse: model=%q msgs=%#v", model, msgs)
 	}
-	piChips := buildProviderOptionChips("pi", pi.snapshot())
-	if len(piChips) != 3 || piChips[2].key != "compact" {
-		t.Fatalf("unexpected pi chips: %#v", piChips)
+
+	// 5. Pending user message deduplication.
+	pending := []chatMessage{{role: "user", text: "Check git", timestamp: time.Now()}}
+	if rem := deduplicatePendingUser(pending, msgs); len(rem) != 0 {
+		t.Fatalf("expected pending user message deduplicated, got %#v", rem)
+	}
+}
+
+func TestTUIScreenStateMachineClassifier(t *testing.T) {
+	// Codex update prompt -> autoSkip.
+	st := classifyTUIScreen("codex", "1. Update now\n2. Skip\n3. Skip until next version\nenter continue · esc skip", 0, false)
+	if !st.autoSkip || st.ready || st.waiting != nil {
+		t.Fatalf("expected codex update autoSkip, got %+v", st)
+	}
+
+	// Folder trust dialog -> waiting kind=trust (never auto-approved).
+	st = classifyTUIScreen("claude", "Do you trust the contents of this project?\n> 1. Yes, I trust this folder\n2. No, exit\nenter to confirm", 0, false)
+	if st.waiting == nil || st.waiting.kind != "trust" || len(st.waiting.choices) != 2 || st.waiting.choices[0].key != "\r" {
+		t.Fatalf("expected trust waiting state with direct Enter, got %+v", st)
+	}
+	// Claude's Security guide defaults cursor to "❯ No, exit" above "Yes, I trust this folder".
+	st = classifyTUIScreen("claude", "Security guide\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel", 0, false)
+	if st.waiting == nil || st.waiting.kind != "trust" || st.waiting.choices[0].key != "\x1b[B\r" {
+		t.Fatalf("expected trust waiting state with Down+Enter, got %+v", st)
+	}
+
+	// Approval prompt with numbered choices -> waiting kind=approval.
+	st = classifyTUIScreen("claude", "Run bash command?\nDo you want to proceed?\n1. Allow once\n2. Allow always\n3. No", 0, false)
+	if st.waiting == nil || st.waiting.kind != "approval" || len(st.waiting.choices) != 3 {
+		t.Fatalf("expected approval waiting state with 3 choices, got %+v", st)
+	}
+
+	// Autocomplete menu ("tab Complete") must NOT be misclassified as waiting choice.
+	st = classifyTUIScreen("claude", "❯ /mod\n1. /model\n↑/↓ Navigate · enter Confirm · tab Complete", 0, false)
+	if st.waiting != nil {
+		t.Fatalf("autocomplete popup should not trigger waiting state: %+v", st)
+	}
+
+	// Busy via footer or OSC 9;4 progress.
+	st = classifyTUIScreen("claude", "Thinking...\nesc to interrupt", 0, false)
+	if !st.busy || st.ready {
+		t.Fatalf("expected busy state, got %+v", st)
+	}
+	st = classifyTUIScreen("pi", "working", 3, true)
+	if !st.busy {
+		t.Fatalf("expected busy via OSC 9;4, got %+v", st)
+	}
+
+	// Ready prompts + live model/effort extraction from boot screens.
+	st = classifyTUIScreen("claude", "Claude Code v2.1\n○ low · /effort\n────────\n❯\n────────\nQwen3.8 27B Uncensored · zhemin-gpu | CTX 0/262k 0%", 0, false)
+	if !st.ready || st.busy || st.waiting != nil || st.detectedModel != "Qwen3.8 27B Uncensored" || st.detectedThinking != "low" {
+		t.Fatalf("expected claude ready with model/effort, got %+v", st)
+	}
+	st = classifyTUIScreen("codex", "OpenAI Codex\nmodel: gpt-5.3-codex high\n› Ask Codex anything", 0, false)
+	if !st.ready || st.busy || st.waiting != nil || st.detectedModel != "gpt-5.3-codex" || st.detectedThinking != "high" {
+		t.Fatalf("expected codex ready with model/effort, got %+v", st)
+	}
+	st = classifyTUIScreen("pi", "❯\nzhemin-gpu/Qwen3.8-27B-Uncensored (medium) · ░░░ 0%/256k", 0, false)
+	if !st.ready || st.detectedModel != "zhemin-gpu/Qwen3.8-27B-Uncensored" || st.detectedThinking != "medium" {
+		t.Fatalf("expected pi ready with model/effort, got %+v", st)
+	}
+
+	// Claude path encoding replaces underscores with dashes.
+	if got := encodeDashPath("/Users/clearain/tmp/computer_use"); got != "-Users-clearain-tmp-computer-use" {
+		t.Fatalf("encodeDashPath underscore mismatch: got %q", got)
+	}
+
+	// Pi chips do not contain removed compact button.
+	for _, ch := range buildProviderOptionChips("pi", protocolSnapshot{}) {
+		if ch.key == "compact" {
+			t.Fatal("compact chip should be removed")
+		}
 	}
 }
 

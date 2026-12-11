@@ -166,6 +166,7 @@ type EbitengineWindow struct {
 	chatProvider              string
 	chatSessions              map[uuid.UUID]*protocolSession
 	rightPanelTab             string
+	chatDebugTUI              bool
 	chatMenu                  *chatDropdownMenu
 	contextMenu               *paneContextMenu
 	rightFiles                *rightFilesState

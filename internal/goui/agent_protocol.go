@@ -1,17 +1,18 @@
 package goui
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/SurTeam/Water/internal/gopty"
+	"github.com/SurTeam/Water/internal/govt"
+	"github.com/google/uuid"
 )
 
 var chatProtocolProviders = []string{"claude", "pi", "codex"}
@@ -21,9 +22,10 @@ var (
 	claudeEfforts         = []string{"", "low", "medium", "high"}
 	claudePermissionModes = []string{"default", "plan", "acceptEdits", "bypassPermissions"}
 
-	codexModels    = []string{"", "gpt-5.3-codex", "gpt-5.4", "o3"}
-	codexReasoning = []string{"", "low", "medium", "high", "xhigh"}
-	codexSandboxes = []string{"workspace-write", "read-only", "danger-full-access"}
+	codexModels      = []string{"", "gpt-5.3-codex", "gpt-5.4", "o3"}
+	codexReasoning   = []string{"", "low", "medium", "high", "xhigh"}
+	codexSandboxes   = []string{"workspace-write", "read-only", "danger-full-access"}
+	piModels         = []string{"", "claude-sonnet-4-5", "claude-opus-4-5", "gemini-2.5-pro"}
 	piThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh"}
 )
 
@@ -86,14 +88,38 @@ func chatProviderDisplayName(provider string) string {
 	}
 }
 
+func resolveAgentBinary(provider string) (string, error) {
+	if p, err := exec.LookPath(provider); err == nil {
+		return p, nil
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		"/opt/homebrew/bin/" + provider,
+		"/usr/local/bin/" + provider,
+	}
+	if home != "" {
+		candidates = append([]string{
+			home + "/.local/bin/" + provider,
+			home + "/.bun/bin/" + provider,
+			home + "/bin/" + provider,
+		}, candidates...)
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("%s CLI not found in PATH", provider)
+}
+
 func detectAvailableProvider(preferred string) string {
 	if preferred != "" {
-		if _, err := exec.LookPath(preferred); err == nil {
+		if _, err := resolveAgentBinary(preferred); err == nil {
 			return preferred
 		}
 	}
 	for _, p := range chatProtocolProviders {
-		if _, err := exec.LookPath(p); err == nil {
+		if _, err := resolveAgentBinary(p); err == nil {
 			return p
 		}
 	}
@@ -103,43 +129,56 @@ func detectAvailableProvider(preferred string) string {
 	return "claude"
 }
 
+// protocolSession drives Claude Code, Pi, and Codex uniformly by running each
+// Agent's real interactive TUI inside a Water-managed PTY (gopty + govt) and
+// rendering its exact bound session transcript into Water's structured chat UI.
 type protocolSession struct {
-	mu           sync.Mutex
-	provider     string
-	cwd          string
-	onChange     func()
-	cmd          *exec.Cmd
-	stdin        io.WriteCloser
-	cancel       context.CancelFunc
-	turnCancel   context.CancelFunc
+	mu              sync.Mutex
+	startMu         sync.Mutex
+	provider        string
+	cwd             string
+	onChange        func()
+	ptySess         *gopty.Session
+	emuMu           sync.Mutex
+	emu             *govt.Emulator
+	watchCancel     context.CancelFunc
+	startedAt       time.Time
+	lastPTYOutput   time.Time
+	lastNotifyAt    time.Time
+	lastLaunchCmd   string
+	lastDebugLines  []string
+	phase           tuiPhase
+	waitingPrompt   *tuiWaitingPrompt
+	queuedPrompt    string
+	oscProgress     int
+	oscReported     bool
+	tuiReady        bool
 	opts            chatSessionOptions
 	active          bool
 	sessionID       string
 	sessionPath     string
+	fileModTime     time.Time
+	fileSize        int64
 	model           string
 	thinking        string
 	availableModels []piModelOption
 	running         bool
-	lastError    string
-	statusNote   string
-	stderrTail   string
-	messages     []chatMessage
-	streamingIdx int
-	toolGroupIdx int
-	reqSeq       int
-	autoScroll   bool
-	closed       bool
+	turnStartCount  int
+	lastError       string
+	statusNote      string
+	messages        []chatMessage
+	pendingUser     []chatMessage
+	autoScroll      bool
+	closed          bool
 }
 
 func newProtocolSession(provider, cwd string, onChange func()) *protocolSession {
 	return &protocolSession{
-		provider:     provider,
-		cwd:          cwd,
-		onChange:     onChange,
-		opts:         defaultOptionsForProvider(provider),
-		streamingIdx: -1,
-		toolGroupIdx: -1,
-		autoScroll:   true,
+		provider:   provider,
+		cwd:        cwd,
+		onChange:   onChange,
+		opts:       defaultOptionsForProvider(provider),
+		autoScroll: true,
 	}
 }
 
@@ -153,6 +192,8 @@ type protocolSnapshot struct {
 	messages        []chatMessage
 	opts            chatSessionOptions
 	active          bool
+	phase           tuiPhase
+	waitingPrompt   *tuiWaitingPrompt
 	model           string
 	thinking        string
 	sessionID       string
@@ -167,17 +208,26 @@ type protocolSnapshot struct {
 func (s *protocolSession) snapshot() protocolSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	msgs := make([]chatMessage, len(s.messages))
-	for i, m := range s.messages {
+	msgs := make([]chatMessage, 0, len(s.messages)+len(s.pendingUser))
+	for _, m := range s.messages {
 		if len(m.tools) > 0 {
 			m.tools = append([]chatToolCall(nil), m.tools...)
 		}
-		msgs[i] = m
+		msgs = append(msgs, m)
+	}
+	msgs = append(msgs, s.pendingUser...)
+	var wp *tuiWaitingPrompt
+	if s.waitingPrompt != nil {
+		cp := *s.waitingPrompt
+		cp.choices = append([]tuiChoice(nil), s.waitingPrompt.choices...)
+		wp = &cp
 	}
 	snap := protocolSnapshot{
 		messages:        msgs,
 		opts:            s.opts,
 		active:          s.active,
+		phase:           s.phase,
+		waitingPrompt:   wp,
 		model:           s.model,
 		thinking:        s.thinking,
 		sessionID:       s.sessionID,
@@ -192,6 +242,12 @@ func (s *protocolSession) snapshot() protocolSnapshot {
 	return snap
 }
 
+func (s *protocolSession) isActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active
+}
+
 func (s *protocolSession) toggleToolExpanded(msgIdx int) {
 	s.mu.Lock()
 	if msgIdx >= 0 && msgIdx < len(s.messages) && s.messages[msgIdx].role == "tool" {
@@ -201,190 +257,17 @@ func (s *protocolSession) toggleToolExpanded(msgIdx int) {
 	s.notify()
 }
 
-func (s *protocolSession) finalizeStreamingLocked() {
-	if s.streamingIdx >= 0 && s.streamingIdx < len(s.messages) && s.messages[s.streamingIdx].role == "assistant" {
-		trimmed := strings.TrimRight(s.messages[s.streamingIdx].text, " \t\r\n")
-		if trimmed == "" {
-			s.messages = append(s.messages[:s.streamingIdx], s.messages[s.streamingIdx+1:]...)
-			if s.toolGroupIdx > s.streamingIdx {
-				s.toolGroupIdx--
-			}
-		} else {
-			s.messages[s.streamingIdx].text = trimmed
-		}
-	}
-	s.streamingIdx = -1
-}
-
-func (s *protocolSession) closeToolGroupLocked() {
-	if s.toolGroupIdx >= 0 && s.toolGroupIdx < len(s.messages) {
-		m := &s.messages[s.toolGroupIdx]
-		for i := range m.tools {
-			m.tools[i].done = true
-		}
-	}
-	s.toolGroupIdx = -1
-}
-
-func (s *protocolSession) recordToolStartLocked(id, name, summary string) {
-	if name == "" {
-		return
-	}
-	s.finalizeStreamingLocked()
-	if s.toolGroupIdx < 0 || s.toolGroupIdx >= len(s.messages) || s.messages[s.toolGroupIdx].role != "tool" {
-		s.messages = append(s.messages, chatMessage{
-			role:      "tool",
-			sender:    "Tools",
-			timestamp: time.Now(),
-		})
-		s.toolGroupIdx = len(s.messages) - 1
-	}
-	m := &s.messages[s.toolGroupIdx]
-	// Update existing tool entry if same ID already exists.
-	if id != "" {
-		for i := range m.tools {
-			if m.tools[i].id == id {
-				if summary != "" {
-					m.tools[i].summary = summary
-				}
-				m.text = summarizeToolEntries(m.tools)
-				s.autoScroll = true
-				return
-			}
-		}
-	}
-	m.tools = append(m.tools, chatToolCall{
-		id:      id,
-		name:    name,
-		summary: summary,
-	})
-	m.text = summarizeToolEntries(m.tools)
-	s.autoScroll = true
-}
-
-func (s *protocolSession) recordToolEndLocked(id, name, output string, isError bool) {
-	output = truncateToolOutput(output, 600)
-	// Search backwards through recent tool groups for matching ID (or last unfinished tool of same name).
-	for mi := len(s.messages) - 1; mi >= 0; mi-- {
-		if s.messages[mi].role != "tool" {
-			continue
-		}
-		m := &s.messages[mi]
-		for ti := len(m.tools) - 1; ti >= 0; ti-- {
-			tc := &m.tools[ti]
-			if (id != "" && tc.id == id) || (id == "" && !tc.done && (name == "" || tc.name == name)) {
-				tc.done = true
-				tc.isError = isError
-				if output != "" {
-					tc.output = output
-				}
-				m.text = summarizeToolEntries(m.tools)
-				s.autoScroll = true
-				return
-			}
-		}
-	}
-}
-
-func (s *protocolSession) appendAssistantDeltaLocked(delta string) {
-	if delta == "" {
-		return
-	}
-	if s.streamingIdx >= 0 && s.streamingIdx < len(s.messages) && s.messages[s.streamingIdx].role == "assistant" {
-		s.messages[s.streamingIdx].text += delta
-		s.autoScroll = true
-		return
-	}
-	delta = strings.TrimLeft(delta, "\r\n")
-	if strings.TrimSpace(delta) == "" {
-		return
-	}
-	s.closeToolGroupLocked()
-	s.messages = append(s.messages, chatMessage{
-		role:      "assistant",
-		sender:    chatProviderDisplayName(s.provider),
-		text:      delta,
-		timestamp: time.Now(),
-	})
-	s.streamingIdx = len(s.messages) - 1
-	s.autoScroll = true
-}
-
-func (s *protocolSession) setAssistantFinalLocked(fullText string) {
-	fullText = strings.TrimSpace(fullText)
-	if fullText == "" {
-		return
-	}
-	s.closeToolGroupLocked()
-	if s.streamingIdx >= 0 && s.streamingIdx < len(s.messages) && s.messages[s.streamingIdx].role == "assistant" {
-		s.messages[s.streamingIdx].text = fullText
-		s.autoScroll = true
-		return
-	}
-	s.messages = append(s.messages, chatMessage{
-		role:      "assistant",
-		sender:    chatProviderDisplayName(s.provider),
-		text:      fullText,
-		timestamp: time.Now(),
-	})
-	s.streamingIdx = len(s.messages) - 1
-	s.autoScroll = true
-}
-
-// applyOption handles a user click on a provider-specific native protocol option.
 func (s *protocolSession) applyOption(key string) {
 	s.mu.Lock()
-	provider := s.provider
-	switch provider {
-	case "pi":
-		switch key {
-		case "model":
-			s.mu.Unlock()
-			go s.sendPiRPCCommand(map[string]any{"type": "cycle_model"})
-			return
-		case "thinking":
-			s.mu.Unlock()
-			go s.sendPiRPCCommand(map[string]any{"type": "cycle_thinking_level"})
-			return
-		case "compact":
-			s.statusNote = "Compacting…"
-			s.mu.Unlock()
-			s.notify()
-			go s.sendPiRPCCommand(map[string]any{"type": "compact"})
-			return
-		case "resume":
-			s.opts.resumeLast = !s.opts.resumeLast
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
-		}
+	switch s.provider {
 	case "claude":
 		switch key {
 		case "model":
 			s.opts.model = cycleStringOption(claudeModels, s.opts.model)
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
 		case "thinking":
 			s.opts.thinking = cycleStringOption(claudeEfforts, s.opts.thinking)
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
 		case "permission":
 			s.opts.permissionMode = cycleStringOption(claudePermissionModes, s.opts.permissionMode)
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
-		case "resume":
-			s.opts.resumeLast = !s.opts.resumeLast
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
 		}
 	case "codex":
 		switch key {
@@ -394,177 +277,134 @@ func (s *protocolSession) applyOption(key string) {
 			s.opts.thinking = cycleStringOption(codexReasoning, s.opts.thinking)
 		case "sandbox":
 			s.opts.sandbox = cycleStringOption(codexSandboxes, s.opts.sandbox)
-		case "resume":
-			s.opts.resumeLast = !s.opts.resumeLast
 		}
-	}
-	s.mu.Unlock()
-	s.notify()
-}
-
-func (s *protocolSession) restartPersistentProcess() {
-	s.mu.Lock()
-	if s.running {
-		s.mu.Unlock()
-		return
-	}
-	stdin := s.stdin
-	cancel := s.cancel
-	cmd := s.cmd
-	s.stdin = nil
-	s.cancel = nil
-	s.cmd = nil
-	s.mu.Unlock()
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if cancel != nil {
-		cancel()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
-	}
-}
-
-// setOptionValue applies an explicit value picked from a dropdown menu.
-func (s *protocolSession) setOptionValue(key, value string) {
-	s.mu.Lock()
-	provider := s.provider
-	switch provider {
 	case "pi":
 		switch key {
 		case "model":
-			parts := strings.SplitN(value, "|", 2)
-			if len(parts) == 2 {
-				s.model = parts[1]
-				s.mu.Unlock()
-				go s.sendPiRPCCommand(map[string]any{"type": "set_model", "provider": parts[0], "modelId": parts[1]})
-				s.notify()
-				return
-			}
-			s.mu.Unlock()
-			go s.sendPiRPCCommand(map[string]any{"type": "cycle_model"})
-			return
+			s.opts.model = cycleStringOption(piModels, s.opts.model)
 		case "thinking":
-			s.thinking = value
-			s.mu.Unlock()
-			go s.sendPiRPCCommand(map[string]any{"type": "set_thinking_level", "level": value})
-			s.notify()
-			return
-		case "compact":
-			s.statusNote = "Compacting…"
-			s.mu.Unlock()
-			s.notify()
-			go s.sendPiRPCCommand(map[string]any{"type": "compact"})
-			return
-		}
-	case "claude":
-		switch key {
-		case "model":
-			s.opts.model = value
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
-		case "thinking":
-			s.opts.thinking = value
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
-		case "permission":
-			s.opts.permissionMode = value
-			s.mu.Unlock()
-			s.restartPersistentProcess()
-			s.notify()
-			return
-		}
-	case "codex":
-		switch key {
-		case "model":
-			s.opts.model = value
-		case "thinking":
-			s.opts.thinking = value
-		case "sandbox":
-			s.opts.sandbox = value
+			s.opts.thinking = cycleStringOption(piThinkingLevels, s.opts.thinking)
 		}
 	}
 	s.mu.Unlock()
+	s.restartTUIProcess()
 	s.notify()
 }
 
-func (s *protocolSession) isActive() bool {
+func (s *protocolSession) setOptionValue(key, value string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.active
+	if key == "compact" && s.provider == "pi" {
+		s.statusNote = "Compacting…"
+		s.mu.Unlock()
+		s.notify()
+		go s.writeRawToTUI([]byte("/compact\r"))
+		return
+	}
+	switch key {
+	case "model":
+		s.opts.model = value
+		s.model = value
+	case "thinking":
+		s.opts.thinking = value
+		s.thinking = value
+	case "permission":
+		s.opts.permissionMode = value
+	case "sandbox":
+		s.opts.sandbox = value
+	}
+	active := s.active
+	s.mu.Unlock()
+
+	if active {
+		s.restartTUIProcess()
+		go s.ensureTUIRunning()
+	}
+	s.notify()
+}
+
+func (s *protocolSession) setCWD(cwd string) {
+	if cwd == "" {
+		return
+	}
+	s.mu.Lock()
+	s.cwd = cwd
+	s.mu.Unlock()
 }
 
 func (s *protocolSession) startNewSession() {
+	s.stopTUIProcess()
+	newID := uuid.New().String()
+
 	s.mu.Lock()
 	s.active = true
 	s.messages = nil
+	s.pendingUser = nil
 	s.sessionID = ""
 	s.sessionPath = ""
-	s.opts.resumeLast = false
+	s.fileModTime = time.Time{}
+	s.fileSize = 0
 	s.lastError = ""
 	s.statusNote = ""
-	s.streamingIdx = -1
-	s.toolGroupIdx = -1
-	s.autoScroll = true
-	isPiRunning := s.provider == "pi" && s.cmd != nil && s.stdin != nil
-	s.mu.Unlock()
-	if isPiRunning {
-		go s.sendPiRPCCommand(map[string]any{"type": "new_session"})
-	} else {
-		s.restartPersistentProcess()
+	s.lastDebugLines = nil
+	s.running = false
+	s.phase = tuiPhaseBooting
+	s.startedAt = time.Now()
+	if s.provider == "claude" || s.provider == "pi" {
+		s.sessionID = newID
+		s.sessionPath = buildNewSessionPath(s.provider, s.cwd, newID, "")
 	}
+	s.autoScroll = true
+	s.mu.Unlock()
+
+	go s.ensureTUIRunning()
 	s.notify()
 }
 
 func (s *protocolSession) resumeSession(item protocolSessionItem) {
+	s.stopTUIProcess()
 	history, histModel := loadSessionHistoryMessages(s.provider, item.path)
+	var modTime time.Time
+	var size int64
+	if info, err := os.Stat(item.path); err == nil {
+		modTime = info.ModTime()
+		size = info.Size()
+	}
+
 	s.mu.Lock()
 	s.active = true
 	s.messages = history
+	s.pendingUser = nil
 	if histModel != "" && s.model == "" {
 		s.model = histModel
 	}
 	s.sessionID = item.id
 	s.sessionPath = item.path
-	s.opts.resumeLast = false
+	s.fileModTime = modTime
+	s.fileSize = size
 	s.lastError = ""
 	s.statusNote = ""
-	s.streamingIdx = -1
-	s.toolGroupIdx = -1
+	s.lastDebugLines = nil
+	s.running = false
+	s.phase = tuiPhaseBooting
+	s.startedAt = time.Now()
 	s.autoScroll = true
-	isPiRunning := s.provider == "pi" && s.cmd != nil && s.stdin != nil
 	s.mu.Unlock()
 
-	if isPiRunning && item.path != "" {
-		go s.sendPiRPCCommand(map[string]any{"type": "switch_session", "sessionPath": item.path})
-	} else {
-		s.restartPersistentProcess()
-	}
+	go s.ensureTUIRunning()
 	s.notify()
 }
 
+// buildLaunchArgsLocked builds interactive TUI CLI arguments uniformly for all 3 Agents.
 func (s *protocolSession) buildLaunchArgsLocked() []string {
 	switch s.provider {
-	case "pi":
-		args := []string{"--mode", "rpc"}
-		if s.sessionPath != "" {
-			args = append(args, "--session", s.sessionPath)
-		} else if s.opts.resumeLast {
-			args = append(args, "--continue")
-		}
-		return args
 	case "claude":
-		args := []string{
-			"--print",
-			"--verbose",
-			"--input-format", "stream-json",
-			"--output-format", "stream-json",
-			"--include-partial-messages",
+		var args []string
+		if s.sessionID != "" {
+			if _, err := os.Stat(s.sessionPath); err == nil {
+				args = append(args, "--resume", s.sessionID)
+			} else {
+				args = append(args, "--session-id", s.sessionID)
+			}
 		}
 		if s.opts.model != "" {
 			args = append(args, "--model", s.opts.model)
@@ -575,35 +415,508 @@ func (s *protocolSession) buildLaunchArgsLocked() []string {
 		if s.opts.permissionMode != "" && s.opts.permissionMode != "default" {
 			args = append(args, "--permission-mode", s.opts.permissionMode)
 		}
-		if s.sessionID != "" {
-			args = append(args, "--resume", s.sessionID)
-		} else if s.opts.resumeLast {
-			args = append(args, "--continue")
+		return args
+	case "pi":
+		var args []string
+		if s.sessionPath != "" {
+			args = append(args, "--session", s.sessionPath)
+		} else if s.sessionID != "" {
+			args = append(args, "--session-id", s.sessionID)
+		}
+		if s.opts.model != "" {
+			args = append(args, "--model", s.opts.model)
+		}
+		if s.opts.thinking != "" {
+			args = append(args, "--thinking", s.opts.thinking)
 		}
 		return args
 	case "codex":
 		var args []string
 		if s.sessionID != "" {
-			args = []string{"exec", "resume", s.sessionID, "--json"}
-		} else if s.opts.resumeLast {
-			args = []string{"exec", "resume", "--last", "--json"}
-		} else {
-			args = []string{"exec", "--json"}
+			args = append(args, "resume", s.sessionID)
 		}
+		args = append(args, "-c", "check_for_update_on_startup=false")
 		if s.opts.model != "" {
 			args = append(args, "-m", s.opts.model)
 		}
 		if s.opts.thinking != "" {
 			args = append(args, "-c", "model_reasoning_effort="+s.opts.thinking)
 		}
-		if s.opts.sandbox != "" && s.sessionID == "" && !s.opts.resumeLast {
+		if s.opts.sandbox != "" && s.sessionID == "" {
 			args = append(args, "-s", s.opts.sandbox)
 		}
-		args = append(args, "-")
 		return args
 	default:
 		return nil
 	}
+}
+
+func (s *protocolSession) ensureTUIRunning() error {
+	// Serialize process startup so concurrent callers (startNewSession + sendPrompt)
+	// can never spawn duplicate TUI instances for the same --session-id.
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return fmt.Errorf("session closed")
+	}
+	if s.ptySess != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	bin, err := resolveAgentBinary(s.provider)
+	if err != nil {
+		s.lastError = err.Error()
+		s.phase = tuiPhaseExited
+		s.mu.Unlock()
+		s.notify()
+		return err
+	}
+	args := s.buildLaunchArgsLocked()
+	cwd := s.cwd
+	s.lastLaunchCmd = s.provider + " " + strings.Join(args, " ")
+	s.mu.Unlock()
+
+	cmd := exec.Command(bin, args...)
+	if cwd != "" {
+		if info, err := os.Stat(cwd); err == nil && info.IsDir() {
+			cmd.Dir = cwd
+		}
+	}
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	ptySess, err := gopty.Start(cmd, &gopty.Size{Cols: 120, Rows: 40})
+	if err != nil {
+		s.setError(err.Error())
+		return err
+	}
+	emu := govt.New(120, 40, 200)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		cancel()
+		_ = ptySess.Kill()
+		_ = ptySess.Close()
+		emu.Close()
+		return fmt.Errorf("session closed")
+	}
+	s.ptySess = ptySess
+	s.emu = emu
+	s.watchCancel = cancel
+	s.phase = tuiPhaseBooting
+	s.waitingPrompt = nil
+	s.tuiReady = false
+	s.lastPTYOutput = time.Time{}
+	s.lastError = ""
+	s.mu.Unlock()
+
+	go s.readPTYLoop(ptySess, emu)
+	go s.watchTranscriptLoop(ctx)
+	s.notify()
+	return nil
+}
+
+func (s *protocolSession) readPTYLoop(ptySess *gopty.Session, emu *govt.Emulator) {
+	buf := make([]byte, 16*1024)
+	for {
+		n, err := ptySess.Read(buf)
+		if n > 0 {
+			s.emuMu.Lock()
+			emu.Write(buf[:n])
+			responses := emu.TakeResponses()
+			state, reported := emu.ProgressState()
+			s.emuMu.Unlock()
+			// Immediately answer VT/DSR/DA queries so interactive TUIs never hang on boot.
+			for _, resp := range responses {
+				_, _ = ptySess.Write(resp)
+			}
+			now := time.Now()
+			shouldNotify := false
+			s.mu.Lock()
+			s.lastPTYOutput = now
+			s.tuiReady = true
+			s.oscProgress = state
+			s.oscReported = reported
+			if reported {
+				switch state {
+				case 1, 3:
+					s.running = true
+					if s.phase != tuiPhaseWaitingUser {
+						s.phase = tuiPhaseRunning
+					}
+				case 0:
+					if s.phase == tuiPhaseRunning {
+						s.phase = tuiPhaseReady
+					}
+				}
+			}
+			if now.Sub(s.lastNotifyAt) >= 120*time.Millisecond {
+				s.lastNotifyAt = now
+				shouldNotify = true
+			}
+			s.mu.Unlock()
+			if shouldNotify {
+				s.notify()
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	waitErr := ptySess.Wait()
+	exitCode := ptySess.ExitCode()
+	// Capture the final TUI screen before closing the emulator so debug view
+	// never loses exit diagnostics.
+	finalLines := s.snapshotDebugLinesFromEmu(emu)
+	s.mu.Lock()
+	if s.ptySess == ptySess {
+		s.ptySess = nil
+		s.emu = nil
+		if s.watchCancel != nil {
+			s.watchCancel()
+			s.watchCancel = nil
+		}
+		s.lastDebugLines = finalLines
+		s.phase = tuiPhaseExited
+		s.waitingPrompt = nil
+		s.running = false
+		s.tuiReady = false
+		if !s.closed && exitCode != 0 && s.lastError == "" {
+			if waitErr != nil {
+				s.lastError = fmt.Sprintf("%s exited (%d): %v", chatProviderDisplayName(s.provider), exitCode, waitErr)
+			} else {
+				s.lastError = fmt.Sprintf("%s exited with code %d", chatProviderDisplayName(s.provider), exitCode)
+			}
+		}
+	}
+	s.mu.Unlock()
+	s.emuMu.Lock()
+	emu.Close()
+	s.emuMu.Unlock()
+	s.notify()
+}
+
+func (s *protocolSession) watchTranscriptLoop(ctx context.Context) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.evaluateScreenState()
+			s.pollSessionTranscript()
+		}
+	}
+}
+
+// evaluateScreenState runs the agy-tui-inspired FSM screen classifier on every
+// tick so trust/approval/choice dialogs, busy/ready transitions, and startup
+// banners are handled deterministically even mid-turn.
+func (s *protocolSession) evaluateScreenState() {
+	s.mu.Lock()
+	if s.closed || s.ptySess == nil || s.emu == nil {
+		s.mu.Unlock()
+		return
+	}
+	provider := s.provider
+	oscProg := s.oscProgress
+	oscRep := s.oscReported
+	prevPhase := s.phase
+	prevWaiting := s.waitingPrompt
+	s.mu.Unlock()
+
+	screen := s.tuiScreenText()
+	st := classifyTUIScreen(provider, screen, oscProg, oscRep)
+	if st.autoSkip {
+		_ = s.writeRawToTUI([]byte{0x1b})
+		return
+	}
+
+	var queuedToSend string
+	changed := false
+
+	s.mu.Lock()
+	if st.detectedModel != "" && s.model != st.detectedModel && s.opts.model == "" {
+		s.model = st.detectedModel
+		changed = true
+	}
+	if st.detectedThinking != "" && s.thinking != st.detectedThinking && s.opts.thinking == "" {
+		s.thinking = st.detectedThinking
+		changed = true
+	}
+	switch {
+	case st.waiting != nil:
+		s.phase = tuiPhaseWaitingUser
+		s.waitingPrompt = st.waiting
+		s.statusNote = ""
+		if prevPhase != tuiPhaseWaitingUser || prevWaiting == nil || prevWaiting.kind != st.waiting.kind {
+			changed = true
+		}
+	case st.busy:
+		s.phase = tuiPhaseRunning
+		s.waitingPrompt = nil
+		s.running = true
+		if prevPhase != tuiPhaseRunning || prevWaiting != nil {
+			changed = true
+		}
+	case st.ready:
+		s.waitingPrompt = nil
+		if s.phase != tuiPhaseSubmitting {
+			s.phase = tuiPhaseReady
+			if s.running && len(s.pendingUser) == 0 && len(s.messages) > s.turnStartCount {
+				s.running = false
+			}
+			if s.queuedPrompt != "" {
+				queuedToSend = s.queuedPrompt
+				s.queuedPrompt = ""
+			}
+		}
+		if prevPhase != s.phase || prevWaiting != nil {
+			changed = true
+		}
+	}
+	s.mu.Unlock()
+
+	if changed {
+		s.notify()
+	}
+	if queuedToSend != "" {
+		go s.submitVerified(queuedToSend)
+	}
+}
+
+func (s *protocolSession) snapshotDebugLinesFromEmu(emu *govt.Emulator) []string {
+	if emu == nil {
+		return nil
+	}
+	s.emuMu.Lock()
+	snap := emu.Snapshot()
+	s.emuMu.Unlock()
+	lines := make([]string, 0, len(snap.RowsData))
+	for _, row := range snap.RowsData {
+		var sb strings.Builder
+		for _, cell := range row.Cells {
+			if cell.Width == 0 {
+				continue
+			}
+			if cell.Text == "" {
+				sb.WriteByte(' ')
+			} else {
+				sb.WriteString(cell.Text)
+			}
+		}
+		lines = append(lines, strings.TrimRight(sb.String(), " "))
+	}
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func (s *protocolSession) tuiDebugLines() ([]string, string) {
+	s.mu.Lock()
+	emu := s.emu
+	cached := append([]string(nil), s.lastDebugLines...)
+	header := fmt.Sprintf("[%s] %s", s.phase.String(), s.lastLaunchCmd)
+	s.mu.Unlock()
+	if emu != nil {
+		if live := s.snapshotDebugLinesFromEmu(emu); len(live) > 0 {
+			return live, header
+		}
+	}
+	return cached, header
+}
+
+func splitKeySequenceSteps(seq string) [][]byte {
+	var steps [][]byte
+	for i := 0; i < len(seq); {
+		if seq[i] == 0x1b && i+2 < len(seq) && seq[i+1] == '[' {
+			steps = append(steps, []byte(seq[i:i+3]))
+			i += 3
+			continue
+		}
+		steps = append(steps, []byte{seq[i]})
+		i++
+	}
+	return steps
+}
+
+func (s *protocolSession) respondToWaitingPrompt(keySeq string) {
+	if keySeq == "" {
+		return
+	}
+	s.mu.Lock()
+	s.waitingPrompt = nil
+	if s.phase == tuiPhaseWaitingUser {
+		s.phase = tuiPhaseBooting
+	}
+	s.mu.Unlock()
+	s.notify()
+	go func() {
+		steps := splitKeySequenceSteps(keySeq)
+		for i, step := range steps {
+			if i > 0 {
+				time.Sleep(60 * time.Millisecond)
+			}
+			_ = s.writeRawToTUI(step)
+		}
+	}()
+}
+
+func (s *protocolSession) pollSessionTranscript() {
+	s.mu.Lock()
+	if s.closed || !s.active {
+		s.mu.Unlock()
+		return
+	}
+	provider := s.provider
+	cwd := s.cwd
+	path := s.sessionPath
+	startedAt := s.startedAt
+	prevMod := s.fileModTime
+	prevSize := s.fileSize
+	s.mu.Unlock()
+
+	// For Codex new sessions, pin the newly created rollout file once it appears.
+	if path == "" && provider == "codex" {
+		if id, found := findNewCodexSessionAfter(cwd, "", startedAt); found != "" {
+			s.mu.Lock()
+			s.sessionID = id
+			s.sessionPath = found
+			s.mu.Unlock()
+			path = found
+		}
+	}
+	if path == "" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if info.ModTime().Equal(prevMod) && info.Size() == prevSize {
+		return
+	}
+	msgs, model := loadSessionHistoryMessages(provider, path)
+
+	s.mu.Lock()
+	// Preserve expanded state of tool groups across live refreshes.
+	expandedTools := map[int]bool{}
+	for i, m := range s.messages {
+		if m.role == "tool" && m.expanded {
+			expandedTools[i] = true
+		}
+	}
+	for i := range msgs {
+		if msgs[i].role == "tool" && expandedTools[i] {
+			msgs[i].expanded = true
+		}
+	}
+	prevCount := len(s.messages)
+	s.messages = msgs
+	s.fileModTime = info.ModTime()
+	s.fileSize = info.Size()
+	if model != "" {
+		s.model = model
+	}
+	s.pendingUser = deduplicatePendingUser(s.pendingUser, msgs)
+	if len(msgs) != prevCount {
+		s.autoScroll = true
+	}
+	if s.running && len(msgs) > s.turnStartCount && msgs[len(msgs)-1].role == "assistant" && len(s.pendingUser) == 0 {
+		s.running = false
+	}
+	s.statusNote = ""
+	s.mu.Unlock()
+	s.notify()
+}
+
+func deduplicatePendingUser(pending, transcript []chatMessage) []chatMessage {
+	if len(pending) == 0 {
+		return nil
+	}
+	recent := make(map[string]bool)
+	start := max(0, len(transcript)-16)
+	for _, m := range transcript[start:] {
+		if m.role == "user" {
+			recent[strings.TrimSpace(m.text)] = true
+		}
+	}
+	out := pending[:0]
+	for _, p := range pending {
+		if recent[strings.TrimSpace(p.text)] {
+			continue
+		}
+		if time.Since(p.timestamp) > 3*time.Minute {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *protocolSession) tuiScreenText() string {
+	s.mu.Lock()
+	emu := s.emu
+	s.mu.Unlock()
+	if emu == nil {
+		return ""
+	}
+	s.emuMu.Lock()
+	if s.emu != emu {
+		s.emuMu.Unlock()
+		return ""
+	}
+	snap := emu.Snapshot()
+	s.emuMu.Unlock()
+	var sb strings.Builder
+	for _, row := range snap.RowsData {
+		for _, cell := range row.Cells {
+			if cell.Width == 0 {
+				continue
+			}
+			if cell.Text == "" {
+				sb.WriteByte(' ')
+			} else {
+				sb.WriteString(cell.Text)
+			}
+		}
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+func (s *protocolSession) waitForTUIReady(timeout time.Duration) tuiPhase {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		s.evaluateScreenState()
+		s.mu.Lock()
+		closed := s.closed
+		phase := s.phase
+		lastOut := s.lastPTYOutput
+		s.mu.Unlock()
+		if closed {
+			return tuiPhaseExited
+		}
+		if phase == tuiPhaseWaitingUser {
+			return tuiPhaseWaitingUser
+		}
+		if phase == tuiPhaseReady && (lastOut.IsZero() || time.Since(lastOut) >= 200*time.Millisecond) {
+			return tuiPhaseReady
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	s.mu.Lock()
+	phase := s.phase
+	s.mu.Unlock()
+	return phase
 }
 
 func (s *protocolSession) sendPrompt(textVal string) {
@@ -612,39 +925,116 @@ func (s *protocolSession) sendPrompt(textVal string) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || !s.active {
 		s.mu.Unlock()
 		return
 	}
-	s.finalizeStreamingLocked()
-	s.closeToolGroupLocked()
-	s.messages = append(s.messages, chatMessage{
+	s.pendingUser = append(s.pendingUser, chatMessage{
 		role:      "user",
 		sender:    "You",
 		text:      textVal,
 		timestamp: time.Now(),
 	})
-	if len(s.messages) > 200 {
-		s.messages = s.messages[len(s.messages)-200:]
-	}
+	s.turnStartCount = len(s.messages)
 	s.lastError = ""
-	s.statusNote = ""
+	s.statusNote = fmt.Sprintf("Waiting for %s TUI…", chatProviderDisplayName(s.provider))
 	s.running = true
 	s.autoScroll = true
-	provider := s.provider
 	s.mu.Unlock()
 	s.notify()
 
-	switch provider {
-	case "pi":
-		go s.sendPiPrompt(textVal)
-	case "claude":
-		go s.sendClaudePrompt(textVal)
-	case "codex":
-		go s.sendCodexPrompt(textVal)
-	default:
-		s.setError(fmt.Sprintf("unsupported provider: %s", provider))
+	go s.submitVerified(textVal)
+}
+
+// submitVerified implements agy-tui's verified paste-and-submit state machine:
+// 1) Wait until prompt is ready (if blocked on trust/approval, queue prompt).
+// 2) Bracketed paste + 150ms settle + CR.
+// 3) Verify TUI transitioned to busy/waiting or transcript grew; retry CR once
+//    after 1.2s if the prompt is still sitting unsubmitted.
+func (s *protocolSession) submitVerified(textVal string) {
+	if err := s.ensureTUIRunning(); err != nil {
+		s.setError(err.Error())
+		return
 	}
+	phase := s.waitForTUIReady(12 * time.Second)
+	if phase == tuiPhaseWaitingUser {
+		// Hold the prompt until the user resolves the trust/approval dialog.
+		s.mu.Lock()
+		s.queuedPrompt = textVal
+		s.statusNote = ""
+		s.mu.Unlock()
+		s.notify()
+		return
+	}
+	if phase == tuiPhaseExited {
+		s.setError(fmt.Sprintf("%s TUI exited before accepting input", chatProviderDisplayName(s.provider)))
+		return
+	}
+
+	s.mu.Lock()
+	s.phase = tuiPhaseSubmitting
+	s.statusNote = ""
+	beforeSize := s.fileSize
+	s.mu.Unlock()
+	s.notify()
+
+	paste := "\x1b[200~" + textVal + "\x1b[201~"
+	if err := s.writeRawToTUI([]byte(paste)); err != nil {
+		s.setError(err.Error())
+		return
+	}
+	time.Sleep(150 * time.Millisecond)
+	if err := s.writeRawToTUI([]byte("\r")); err != nil {
+		s.setError(err.Error())
+		return
+	}
+
+	// Verify submission within 4s; retry CR once at ~1.2s if still idle at prompt.
+	retriedCR := false
+	deadline := time.Now().Add(4 * time.Second)
+	start := time.Now()
+	for time.Now().Before(deadline) {
+		s.evaluateScreenState()
+		s.pollSessionTranscript()
+		s.mu.Lock()
+		p := s.phase
+		sz := s.fileSize
+		pendingLeft := len(s.pendingUser)
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			return
+		}
+		if p == tuiPhaseRunning || p == tuiPhaseWaitingUser || sz > beforeSize || pendingLeft == 0 {
+			s.mu.Lock()
+			if s.phase == tuiPhaseSubmitting {
+				s.phase = tuiPhaseRunning
+			}
+			s.mu.Unlock()
+			return
+		}
+		if !retriedCR && time.Since(start) >= 1200*time.Millisecond {
+			retriedCR = true
+			_ = s.writeRawToTUI([]byte("\r"))
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	s.mu.Lock()
+	if s.phase == tuiPhaseSubmitting {
+		s.phase = tuiPhaseRunning
+	}
+	s.mu.Unlock()
+}
+
+func (s *protocolSession) writeRawToTUI(data []byte) error {
+	s.mu.Lock()
+	ptySess := s.ptySess
+	s.mu.Unlock()
+	if ptySess == nil {
+		return fmt.Errorf("TUI session is not running")
+	}
+	_, err := ptySess.Write(data)
+	return err
 }
 
 func (s *protocolSession) setError(msg string) {
@@ -652,585 +1042,52 @@ func (s *protocolSession) setError(msg string) {
 	s.lastError = msg
 	s.statusNote = ""
 	s.running = false
-	s.finalizeStreamingLocked()
-	s.closeToolGroupLocked()
 	s.autoScroll = true
 	s.mu.Unlock()
 	s.notify()
 }
 
-func (s *protocolSession) ensurePersistentProcessLocked() error {
-	if s.cmd != nil && s.stdin != nil {
-		return nil
-	}
-	bin, err := exec.LookPath(s.provider)
-	if err != nil {
-		return fmt.Errorf("%s CLI not found in PATH", s.provider)
-	}
-	args := s.buildLaunchArgsLocked()
-	if len(args) == 0 {
-		return fmt.Errorf("provider %s is not persistent", s.provider)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, bin, args...)
-	if s.cwd != "" {
-		if info, err := os.Stat(s.cwd); err == nil && info.IsDir() {
-			cmd.Dir = s.cwd
-		}
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		return err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		cancel()
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return err
-	}
-	s.cmd = cmd
-	s.stdin = stdin
-	s.cancel = cancel
-
-	go s.readStderr(stderr)
-	go s.readPersistentStdout(cmd, stdout)
-
-	if s.provider == "pi" {
-		_, _ = io.WriteString(stdin, `{"id":"init-state","type":"get_state"}`+"\n")
-		_, _ = io.WriteString(stdin, `{"id":"init-models","type":"get_available_models"}`+"\n")
-	}
-	return nil
-}
-
-func (s *protocolSession) sendPiRPCCommand(cmdMap map[string]any) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	if err := s.ensurePersistentProcessLocked(); err != nil {
-		s.mu.Unlock()
-		s.setError(err.Error())
-		return
-	}
-	s.reqSeq++
-	cmdMap["id"] = fmt.Sprintf("cmd-%d", s.reqSeq)
-	payload, _ := json.Marshal(cmdMap)
-	stdin := s.stdin
-	s.mu.Unlock()
-
-	if _, err := stdin.Write(append(payload, '\n')); err != nil {
-		s.setError(err.Error())
-	}
-}
-
-func (s *protocolSession) readStderr(r io.Reader) {
-	br := bufio.NewReaderSize(r, 8*1024)
-	for {
-		line, err := br.ReadBytes('\n')
-		if trimmed := strings.TrimSpace(string(line)); trimmed != "" {
-			s.mu.Lock()
-			s.stderrTail = trimmed
-			s.mu.Unlock()
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-func (s *protocolSession) readPersistentStdout(cmd *exec.Cmd, r io.Reader) {
-	br := bufio.NewReaderSize(r, 64*1024)
-	for {
-		line, err := br.ReadBytes('\n')
-		line = bytes.TrimSpace(line)
-		if len(line) > 0 {
-			s.mu.Lock()
-			switch s.provider {
-			case "pi":
-				s.handlePiRPCLineLocked(line)
-			case "claude":
-				s.handleClaudeStreamLineLocked(line)
-			}
-			s.mu.Unlock()
-			s.notify()
-		}
-		if err != nil {
-			break
-		}
-	}
-	waitErr := cmd.Wait()
-	s.mu.Lock()
-	if s.cmd == cmd {
-		s.cmd = nil
-		s.stdin = nil
-		if s.cancel != nil {
-			s.cancel()
-			s.cancel = nil
-		}
-		if s.running && !s.closed {
-			s.running = false
-			s.finalizeStreamingLocked()
-			s.closeToolGroupLocked()
-			if s.lastError == "" {
-				if s.stderrTail != "" {
-					s.lastError = s.stderrTail
-				} else if waitErr != nil {
-					s.lastError = waitErr.Error()
-				}
-			}
-		}
-	}
-	s.mu.Unlock()
-	s.notify()
-}
-
-func (s *protocolSession) sendPiPrompt(textVal string) {
-	s.sendPiRPCCommand(map[string]any{
-		"type":    "prompt",
-		"message": textVal,
-	})
-}
-
-func (s *protocolSession) sendClaudePrompt(textVal string) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	if err := s.ensurePersistentProcessLocked(); err != nil {
-		s.mu.Unlock()
-		s.setError(err.Error())
-		return
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"type": "user",
-		"message": map[string]any{
-			"role":    "user",
-			"content": textVal,
-		},
-	})
-	stdin := s.stdin
-	s.mu.Unlock()
-
-	if _, err := stdin.Write(append(payload, '\n')); err != nil {
-		s.setError(err.Error())
-	}
-}
-
-func (s *protocolSession) sendCodexPrompt(textVal string) {
-	bin, err := exec.LookPath("codex")
-	if err != nil {
-		s.setError("codex CLI not found in PATH")
-		return
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	args := s.buildLaunchArgsLocked()
-	cwd := s.cwd
-	ctx, cancel := context.WithCancel(context.Background())
-	s.turnCancel = cancel
-	s.mu.Unlock()
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	if cwd != "" {
-		if info, err := os.Stat(cwd); err == nil && info.IsDir() {
-			cmd.Dir = cwd
-		}
-	}
-	cmd.Stdin = strings.NewReader(textVal)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		s.setError(err.Error())
-		return
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		cancel()
-		s.setError(err.Error())
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		cancel()
-		s.setError(err.Error())
-		return
-	}
-	go s.readStderr(stderr)
-
-	br := bufio.NewReaderSize(stdout, 64*1024)
-	for {
-		line, err := br.ReadBytes('\n')
-		line = bytes.TrimSpace(line)
-		if len(line) > 0 {
-			s.mu.Lock()
-			s.handleCodexExecLineLocked(line)
-			s.mu.Unlock()
-			s.notify()
-		}
-		if err != nil {
-			break
-		}
-	}
-	waitErr := cmd.Wait()
-	s.mu.Lock()
-	s.turnCancel = nil
-	s.finalizeStreamingLocked()
-	s.closeToolGroupLocked()
-	if s.running {
-		s.running = false
-		if waitErr != nil && ctx.Err() == nil && s.lastError == "" {
-			if s.stderrTail != "" {
-				s.lastError = s.stderrTail
-			} else {
-				s.lastError = waitErr.Error()
-			}
-		}
-	}
-	s.mu.Unlock()
-	cancel()
-	s.notify()
-}
-
 func (s *protocolSession) stopTurn() {
 	s.mu.Lock()
-	if !s.running {
-		s.mu.Unlock()
-		return
-	}
-	switch s.provider {
-	case "pi":
-		if s.stdin != nil {
-			s.reqSeq++
-			payload, _ := json.Marshal(map[string]any{
-				"id":   fmt.Sprintf("abort-%d", s.reqSeq),
-				"type": "abort",
-			})
-			stdin := s.stdin
-			s.mu.Unlock()
-			_, _ = stdin.Write(append(payload, '\n'))
-			return
-		}
-	case "claude":
-		if s.cmd != nil && s.cmd.Process != nil {
-			_ = s.cmd.Process.Signal(os.Interrupt)
-		}
-	case "codex":
-		if s.turnCancel != nil {
-			s.turnCancel()
-		}
-	}
+	ptySess := s.ptySess
 	s.running = false
-	s.finalizeStreamingLocked()
-	s.closeToolGroupLocked()
 	s.mu.Unlock()
+	if ptySess != nil {
+		_, _ = ptySess.Write([]byte{0x1b}) // Escape
+		time.Sleep(40 * time.Millisecond)
+		_, _ = ptySess.Write([]byte{0x03}) // Ctrl+C
+	}
 	s.notify()
+}
+
+func (s *protocolSession) restartTUIProcess() {
+	s.stopTUIProcess()
+}
+
+func (s *protocolSession) stopTUIProcess() {
+	s.mu.Lock()
+	ptySess := s.ptySess
+	cancel := s.watchCancel
+	s.ptySess = nil
+	s.watchCancel = nil
+	s.running = false
+	s.tuiReady = false
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if ptySess != nil {
+		_ = ptySess.Kill()
+		_ = ptySess.Close()
+	}
 }
 
 func (s *protocolSession) close() {
 	s.mu.Lock()
 	s.closed = true
-	s.running = false
-	stdin := s.stdin
-	cancel := s.cancel
-	turnCancel := s.turnCancel
-	cmd := s.cmd
-	s.stdin = nil
-	s.cancel = nil
-	s.turnCancel = nil
-	s.cmd = nil
 	s.mu.Unlock()
-
-	if turnCancel != nil {
-		turnCancel()
-	}
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if cancel != nil {
-		cancel()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
-	}
-}
-
-// --- Protocol Line Parsers ---
-
-func (s *protocolSession) handlePiRPCLineLocked(line []byte) {
-	var rec struct {
-		Type    string          `json:"type"`
-		Command string          `json:"command"`
-		Success bool            `json:"success"`
-		Error   string          `json:"error"`
-		Data    json.RawMessage `json:"data"`
-		AssistantMessageEvent *struct {
-			Type  string `json:"type"`
-			Delta string `json:"delta"`
-		} `json:"assistantMessageEvent"`
-		ToolCallID string          `json:"toolCallId"`
-		ToolName   string          `json:"toolName"`
-		Args       json.RawMessage `json:"args"`
-		Result     json.RawMessage `json:"result"`
-		IsError    bool            `json:"isError"`
-	}
-	if json.Unmarshal(line, &rec) != nil {
-		return
-	}
-	switch rec.Type {
-	case "response":
-		if !rec.Success && rec.Error != "" {
-			s.lastError = rec.Error
-			s.statusNote = ""
-			if rec.Command == "prompt" {
-				s.running = false
-			}
-			return
-		}
-		var data struct {
-			SessionID     string `json:"sessionId"`
-			ThinkingLevel string `json:"thinkingLevel"`
-			Level         string `json:"level"`
-			Disposition   string `json:"disposition"`
-			Model         *struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-			} `json:"model"`
-			Models []struct {
-				Provider string `json:"provider"`
-				ID       string `json:"id"`
-				Name     string `json:"name"`
-			} `json:"models"`
-		}
-		if len(rec.Data) > 0 && string(rec.Data) != "null" {
-			_ = json.Unmarshal(rec.Data, &data)
-		}
-		if len(data.Models) > 0 {
-			avail := make([]piModelOption, 0, len(data.Models))
-			for _, m := range data.Models {
-				if m.ID == "" {
-					continue
-				}
-				name := m.Name
-				if name == "" {
-					name = m.ID
-				}
-				avail = append(avail, piModelOption{provider: m.Provider, id: m.ID, name: name})
-			}
-			s.availableModels = avail
-		}
-		if data.Model != nil {
-			if data.Model.ID != "" {
-				s.model = data.Model.ID
-			} else if data.Model.Name != "" {
-				s.model = data.Model.Name
-			}
-		}
-		if data.ThinkingLevel != "" {
-			s.thinking = data.ThinkingLevel
-		} else if data.Level != "" {
-			s.thinking = data.Level
-		}
-		if data.SessionID != "" {
-			s.sessionID = data.SessionID
-		}
-		if rec.Command == "compact" {
-			s.statusNote = "Compacted"
-		}
-		if rec.Command == "prompt" && data.Disposition == "handled" {
-			s.running = false
-		}
-	case "message_update":
-		if ev := rec.AssistantMessageEvent; ev != nil && ev.Type == "text_delta" {
-			s.appendAssistantDeltaLocked(ev.Delta)
-		}
-	case "tool_execution_start":
-		s.recordToolStartLocked(rec.ToolCallID, rec.ToolName, summarizeToolArgs(rec.Args))
-	case "tool_execution_end":
-		s.recordToolEndLocked(rec.ToolCallID, rec.ToolName, extractToolResultText(rec.Result), rec.IsError)
-	case "agent_settled", "agent_end":
-		s.finalizeStreamingLocked()
-		s.closeToolGroupLocked()
-		if rec.Type == "agent_settled" {
-			s.running = false
-		}
-	}
-}
-
-func (s *protocolSession) handleClaudeStreamLineLocked(line []byte) {
-	var rec struct {
-		Type      string `json:"type"`
-		Subtype   string `json:"subtype"`
-		SessionID string `json:"session_id"`
-		Model     string `json:"model"`
-		IsError   bool   `json:"is_error"`
-		Result    string `json:"result"`
-		Event     *struct {
-			Type  string `json:"type"`
-			Delta *struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"delta"`
-		} `json:"event"`
-		Message *struct {
-			Model   string `json:"model"`
-			Content []struct {
-				Type      string          `json:"type"`
-				ID        string          `json:"id"`
-				ToolUseID string          `json:"tool_use_id"`
-				Text      string          `json:"text"`
-				Name      string          `json:"name"`
-				Input     json.RawMessage `json:"input"`
-				Content   json.RawMessage `json:"content"`
-				IsError   bool            `json:"is_error"`
-			} `json:"content"`
-		} `json:"message"`
-	}
-	if json.Unmarshal(line, &rec) != nil {
-		return
-	}
-	if rec.SessionID != "" {
-		s.sessionID = rec.SessionID
-	}
-	if rec.Model != "" {
-		s.model = rec.Model
-	}
-	switch rec.Type {
-	case "stream_event":
-		if rec.Event != nil && rec.Event.Type == "content_block_delta" && rec.Event.Delta != nil && rec.Event.Delta.Type == "text_delta" {
-			s.appendAssistantDeltaLocked(rec.Event.Delta.Text)
-		}
-	case "user":
-		// Claude emits tool_result blocks inside user records.
-		if rec.Message != nil {
-			for _, b := range rec.Message.Content {
-				if b.Type == "tool_result" {
-					s.recordToolEndLocked(b.ToolUseID, "", extractToolResultText(b.Content), b.IsError)
-				}
-			}
-		}
-	case "assistant":
-		if rec.Message != nil {
-			if rec.Message.Model != "" {
-				s.model = rec.Message.Model
-			}
-			var textParts []string
-			for _, b := range rec.Message.Content {
-				switch b.Type {
-				case "text":
-					if strings.TrimSpace(b.Text) != "" {
-						textParts = append(textParts, b.Text)
-					}
-				case "tool_use":
-					s.recordToolStartLocked(b.ID, b.Name, summarizeToolArgs(b.Input))
-				}
-			}
-			if len(textParts) > 0 {
-				s.setAssistantFinalLocked(strings.Join(textParts, "\n"))
-			}
-		}
-	case "result":
-		s.finalizeStreamingLocked()
-		s.closeToolGroupLocked()
-		s.running = false
-		if rec.IsError && rec.Result != "" {
-			s.lastError = rec.Result
-		}
-	}
-}
-
-func (s *protocolSession) handleCodexExecLineLocked(line []byte) {
-	var rec struct {
-		Type     string `json:"type"`
-		ThreadID string `json:"thread_id"`
-		Message  string `json:"message"`
-		Error    *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-		Item *struct {
-			ID               string          `json:"id"`
-			Type             string          `json:"type"`
-			Text             string          `json:"text"`
-			Tool             string          `json:"tool"`
-			Name             string          `json:"name"`
-			Command          string          `json:"command"`
-			AggregatedOutput string          `json:"aggregated_output"`
-			ExitCode         *int            `json:"exit_code"`
-			Arguments        json.RawMessage `json:"arguments"`
-			Result           json.RawMessage `json:"result"`
-		} `json:"item"`
-	}
-	if json.Unmarshal(line, &rec) != nil {
-		return
-	}
-	switch rec.Type {
-	case "thread.started":
-		if rec.ThreadID != "" {
-			s.sessionID = rec.ThreadID
-		}
-	case "item.started":
-		if rec.Item != nil {
-			switch rec.Item.Type {
-			case "command_execution":
-				s.recordToolStartLocked(rec.Item.ID, "command_execution", rec.Item.Command)
-			case "file_change":
-				s.recordToolStartLocked(rec.Item.ID, "file_change", "")
-			case "mcp_tool_call":
-				name := rec.Item.Tool
-				if name == "" {
-					name = rec.Item.Name
-				}
-				if name == "" {
-					name = "mcp_tool"
-				}
-				s.recordToolStartLocked(rec.Item.ID, name, summarizeToolArgs(rec.Item.Arguments))
-			}
-		}
-	case "item.completed":
-		if rec.Item != nil {
-			switch rec.Item.Type {
-			case "agent_message":
-				if strings.TrimSpace(rec.Item.Text) != "" {
-					s.setAssistantFinalLocked(rec.Item.Text)
-				}
-			case "command_execution":
-				isErr := rec.Item.ExitCode != nil && *rec.Item.ExitCode != 0
-				s.recordToolEndLocked(rec.Item.ID, "command_execution", rec.Item.AggregatedOutput, isErr)
-			case "file_change":
-				s.recordToolEndLocked(rec.Item.ID, "file_change", "", false)
-			case "mcp_tool_call":
-				s.recordToolEndLocked(rec.Item.ID, rec.Item.Tool, extractToolResultText(rec.Item.Result), false)
-			}
-		}
-	case "turn.completed":
-		s.finalizeStreamingLocked()
-		s.closeToolGroupLocked()
-		s.running = false
-	case "turn.failed":
-		s.finalizeStreamingLocked()
-		s.closeToolGroupLocked()
-		s.running = false
-		if rec.Error != nil && rec.Error.Message != "" {
-			s.lastError = rec.Error.Message
-		}
-	case "error":
-		if rec.Message != "" {
-			s.lastError = rec.Message
-		}
-	}
+	s.stopTUIProcess()
 }
 
 func summarizeToolArgs(raw json.RawMessage) string {
