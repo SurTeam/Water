@@ -506,6 +506,25 @@ func (w *EbitengineWindow) measureUIText(family string, size float64, bold bool,
 	return int(tw)
 }
 
+// allocateSidebarHeights caps Hosts, Workspaces, and Agents at 1:5:4 maximum
+// shares (10% / 50% / 40%) of usableH. Sections with less content shrink to
+// their actual height, and no section ever exceeds its maximum share.
+func allocateSidebarHeights(usableH int, needs [3]int) [3]int {
+	if usableH <= 0 {
+		return [3]int{}
+	}
+	caps := [3]int{usableH * 1 / 10, usableH * 5 / 10, 0}
+	caps[2] = max(0, usableH-caps[0]-caps[1])
+
+	var h [3]int
+	for i := 0; i < 3; i++ {
+		if needs[i] > 0 {
+			h[i] = min(needs[i], caps[i])
+		}
+	}
+	return h
+}
+
 func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r image.Rectangle, bg color.NRGBA) {
 	cfg := c.currentConfig()
 	u := cfg.UI
@@ -541,12 +560,54 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		}
 	}
 
-	// Host switcher pills row: All | Local | Remote...
-	topY := r.Min.Y + w.dp(6)
+	// Footer pinned at the bottom of sidebar: + Connect remote & + New workspace (respecting configured button heights).
+	remoteHeight := w.dp(float64(u.SidebarRemoteButtonHeight))
+	workspaceHeight := w.dp(float64(u.SidebarWorkspaceButtonHeight))
+	buttonGap := w.dp(8)
+	bottom := r.Max.Y - w.dp(8)
+	footerTop := bottom - workspaceHeight - buttonGap - remoteHeight
+
+	sectionsTop := r.Min.Y + w.dp(6)
+	sectionsBottom := max(sectionsTop, footerTop-w.dp(8))
+	sepGap := w.dp(8)
+
+	drawOverflowIndicators := func(secRect image.Rectangle, scroll, maxScroll int, sectionName string) {
+		if secRect.Empty() || maxScroll <= 0 {
+			return
+		}
+		indH := w.dp(14)
+		pillW := w.dp(34)
+		cx := (secRect.Min.X + secRect.Max.X) / 2
+		triSize := max(6, w.dp(7))
+		if scroll > 0 {
+			upRect := image.Rect(cx-pillW/2, secRect.Min.Y+w.dp(1), cx+pillW/2, min(secRect.Max.Y, secRect.Min.Y+w.dp(1)+indH))
+			pillBg := mixColor(bg, fg, .12)
+			triClr := mixColor(bg, fg, .78)
+			if w.mouse.In(upRect) {
+				pillBg = mixColor(bg, fg, .20)
+				triClr = fg
+			}
+			w.round(dst, upRect, w.dp(5), pillBg)
+			drawScrollTriangle(dst, image.Pt(cx, (upRect.Min.Y+upRect.Max.Y)/2), triSize, "up", triClr)
+			w.hit(c, upRect, hitSidebarScrollUp, uuid.Nil, sectionName)
+		}
+		if scroll < maxScroll {
+			downRect := image.Rect(cx-pillW/2, max(secRect.Min.Y, secRect.Max.Y-w.dp(1)-indH), cx+pillW/2, secRect.Max.Y-w.dp(1))
+			pillBg := mixColor(bg, fg, .12)
+			triClr := mixColor(bg, fg, .78)
+			if w.mouse.In(downRect) {
+				pillBg = mixColor(bg, fg, .20)
+				triClr = fg
+			}
+			w.round(dst, downRect, w.dp(5), pillBg)
+			drawScrollTriangle(dst, image.Pt(cx, (downRect.Min.Y+downRect.Max.Y)/2), triSize, "down", triClr)
+			w.hit(c, downRect, hitSidebarScrollDown, uuid.Nil, sectionName)
+		}
+	}
+
+	// Pre-layout Host switcher pills to measure Hosts content height.
 	pillH := w.dp(24)
 	pillGap := w.dp(4)
-	px := r.Min.X + padX
-	py := topY
 	maxX := r.Max.X - padX
 
 	type hostPill struct {
@@ -556,6 +617,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		color   color.NRGBA
 		offline bool
 		remote  bool
+		rect    image.Rectangle
 	}
 	pills := make([]hostPill, 0, len(hosts)+1)
 	pills = append(pills, hostPill{id: uuid.Nil, label: c.tr("All"), kind: "all"})
@@ -574,82 +636,29 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 			remote:  host.entry.Kind == "remote",
 		})
 	}
-	for _, pill := range pills {
+	px := r.Min.X + padX
+	py := 0
+	for i := range pills {
+		pill := &pills[i]
 		tw := w.measureUIText(u.UIFontFamily, 11, true, pill.label)
 		pw := tw + w.dp(16)
 		if pill.offline {
-			pw += w.dp(10) // error/offline status dot
+			pw += w.dp(10)
 		}
 		if pill.remote {
-			pw += w.dp(14) // disconnect × button
+			pw += w.dp(14)
 		}
 		pw = min(pw, max(w.dp(44), maxX-(r.Min.X+padX)))
 		if px > r.Min.X+padX && px+pw > maxX {
 			px = r.Min.X + padX
 			py += pillH + pillGap
 		}
-		pr := image.Rect(px, py, min(maxX, px+pw), py+pillH)
-		selected := w.sidebarHostFilter == pill.id
-		borderW := max(1, w.dp(1))
-		if pill.kind != "all" {
-			if selected {
-				w.roundBordered(dst, pr, w.dp(6), borderW, mixColor(bg, pill.color, .75), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
-			} else if w.mouse.In(pr) {
-				w.roundBordered(dst, pr, w.dp(6), borderW, mixColor(bg, pill.color, .45), mixColor(bg, fg, .06))
-			} else {
-				w.roundBordered(dst, pr, w.dp(6), borderW, mixColor(bg, pill.color, .28), configColor(t.SidebarConnectionBackground, 0x1f1f22))
-			}
-		} else if selected {
-			w.roundBordered(dst, pr, w.dp(6), borderW, configColor(t.SidebarConnectionActiveBorder, 0x44444d), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
-		} else if w.mouse.In(pr) {
-			w.round(dst, pr, w.dp(6), mixColor(bg, fg, .06))
-		}
-		labelMinX := pr.Min.X + w.dp(7)
-		labelMaxX := pr.Max.X - w.dp(7)
-		if pill.offline {
-			dotClr := configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
-			if dst != nil {
-				vector.FillCircle(dst, float32(labelMinX+w.dp(3)), float32(pr.Min.Y+pr.Dy()/2), float32(max(2, w.dp(2.5))), dotClr, true)
-			}
-			labelMinX += w.dp(9)
-		}
-		if pill.remote {
-			labelMaxX -= w.dp(14)
-		}
-		lblClr := muted
-		if pill.offline {
-			lblClr = configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
-		} else if selected {
-			lblClr = fg
-		} else if pill.kind != "all" {
-			lblClr = mixColor(fg, pill.color, .35)
-		}
-		w.sidebarLabel(dst, c, image.Rect(labelMinX, pr.Min.Y, max(labelMinX, labelMaxX), pr.Max.Y), pill.label, 11, lblClr, selected, "left")
-		w.hit(c, pr, hitSidebarHostFilter, pill.id, pill.kind)
-		if pill.remote {
-			dr := image.Rect(pr.Max.X-w.dp(18), pr.Min.Y, pr.Max.X-w.dp(2), pr.Max.Y)
-			w.centeredLabel(dst, c, dr, "×", 10.5, muted, false)
-			w.hit(c, dr, hitDisconnectConnection, pill.id, "")
-		}
-		px = pr.Max.X + pillGap
+		pill.rect = image.Rect(px, py, min(maxX, px+pw), py+pillH)
+		px = pill.rect.Max.X + pillGap
 	}
+	hostsContentH := py + pillH + w.dp(4)
 
-	switcherBottom := py + pillH + w.dp(8)
-	nativeRect(dst, image.Rect(r.Min.X+padX, switcherBottom, r.Max.X-padX, switcherBottom+1), hairline)
-
-	// Footer pinned at the bottom of sidebar: + Connect remote & + New workspace (respecting configured button heights).
-	remoteHeight := w.dp(float64(u.SidebarRemoteButtonHeight))
-	workspaceHeight := w.dp(float64(u.SidebarWorkspaceButtonHeight))
-	buttonGap := w.dp(8)
-	bottom := r.Max.Y - w.dp(8)
-	footerTop := bottom - workspaceHeight - buttonGap - remoteHeight
-	list := image.Rect(r.Min.X, switcherBottom+w.dp(6), r.Max.X-1, max(switcherBottom+w.dp(6), footerTop-w.dp(8)))
-	fullList := list
 	split := u.SidebarAgentMode == "split"
-	if split {
-		list.Max.Y = list.Min.Y + list.Dy()/2 - w.dp(6)
-	}
-	v.sidebarRect = list
 
 	// Collect visible hosts according to filter.
 	visibleHosts := hosts
@@ -805,78 +814,164 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		wsItems = orderSidebarWorkspaces(wsItems, w.sidebarWorkspaceOrder)
 	}
 
-	// Calculate scroll content height.
-	const maxFoldedWorkspaces = 6
-	const maxFoldedNeedsYou = 4
+	// Compute content heights for Workspaces & Agents, then allocate heights with 1:5:4 max share.
 	visibleWS := wsItems
-	hiddenWS := 0
-	if len(wsItems) > maxFoldedWorkspaces && !w.sidebarWorkspacesExpanded {
-		visibleWS = wsItems[:maxFoldedWorkspaces]
-		hiddenWS = len(wsItems) - maxFoldedWorkspaces
-	}
-	visibleNeeds := needsYou
-	hiddenNeeds := 0
-	if len(needsYou) > maxFoldedNeedsYou && !w.sidebarNeedsYouExpanded {
-		visibleNeeds = needsYou[:maxFoldedNeedsYou]
-		hiddenNeeds = len(needsYou) - maxFoldedNeedsYou
-	}
-
+	sectionW := max(1, r.Dx()-1)
 	cols := 2
-	if list.Dx() < w.dp(190) {
+	if sectionW < w.dp(190) {
 		cols = 1
 	}
 	cardGap := w.dp(6)
 	cardH := w.dp(52)
 	sectionHdrH := w.dp(20)
-	moreBtnH := w.dp(22)
+	hdrPad := w.dp(4)
 	agentRowH := w.dp(28)
 	agentRowGap := w.dp(2)
-	sectionGap := w.dp(12)
+	sectionGap := w.dp(10)
 
+	wsHeaderH := sectionHdrH + hdrPad
 	wsRows := (len(visibleWS) + cols - 1) / cols
-	totalH := sectionHdrH + w.dp(4)
+	wsCardsContentH := 0
 	if wsRows > 0 {
-		totalH += wsRows*cardH + max(0, wsRows-1)*cardGap
+		wsCardsContentH = wsRows*cardH + max(0, wsRows-1)*cardGap + w.dp(6)
 	}
-	if hiddenWS > 0 || (w.sidebarWorkspacesExpanded && len(wsItems) > maxFoldedWorkspaces) {
-		totalH += w.dp(4) + moreBtnH
+	wsTotalNeedH := wsHeaderH + wsCardsContentH
+
+	hasAgents := len(needsYou) > 0 || len(working) > 0 || len(otherAgents) > 0
+	agentsHeaderH := sectionHdrH + hdrPad
+	agentsRowsContentH := 0
+	if !split && hasAgents {
+		onlyOther := len(needsYou) == 0 && len(working) == 0
+		addGroupHeight := func(count int, withSubHeader bool) {
+			if count == 0 {
+				return
+			}
+			if agentsRowsContentH > 0 {
+				agentsRowsContentH += sectionGap
+			}
+			if withSubHeader {
+				agentsRowsContentH += sectionHdrH + w.dp(2)
+			}
+			agentsRowsContentH += count*(agentRowH+agentRowGap)
+		}
+		addGroupHeight(len(needsYou), true)
+		addGroupHeight(len(working), true)
+		addGroupHeight(len(otherAgents), !onlyOther)
+		agentsRowsContentH += w.dp(6)
 	}
-	if len(visibleNeeds) > 0 {
-		totalH += sectionGap + sectionHdrH + w.dp(2) + len(visibleNeeds)*(agentRowH+agentRowGap)
-		if hiddenNeeds > 0 || (w.sidebarNeedsYouExpanded && len(needsYou) > maxFoldedNeedsYou) {
-			totalH += w.dp(2) + moreBtnH
+	agentsTotalNeedH := 0
+	if split {
+		agentsTotalNeedH = max(0, (sectionsBottom-sectionsTop)*4/10)
+	} else if hasAgents {
+		agentsTotalNeedH = agentsHeaderH + agentsRowsContentH
+	}
+
+	sepCount := 1
+	if agentsTotalNeedH > 0 {
+		sepCount = 2
+	}
+	usableH := max(0, (sectionsBottom-sectionsTop)-sepCount*sepGap)
+	alloc := allocateSidebarHeights(usableH, [3]int{hostsContentH, wsTotalNeedH, agentsTotalNeedH})
+
+	hostsRect := image.Rect(r.Min.X, sectionsTop, r.Max.X-1, sectionsTop+alloc[0])
+	wsTop := hostsRect.Max.Y + sepGap
+	wsRect := image.Rect(r.Min.X, wsTop, r.Max.X-1, wsTop+alloc[1])
+	agentsTop := wsRect.Max.Y + sepGap
+	agentsRect := image.Rect(r.Min.X, agentsTop, r.Max.X-1, agentsTop+alloc[2])
+
+	// Section 0 (max 10%): Scrollable Host switcher pills.
+	v.sidebarHostsRect = hostsRect
+	v.sidebarHostsContentHeight = hostsContentH
+	hostsMaxScroll := max(0, hostsContentH-hostsRect.Dy())
+	v.sidebarHostsScroll = min(max(0, v.sidebarHostsScroll), hostsMaxScroll)
+
+	var hostsImg *ebiten.Image
+	if dst != nil && !hostsRect.Empty() {
+		hostsImg = dst.SubImage(hostsRect.Intersect(dst.Bounds())).(*ebiten.Image)
+	}
+	hostsHitStart := len(c.hitRegions)
+	for _, pill := range pills {
+		pr := pill.rect.Add(image.Pt(0, hostsRect.Min.Y-v.sidebarHostsScroll))
+		if pr.Max.Y < hostsRect.Min.Y || pr.Min.Y > hostsRect.Max.Y {
+			continue
+		}
+		selected := w.sidebarHostFilter == pill.id
+		borderW := max(1, w.dp(1))
+		if pill.kind != "all" {
+			if selected {
+				w.roundBordered(hostsImg, pr, w.dp(6), borderW, mixColor(bg, pill.color, .75), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
+			} else if w.mouse.In(pr) && pr.Overlaps(hostsRect) {
+				w.roundBordered(hostsImg, pr, w.dp(6), borderW, mixColor(bg, pill.color, .45), mixColor(bg, fg, .06))
+			} else {
+				w.roundBordered(hostsImg, pr, w.dp(6), borderW, mixColor(bg, pill.color, .28), configColor(t.SidebarConnectionBackground, 0x1f1f22))
+			}
+		} else if selected {
+			w.roundBordered(hostsImg, pr, w.dp(6), borderW, configColor(t.SidebarConnectionActiveBorder, 0x44444d), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
+		} else if w.mouse.In(pr) && pr.Overlaps(hostsRect) {
+			w.round(hostsImg, pr, w.dp(6), mixColor(bg, fg, .06))
+		}
+		labelMinX := pr.Min.X + w.dp(7)
+		labelMaxX := pr.Max.X - w.dp(7)
+		if pill.offline {
+			dotClr := configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
+			if hostsImg != nil {
+				vector.FillCircle(hostsImg, float32(labelMinX+w.dp(3)), float32(pr.Min.Y+pr.Dy()/2), float32(max(2, w.dp(2.5))), dotClr, true)
+			}
+			labelMinX += w.dp(9)
+		}
+		if pill.remote {
+			labelMaxX -= w.dp(14)
+		}
+		lblClr := muted
+		if pill.offline {
+			lblClr = configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
+		} else if selected {
+			lblClr = fg
+		} else if pill.kind != "all" {
+			lblClr = mixColor(fg, pill.color, .35)
+		}
+		w.sidebarLabel(hostsImg, c, image.Rect(labelMinX, pr.Min.Y, max(labelMinX, labelMaxX), pr.Max.Y), pill.label, 11, lblClr, selected, "left")
+		w.hit(c, pr, hitSidebarHostFilter, pill.id, pill.kind)
+		if pill.remote {
+			dr := image.Rect(pr.Max.X-w.dp(18), pr.Min.Y, pr.Max.X-w.dp(2), pr.Max.Y)
+			w.centeredLabel(hostsImg, c, dr, "×", 10.5, muted, false)
+			w.hit(c, dr, hitDisconnectConnection, pill.id, "")
 		}
 	}
-	if len(working) > 0 {
-		totalH += sectionGap + sectionHdrH + w.dp(2) + len(working)*(agentRowH+agentRowGap)
+	for i := hostsHitStart; i < len(c.hitRegions); i++ {
+		c.hitRegions[i].Rect = c.hitRegions[i].Rect.Intersect(hostsRect)
 	}
-	if len(otherAgents) > 0 {
-		totalH += sectionGap + sectionHdrH + w.dp(2) + len(otherAgents)*(agentRowH+agentRowGap)
+	drawOverflowIndicators(hostsRect, v.sidebarHostsScroll, hostsMaxScroll, "hosts")
+	nativeRect(dst, image.Rect(r.Min.X+padX, hostsRect.Max.Y+sepGap/2, r.Max.X-padX, hostsRect.Max.Y+sepGap/2+1), hairline)
+
+	// Section 1 (max 50%): Pinned "Workspaces" header + scrollable 2-column card grid.
+	if wsRect.Dy() > 0 {
+		w.sidebarLabel(dst, c, image.Rect(wsRect.Min.X+padX, wsRect.Min.Y, wsRect.Max.X-padX, min(wsRect.Max.Y, wsRect.Min.Y+sectionHdrH)), c.tr("Workspaces"), 10.5, subtle, false, "left")
 	}
-	totalH += w.dp(12)
+	wsListRect := image.Rect(wsRect.Min.X, min(wsRect.Max.Y, wsRect.Min.Y+wsHeaderH), wsRect.Max.X, wsRect.Max.Y)
+	v.sidebarWorkspacesRect = wsListRect
+	v.sidebarRect = wsListRect
+	v.sidebarWorkspacesContentHeight = wsCardsContentH
+	v.sidebarContentHeight = wsCardsContentH
+	wsMaxScroll := max(0, wsCardsContentH-wsListRect.Dy())
+	v.sidebarWorkspacesScroll = min(max(0, v.sidebarWorkspacesScroll), wsMaxScroll)
+	v.sidebarScroll = v.sidebarWorkspacesScroll
 
-	v.sidebarContentHeight = totalH
-	v.sidebarScroll = min(max(0, v.sidebarScroll), max(0, totalH-list.Dy()))
-
-	var content *ebiten.Image
-	if dst != nil && !list.Empty() {
-		content = dst.SubImage(list.Intersect(dst.Bounds())).(*ebiten.Image)
+	var wsImg *ebiten.Image
+	if dst != nil && !wsListRect.Empty() {
+		wsImg = dst.SubImage(wsListRect.Intersect(dst.Bounds())).(*ebiten.Image)
 	}
-	hitStart := len(c.hitRegions)
-	y := list.Min.Y - v.sidebarScroll
+	wsHitStart := len(c.hitRegions)
+	y := wsListRect.Min.Y - v.sidebarWorkspacesScroll
 
-	// Section 1: Workspaces 2-column card grid.
-	w.sidebarLabel(content, c, image.Rect(list.Min.X+padX, y, list.Max.X-padX, y+sectionHdrH), c.tr("Workspaces"), 10.5, subtle, false, "left")
-	y += sectionHdrH + w.dp(4)
-
-	gridW := max(1, list.Dx()-2*padX)
+	gridW := max(1, wsListRect.Dx()-2*padX)
 	cardW := (gridW - (cols-1)*cardGap) / cols
 	gridTop := y
 	wsCards := make([]sidebarWorkspaceCardLayout, 0, len(visibleWS))
 	for i, item := range visibleWS {
 		col := i % cols
 		rowIdx := i / cols
-		cx0 := list.Min.X + padX + col*(cardW+cardGap)
+		cx0 := wsListRect.Min.X + padX + col*(cardW+cardGap)
 		cy0 := y + rowIdx*(cardH+cardGap)
 		card := image.Rect(cx0, cy0, cx0+cardW, cy0+cardH)
 		wsCards = append(wsCards, sidebarWorkspaceCardLayout{
@@ -892,7 +987,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		if item.selected {
 			cardBg = configColor(t.SidebarWorkspaceActiveBackground, 0x2a2a2f)
 			cardBorder = mixColor(baseBorder, hostClr, .82)
-		} else if w.mouse.In(card) && card.Overlaps(list) {
+		} else if w.mouse.In(card) && card.Overlaps(wsListRect) {
 			cardBg = mixColor(baseBg, fg, .05)
 			cardBorder = mixColor(baseBorder, hostClr, .55)
 		}
@@ -902,14 +997,14 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		if w.drag != nil && w.drag.kind == hitWorkspace && w.drag.moved && w.drag.hit.ID == item.ws.ID && w.drag.hit.Label == item.host.entry.ID.String() {
 			cardBg = mixColor(cardBg, bg, .40)
 		}
-		w.roundBordered(content, card, w.dp(9), max(1, w.dp(1)), cardBorder, cardBg)
+		w.roundBordered(wsImg, card, w.dp(9), max(1, w.dp(1)), cardBorder, cardBg)
 
 		// Left monogram icon tile tinted with the host's distinct color.
 		iconSize := w.dp(24)
 		iconRect := image.Rect(card.Min.X+w.dp(7), card.Min.Y+(card.Dy()-iconSize)/2, card.Min.X+w.dp(7)+iconSize, card.Min.Y+(card.Dy()+iconSize)/2)
 		iconBg := mixColor(cardBg, hostClr, .20)
-		w.round(content, iconRect, w.dp(6), iconBg)
-		w.centeredLabel(content, c, iconRect, workspaceMonogram(item.ws.Title), 10.5, hostClr, true)
+		w.round(wsImg, iconRect, w.dp(6), iconBg)
+		w.centeredLabel(wsImg, c, iconRect, workspaceMonogram(item.ws.Title), 10.5, hostClr, true)
 
 		// Right side: bold high-contrast title on top, subtitle (tabs + host tag) below.
 		textMinX := iconRect.Max.X + w.dp(7)
@@ -923,7 +1018,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		if item.selected {
 			titleClr = fg
 		}
-		w.sidebarLabel(content, c, titleRect, item.ws.Title, 11.5, titleClr, true, "left")
+		w.sidebarLabel(wsImg, c, titleRect, item.ws.Title, 11.5, titleClr, true, "left")
 
 		// Subtitle: tab count + running agents + host distinction in All mode.
 		tabCount := len(item.ws.Tabs)
@@ -948,17 +1043,17 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		if item.offline {
 			subClr = configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
 		}
-		w.sidebarLabel(content, c, subRect, subText, 9.5, subClr, false, "left")
+		w.sidebarLabel(wsImg, c, subRect, subText, 9.5, subClr, false, "left")
 
 		// Show status indicator dot only on connection error / offline state.
-		if item.offline && content != nil {
+		if item.offline && wsImg != nil {
 			errClr := configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
-			vector.FillCircle(content, float32(card.Max.X-w.dp(7)), float32(card.Min.Y+w.dp(8)), float32(max(2, w.dp(2.5))), errClr, true)
+			vector.FillCircle(wsImg, float32(card.Max.X-w.dp(7)), float32(card.Min.Y+w.dp(8)), float32(max(2, w.dp(2.5))), errClr, true)
 		}
 		if item.longRuns > 0 {
 			badge := image.Rect(card.Max.X-w.dp(20), card.Max.Y-w.dp(16), card.Max.X-w.dp(4), card.Max.Y-w.dp(4))
-			w.round(content, badge, w.dp(4), mixColor(cardBg, accent, .22))
-			w.centeredLabel(content, c, badge, fmt.Sprint(item.longRuns), 8.5, accent, true)
+			w.round(wsImg, badge, w.dp(4), mixColor(cardBg, accent, .22))
+			w.centeredLabel(wsImg, c, badge, fmt.Sprint(item.longRuns), 8.5, accent, true)
 		}
 
 		w.hit(c, card, hitWorkspace, item.ws.ID, item.host.entry.ID.String())
@@ -968,88 +1063,15 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	}
 	w.sidebarWorkspaceCards = wsCards
 	w.sidebarWorkspaceCols = cols
-	w.sidebarWorkspaceGridRect = image.Rect(list.Min.X, gridTop, list.Max.X, y).Intersect(list)
-	if hiddenWS > 0 || (w.sidebarWorkspacesExpanded && len(wsItems) > maxFoldedWorkspaces) {
-		y += w.dp(4)
-		moreRect := image.Rect(list.Min.X+padX, y, list.Max.X-padX, y+moreBtnH)
-		moreLabel := c.tr("Show less")
-		if hiddenWS > 0 {
-			moreLabel = c.trf("%d more", hiddenWS)
-		}
-		if w.mouse.In(moreRect) && moreRect.Overlaps(list) {
-			w.round(content, moreRect, w.dp(6), mixColor(bg, fg, .05))
-		}
-		w.centeredLabel(content, c, moreRect, moreLabel, 10.5, subtle, false)
-		w.hit(c, moreRect, hitSidebarToggleWorkspaces, uuid.Nil, "")
-		y += moreBtnH
-	}
+	w.sidebarWorkspaceGridRect = image.Rect(wsListRect.Min.X, gridTop, wsListRect.Max.X, y).Intersect(wsListRect)
 
-	// Helper to render an agent group section.
-	drawAgentGroup := func(header string, items []sidebarAgentItem, groupKind string) {
-		y += sectionGap
-		w.sidebarLabel(content, c, image.Rect(list.Min.X+padX, y, list.Max.X-padX, y+sectionHdrH), header, 10.5, subtle, false, "left")
-		y += sectionHdrH + w.dp(2)
-		for _, it := range items {
-			row := image.Rect(list.Min.X+padX, y, list.Max.X-padX, y+agentRowH)
-			rowBg := color.NRGBA{}
-			if it.focused {
-				rowBg = configColor(t.SidebarAgentActiveBackground, 0x26262b)
-			} else if w.mouse.In(row) && row.Overlaps(list) {
-				rowBg = mixColor(bg, fg, .04)
-			}
-			if rowBg.A > 0 {
-				w.round(content, row, w.dp(7), rowBg)
-			}
-			w.drawGroupedAgentRow(c, content, row, it, groupKind, inAllMode, bg, fg, muted, subtle, accent)
-			if it.managedID != uuid.Nil {
-				w.hit(c, row, hitManagedAgent, it.managedID, it.host.entry.ID.String()+":"+it.managedWS.String())
-			} else {
-				w.hit(c, row, hitAgent, it.agent.pane, it.host.entry.ID.String()+":"+it.agent.tab.String())
-			}
-			y += agentRowH + agentRowGap
-		}
-	}
-
-	// Section 2: Needs you (Paused / Error).
-	if len(visibleNeeds) > 0 {
-		drawAgentGroup(c.tr("Needs you"), visibleNeeds, "needs")
-		if hiddenNeeds > 0 || (w.sidebarNeedsYouExpanded && len(needsYou) > maxFoldedNeedsYou) {
-			y += w.dp(2)
-			moreRect := image.Rect(list.Min.X+padX, y, list.Max.X-padX, y+moreBtnH)
-			moreLabel := c.tr("Show less")
-			if hiddenNeeds > 0 {
-				moreLabel = c.trf("%d more", hiddenNeeds)
-			}
-			if w.mouse.In(moreRect) && moreRect.Overlaps(list) {
-				w.round(content, moreRect, w.dp(6), mixColor(bg, fg, .05))
-			}
-			w.centeredLabel(content, c, moreRect, moreLabel, 10.5, subtle, false)
-			w.hit(c, moreRect, hitSidebarToggleNeedsYou, uuid.Nil, "")
-			y += moreBtnH
-		}
-	}
-
-	// Section 3: Working (Running).
-	if len(working) > 0 {
-		drawAgentGroup(c.tr("Working"), working, "working")
-	}
-
-	// Section 4: Other agents (Completed / Idle / Unknown / Offline).
-	if len(otherAgents) > 0 {
-		otherTitle := c.tr("Other agents")
-		if len(needsYou) == 0 && len(working) == 0 {
-			otherTitle = c.tr("Agents")
-		}
-		drawAgentGroup(otherTitle, otherAgents, "other")
-	}
-
-	// Clip scrollable hit regions to list viewport.
-	for i := hitStart; i < len(c.hitRegions); i++ {
-		c.hitRegions[i].Rect = c.hitRegions[i].Rect.Intersect(list)
+	// Clip workspace hit regions to wsListRect.
+	for i := wsHitStart; i < len(c.hitRegions); i++ {
+		c.hitRegions[i].Rect = c.hitRegions[i].Rect.Intersect(wsListRect)
 	}
 
 	// Workspace drag reorder indicator.
-	if w.drag != nil && w.drag.kind == hitWorkspace && w.drag.moved && content != nil {
+	if w.drag != nil && w.drag.kind == hitWorkspace && w.drag.moved && wsImg != nil {
 		if slot, ok := workspaceDropSlot(w.sidebarWorkspaceCards, w.sidebarWorkspaceGridRect, w.mouse, w.sidebarWorkspaceCols); ok {
 			indClr := configColor(t.SidebarDragIndicatorColor, 0x8eaeed)
 			bar := max(2, w.dp(3))
@@ -1057,32 +1079,101 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 				if slot < len(w.sidebarWorkspaceCards) {
 					cr := w.sidebarWorkspaceCards[slot].rect
 					x0 := cr.Min.X - cardGap/2 - bar/2
-					nativeRect(content, image.Rect(x0, cr.Min.Y+w.dp(4), x0+bar, cr.Max.Y-w.dp(4)), indClr)
+					nativeRect(wsImg, image.Rect(x0, cr.Min.Y+w.dp(4), x0+bar, cr.Max.Y-w.dp(4)), indClr)
 				} else if len(w.sidebarWorkspaceCards) > 0 {
 					cr := w.sidebarWorkspaceCards[len(w.sidebarWorkspaceCards)-1].rect
 					x0 := cr.Max.X + cardGap/2 - bar/2
-					nativeRect(content, image.Rect(x0, cr.Min.Y+w.dp(4), x0+bar, cr.Max.Y-w.dp(4)), indClr)
+					nativeRect(wsImg, image.Rect(x0, cr.Min.Y+w.dp(4), x0+bar, cr.Max.Y-w.dp(4)), indClr)
 				}
 			} else {
 				if slot < len(w.sidebarWorkspaceCards) {
 					cr := w.sidebarWorkspaceCards[slot].rect
 					y0 := cr.Min.Y - cardGap/2 - bar/2
-					nativeRect(content, image.Rect(cr.Min.X+w.dp(4), y0, cr.Max.X-w.dp(4), y0+bar), indClr)
+					nativeRect(wsImg, image.Rect(cr.Min.X+w.dp(4), y0, cr.Max.X-w.dp(4), y0+bar), indClr)
 				} else if len(w.sidebarWorkspaceCards) > 0 {
 					cr := w.sidebarWorkspaceCards[len(w.sidebarWorkspaceCards)-1].rect
 					y0 := cr.Max.Y + cardGap/2 - bar/2
-					nativeRect(content, image.Rect(cr.Min.X+w.dp(4), y0, cr.Max.X-w.dp(4), y0+bar), indClr)
+					nativeRect(wsImg, image.Rect(cr.Min.X+w.dp(4), y0, cr.Max.X-w.dp(4), y0+bar), indClr)
 				}
 			}
 		}
 	}
+	drawOverflowIndicators(wsListRect, v.sidebarWorkspacesScroll, wsMaxScroll, "workspaces")
+
+	// Section 2 (max 40%): Pinned "Agents" header + scrollable Agents list.
+	if agentsRect.Dy() > 0 {
+		nativeRect(dst, image.Rect(r.Min.X+padX, wsRect.Max.Y+sepGap/2, r.Max.X-padX, wsRect.Max.Y+sepGap/2+1), hairline)
+	}
+	if split {
+		v.sidebarAgentsRect = agentsRect
+		v.sidebarAgentsContentHeight = 0
+		lower := image.Rect(agentsRect.Min.X+padX, agentsRect.Min.Y, agentsRect.Max.X-padX, agentsRect.Max.Y)
+		w.drawAgentShelf(c, dst, lower, visibleHosts, bg)
+	} else if hasAgents && agentsRect.Dy() > 0 {
+		w.sidebarLabel(dst, c, image.Rect(agentsRect.Min.X+padX, agentsRect.Min.Y, agentsRect.Max.X-padX, min(agentsRect.Max.Y, agentsRect.Min.Y+sectionHdrH)), c.tr("Agents"), 10.5, subtle, false, "left")
+		agentsListRect := image.Rect(agentsRect.Min.X, min(agentsRect.Max.Y, agentsRect.Min.Y+agentsHeaderH), agentsRect.Max.X, agentsRect.Max.Y)
+		v.sidebarAgentsRect = agentsListRect
+		v.sidebarAgentsContentHeight = agentsRowsContentH
+		agentsMaxScroll := max(0, agentsRowsContentH-agentsListRect.Dy())
+		v.sidebarAgentsScroll = min(max(0, v.sidebarAgentsScroll), agentsMaxScroll)
+
+		var agentsImg *ebiten.Image
+		if dst != nil && !agentsListRect.Empty() {
+			agentsImg = dst.SubImage(agentsListRect.Intersect(dst.Bounds())).(*ebiten.Image)
+		}
+		agentsHitStart := len(c.hitRegions)
+		ay := agentsListRect.Min.Y - v.sidebarAgentsScroll
+		firstGroup := true
+		onlyOther := len(needsYou) == 0 && len(working) == 0
+		drawAgentGroup := func(header string, items []sidebarAgentItem, groupKind string, showSubHeader bool) {
+			if !firstGroup {
+				ay += sectionGap
+			}
+			firstGroup = false
+			if showSubHeader {
+				w.sidebarLabel(agentsImg, c, image.Rect(agentsListRect.Min.X+padX, ay, agentsListRect.Max.X-padX, ay+sectionHdrH), header, 10, subtle, false, "left")
+				ay += sectionHdrH + w.dp(2)
+			}
+			for _, it := range items {
+				row := image.Rect(agentsListRect.Min.X+padX, ay, agentsListRect.Max.X-padX, ay+agentRowH)
+				rowBg := color.NRGBA{}
+				if it.focused {
+					rowBg = configColor(t.SidebarAgentActiveBackground, 0x26262b)
+				} else if w.mouse.In(row) && row.Overlaps(agentsListRect) {
+					rowBg = mixColor(bg, fg, .04)
+				}
+				if rowBg.A > 0 {
+					w.round(agentsImg, row, w.dp(7), rowBg)
+				}
+				w.drawGroupedAgentRow(c, agentsImg, row, it, groupKind, inAllMode, bg, fg, muted, subtle, accent)
+				if it.managedID != uuid.Nil {
+					w.hit(c, row, hitManagedAgent, it.managedID, it.host.entry.ID.String()+":"+it.managedWS.String())
+				} else {
+					w.hit(c, row, hitAgent, it.agent.pane, it.host.entry.ID.String()+":"+it.agent.tab.String())
+				}
+				ay += agentRowH + agentRowGap
+			}
+		}
+		if len(needsYou) > 0 {
+			drawAgentGroup(c.tr("Needs you"), needsYou, "needs", true)
+		}
+		if len(working) > 0 {
+			drawAgentGroup(c.tr("Working"), working, "working", true)
+		}
+		if len(otherAgents) > 0 {
+			drawAgentGroup(c.tr("Other agents"), otherAgents, "other", !onlyOther)
+		}
+		for i := agentsHitStart; i < len(c.hitRegions); i++ {
+			c.hitRegions[i].Rect = c.hitRegions[i].Rect.Intersect(agentsListRect)
+		}
+		drawOverflowIndicators(agentsListRect, v.sidebarAgentsScroll, agentsMaxScroll, "agents")
+	} else {
+		v.sidebarAgentsRect = image.Rectangle{}
+		v.sidebarAgentsContentHeight = 0
+		v.sidebarAgentsScroll = 0
+	}
 
 	// Pinned bottom action buttons: + Connect remote & + New workspace.
-	if split {
-		lower := image.Rect(fullList.Min.X+padX, list.Max.Y+w.dp(12), fullList.Max.X-padX, fullList.Max.Y)
-		nativeRect(dst, image.Rect(fullList.Min.X+padX, list.Max.Y+w.dp(6), fullList.Max.X-padX, list.Max.Y+w.dp(6)+1), hairline)
-		w.drawAgentShelf(c, dst, lower, visibleHosts, bg)
-	}
 	nativeRect(dst, image.Rect(r.Min.X+padX, footerTop-w.dp(5), r.Max.X-padX, footerTop-w.dp(4)), hairline)
 	rmBtn := image.Rect(r.Min.X+padX, footerTop, r.Max.X-padX, footerTop+remoteHeight)
 	wsBtn := image.Rect(r.Min.X+padX, bottom-workspaceHeight, r.Max.X-padX, bottom)

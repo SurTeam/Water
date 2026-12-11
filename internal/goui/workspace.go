@@ -136,6 +136,10 @@ const (
 	hitPreviewZoomReset
 	hitDisconnectConfirm
 	hitDisconnectCancel
+	hitSidebarScrollUp
+	hitSidebarScrollDown
+	hitTabScrollLeft
+	hitTabScrollRight
 )
 
 type automationHit struct {
@@ -1015,6 +1019,14 @@ func automationHitKindName(kind automationHitKind) string {
 		return "disconnect_confirm"
 	case hitDisconnectCancel:
 		return "disconnect_cancel"
+	case hitSidebarScrollUp:
+		return "sidebar_scroll_up"
+	case hitSidebarScrollDown:
+		return "sidebar_scroll_down"
+	case hitTabScrollLeft:
+		return "tab_scroll_left"
+	case hitTabScrollRight:
+		return "tab_scroll_right"
 	case hitSettings:
 		return "settings"
 	case hitSettingsControl:

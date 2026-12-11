@@ -719,11 +719,34 @@ func (w *EbitengineWindow) handleFileUpClick(c *WorkspaceClient) {
 	}
 }
 
-func (w *EbitengineWindow) resolvePaneCWD(c *WorkspaceClient, paneID uuid.UUID) string {
+func isHomeDir(dir string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	return filepath.Clean(dir) == filepath.Clean(home)
+}
+
+func workspaceNameForDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(dir)
+	if isHomeDir(cleaned) {
+		return "~"
+	}
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return ""
+	}
+	return base
+}
+
+func (w *EbitengineWindow) resolveLivePaneOSC7(c *WorkspaceClient, paneID uuid.UUID) string {
 	if c == nil {
 		return ""
 	}
-	// Prefer live OSC 7 WorkingDirectoryURI from the pane's terminal emulator.
 	if pane, ok := w.view(c).panes[paneID]; ok && pane.term != nil {
 		pane.term.mu.RLock()
 		uri := pane.term.snapshot.WorkingDirectoryURI
@@ -731,6 +754,17 @@ func (w *EbitengineWindow) resolvePaneCWD(c *WorkspaceClient, paneID uuid.UUID) 
 		if u, err := url.Parse(uri); err == nil && u.Scheme == "file" && filepath.IsAbs(u.Path) {
 			return filepath.Clean(u.Path)
 		}
+	}
+	return ""
+}
+
+func (w *EbitengineWindow) resolvePaneCWD(c *WorkspaceClient, paneID uuid.UUID) string {
+	if c == nil {
+		return ""
+	}
+	// Prefer live OSC 7 WorkingDirectoryURI from the pane's terminal emulator.
+	if live := w.resolveLivePaneOSC7(c, paneID); live != "" {
+		return live
 	}
 	c.mu.RLock()
 	state := c.state
@@ -815,7 +849,11 @@ func (w *EbitengineWindow) applyWorkspaceDefaultFromPane(c *WorkspaceClient, wsI
 	if c == nil || wsID == uuid.Nil || paneID == uuid.Nil {
 		return
 	}
-	reported := w.resolvePaneCWD(c, paneID)
+	liveOSC7 := w.resolveLivePaneOSC7(c, paneID)
+	reported := liveOSC7
+	if reported == "" {
+		reported = w.resolvePaneCWD(c, paneID)
+	}
 	applyDir := func(dir string) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
@@ -823,22 +861,22 @@ func (w *EbitengineWindow) applyWorkspaceDefaultFromPane(c *WorkspaceClient, wsI
 		}
 		dir = filepath.Clean(dir)
 		c.SetWorkspaceDefaultCWD(wsID, dir)
-		if base := filepath.Base(dir); base != "" && base != "." && base != string(filepath.Separator) && c.session != nil {
+		if title := workspaceNameForDir(dir); title != "" && c.session != nil {
 			_ = c.session.DispatchAsync(map[string]any{
 				"type":         "workspace.rename",
 				"workspace_id": wsID,
-				"title":        base,
+				"title":        title,
 			})
 		}
-			w.chatMu.Lock()
-			rf := w.rightFiles
-			w.chatMu.Unlock()
-			if rf != nil {
-				rf.mu.Lock()
-				rf.rootDir = ""
-				rf.currentDir = ""
-				rf.mu.Unlock()
-			}
+		w.chatMu.Lock()
+		rf := w.rightFiles
+		w.chatMu.Unlock()
+		if rf != nil {
+			rf.mu.Lock()
+			rf.rootDir = ""
+			rf.currentDir = ""
+			rf.mu.Unlock()
+		}
 		w.invalidateOutput()
 	}
 	if c.session == nil {
@@ -854,7 +892,14 @@ func (w *EbitengineWindow) applyWorkspaceDefaultFromPane(c *WorkspaceClient, wsI
 			CWD string `json:"cwd"`
 		}
 		if err := c.session.Dispatch(cmd, &resp); err == nil && resp.CWD != "" {
-			applyDir(resp.CWD)
+			chosen := resp.CWD
+			// If the server only saw the outer shell's home directory while live
+			// OSC 7 already reported a specific subdirectory (e.g. ~/tmp/computer_use),
+			// prefer the live OSC 7 directory.
+			if liveOSC7 != "" && isHomeDir(chosen) && !isHomeDir(liveOSC7) {
+				chosen = liveOSC7
+			}
+			applyDir(chosen)
 			return
 		}
 		applyDir(reported)

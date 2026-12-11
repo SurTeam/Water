@@ -3,6 +3,8 @@ package goui
 import (
 	"image"
 	"image/color"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -469,4 +471,182 @@ func TestChatDefaultAgentSettingAndUnavailableProviderDisabled(t *testing.T) {
 	if got := w2.currentChatProviderFor(c2); got != "claude" {
 		t.Fatalf("expected fallback to available claude when pi is missing, got %q", got)
 	}
+}
+
+func TestWorkspaceNameForDirAvoidsUsernameOnSubdirAndHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home dir available")
+	}
+	sub := filepath.Join(home, "tmp", "computer_use")
+	if got := workspaceNameForDir(sub); got != "computer_use" {
+		t.Fatalf("expected computer_use for %s, got %q", sub, got)
+	}
+	if got := workspaceNameForDir(home); got != "~" {
+		t.Fatalf("expected ~ for home dir %s, got %q", home, got)
+	}
+}
+
+func TestSidebar154MaxShareAndPinnedHeaders(t *testing.T) {
+	// Direct unit check on strict 1:5:4 max-share caps:
+	// 1. All 3 overflowing -> exact 1:5:4 split.
+	allFull := allocateSidebarHeights(500, [3]int{200, 600, 600})
+	if allFull != [3]int{50, 250, 200} {
+		t.Fatalf("expected [50 250 200] for all-full 1:5:4, got %v", allFull)
+	}
+	// 2. Short Hosts & empty Agents -> Hosts shrinks to 28, Workspaces stays strictly capped at 50% (250).
+	wsCapped := allocateSidebarHeights(500, [3]int{28, 400, 0})
+	if wsCapped != [3]int{28, 250, 0} {
+		t.Fatalf("expected [28 250 0] when Hosts short and Agents empty, got %v", wsCapped)
+	}
+	// 3. Short Workspaces -> Hosts capped at 10% (50), Workspaces shrinks to 100, Agents capped at 40% (200).
+	strictCaps := allocateSidebarHeights(500, [3]int{200, 100, 400})
+	if strictCaps != [3]int{50, 100, 200} {
+		t.Fatalf("expected [50 100 200] strict caps, got %v", strictCaps)
+	}
+
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	localView := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	localModel := gomodel.New()
+	for i := 0; i < 14; i++ {
+		wsID := localModel.CreateWorkspace("ws")
+		_, _, _ = localModel.CreateTab(wsID, "shell", true)
+	}
+	localView.state = localModel.Dump()
+	localConn := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: localConn, Name: "Local", Kind: "local", Status: "connected"}, localView, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	// Add several remote hosts so Hosts also overflows its max share.
+	for i := 0; i < 10; i++ {
+		rv := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+		rm := gomodel.New()
+		rm.CreateWorkspace("rws")
+		rv.state = rm.Dump()
+		if err := manager.AddConnection(ConnectionEntry{ID: uuid.New(), Name: "remote-host-name", Kind: "remote", Status: "connected"}, rv, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, size: image.Pt(1000, 520), views: map[*WorkspaceClient]*nativeView{}}
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, image.Rect(0, 0, 260, 520), color.NRGBA{A: 255})
+
+	v := w.view(localView)
+	// Workspaces header is pinned above sidebarWorkspacesRect, so cards start at sidebarWorkspacesRect.Min.Y.
+	if len(w.sidebarWorkspaceCards) == 0 || w.sidebarWorkspaceCards[0].rect.Min.Y != v.sidebarWorkspacesRect.Min.Y {
+		t.Fatalf("expected first workspace card directly under pinned header at Y=%d, got %v", v.sidebarWorkspacesRect.Min.Y, w.sidebarWorkspaceCards[0].rect)
+	}
+
+	// Hosts and Workspaces both overflow at scroll=0 -> should emit down triangles.
+	hasHostsDown, hasWSDown := false, false
+	for _, h := range localView.hitRegions {
+		if h.Kind == hitSidebarScrollDown && h.Label == "hosts" {
+			hasHostsDown = true
+		}
+		if h.Kind == hitSidebarScrollDown && h.Label == "workspaces" {
+			hasWSDown = true
+		}
+	}
+	if !hasHostsDown || !hasWSDown {
+		t.Fatalf("expected down scroll triangles for overflowing sections, got hosts=%v ws=%v", hasHostsDown, hasWSDown)
+	}
+
+	// Wheel over Workspaces scrolls only Workspaces, not Hosts.
+	wsPt := image.Pt((v.sidebarWorkspacesRect.Min.X+v.sidebarWorkspacesRect.Max.X)/2, (v.sidebarWorkspacesRect.Min.Y+v.sidebarWorkspacesRect.Max.Y)/2)
+	if !w.wheel(localView, wsPt, 0, 60) {
+		t.Fatal("expected wheel over Workspaces to be handled")
+	}
+	if v.sidebarWorkspacesScroll == 0 || v.sidebarHostsScroll != 0 {
+		t.Fatalf("expected independent workspace scroll, got ws=%d hosts=%d", v.sidebarWorkspacesScroll, v.sidebarHostsScroll)
+	}
+
+	// Re-draw after scrolling down -> Workspaces now emits up triangle while sidebarWorkspacesRect stays pinned.
+	pinnedTop := v.sidebarWorkspacesRect.Min.Y
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, image.Rect(0, 0, 260, 520), color.NRGBA{A: 255})
+	if v.sidebarWorkspacesRect.Min.Y != pinnedTop {
+		t.Fatalf("expected pinned workspaces viewport top %d, got %d", pinnedTop, v.sidebarWorkspacesRect.Min.Y)
+	}
+	hasWSUp := false
+	for _, h := range localView.hitRegions {
+		if h.Kind == hitSidebarScrollUp && h.Label == "workspaces" {
+			hasWSUp = true
+		}
+	}
+	if !hasWSUp {
+		t.Fatal("expected up scroll triangle for scrolled Workspaces section")
+	}
+}
+
+func TestTabBarOverflowLeftRightTriangles(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("main")
+	var firstTab uuid.UUID
+	for i := 0; i < 12; i++ {
+		tabID, _, _ := model.CreateTab(wsID, "very-long-tab-title", false)
+		if i == 0 {
+			firstTab = tabID
+		}
+	}
+	_ = model.ActivateTab(firstTab)
+	view.state = model.Dump()
+	if err := manager.AddConnection(ConnectionEntry{ID: uuid.New(), Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, fonts: newNativeFonts(cfg), scale: 1, size: image.Pt(640, 480), views: map[*WorkspaceClient]*nativeView{}}
+	w.layout(view, nil)
+
+	v := w.view(view)
+	if !v.tabOverflowRight || v.tabOverflowLeft {
+		t.Fatalf("expected right-only tab overflow at scroll=0, got left=%v right=%v", v.tabOverflowLeft, v.tabOverflowRight)
+	}
+	hasRightHit := false
+	for _, h := range view.hitRegions {
+		if h.Kind == hitTabScrollRight {
+			hasRightHit = true
+		}
+	}
+	if !hasRightHit {
+		t.Fatal("expected hitTabScrollRight when tabs overflow right")
+	}
+
+	// Scroll right slightly so the first tab is partially clipped instead of hidden completely.
+	v.tabScroll = 40
+	w.layout(view, nil)
+	if !v.tabOverflowLeft {
+		t.Fatalf("expected left tab overflow after scrolling right, got left=%v right=%v", v.tabOverflowLeft, v.tabOverflowRight)
+	}
+	hasLeftHit := false
+	firstTabVisible := false
+	for _, h := range view.hitRegions {
+		if h.Kind == hitTabScrollLeft {
+			hasLeftHit = true
+		}
+		if h.Kind == hitTab && h.ID == firstTab {
+			firstTabVisible = true
+		}
+	}
+	if !hasLeftHit {
+		t.Fatal("expected hitTabScrollLeft after scrolling right")
+	}
+	if !firstTabVisible {
+		t.Fatal("expected partially scrolled first tab to remain clipped and visible rather than hidden")
+	}
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }

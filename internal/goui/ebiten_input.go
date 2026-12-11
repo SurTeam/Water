@@ -408,6 +408,45 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 		c.layoutMu.Lock()
 		w.disconnectConfirm = nil
 		c.layoutMu.Unlock()
+	case hitSidebarScrollUp:
+		c.layoutMu.Lock()
+		v := w.view(c)
+		step := w.dp(60)
+		switch h.Label {
+		case "hosts":
+			v.sidebarHostsScroll = max(0, v.sidebarHostsScroll-step)
+		case "workspaces":
+			v.sidebarWorkspacesScroll = max(0, v.sidebarWorkspacesScroll-step)
+		case "agents":
+			v.sidebarAgentsScroll = max(0, v.sidebarAgentsScroll-step)
+		}
+		c.layoutMu.Unlock()
+	case hitSidebarScrollDown:
+		c.layoutMu.Lock()
+		v := w.view(c)
+		step := w.dp(60)
+		switch h.Label {
+		case "hosts":
+			maxS := max(0, v.sidebarHostsContentHeight-v.sidebarHostsRect.Dy())
+			v.sidebarHostsScroll = min(maxS, v.sidebarHostsScroll+step)
+		case "workspaces":
+			maxS := max(0, v.sidebarWorkspacesContentHeight-v.sidebarWorkspacesRect.Dy())
+			v.sidebarWorkspacesScroll = min(maxS, v.sidebarWorkspacesScroll+step)
+		case "agents":
+			maxS := max(0, v.sidebarAgentsContentHeight-v.sidebarAgentsRect.Dy())
+			v.sidebarAgentsScroll = min(maxS, v.sidebarAgentsScroll+step)
+		}
+		c.layoutMu.Unlock()
+	case hitTabScrollLeft:
+		c.layoutMu.Lock()
+		v := w.view(c)
+		v.tabScroll = max(0, v.tabScroll-w.dp(120))
+		c.layoutMu.Unlock()
+	case hitTabScrollRight:
+		c.layoutMu.Lock()
+		v := w.view(c)
+		v.tabScroll = min(v.tabMaxScroll, v.tabScroll+w.dp(120))
+		c.layoutMu.Unlock()
 	case hitWorkspace:
 		view := w.connectionView(nativeUUID(h.Label))
 		if view != nil {
@@ -738,13 +777,34 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 		v.tabScroll = max(0, v.tabScroll+int(delta))
 		return true
 	}
-	if !c.sidebarHidden && c.currentConfig().UI.SidebarAgentMode == "split" && p.In(v.agentShelfRect) {
-		v.agentShelfScroll = max(0, v.agentShelfScroll+int(dy))
-		return true
-	}
-	if !c.sidebarHidden && p.In(v.sidebarRect) {
-		v.sidebarScroll = max(0, v.sidebarScroll+int(dy))
-		return true
+	if !c.sidebarHidden {
+		if p.In(v.sidebarHostsRect) {
+			maxS := max(0, v.sidebarHostsContentHeight-v.sidebarHostsRect.Dy())
+			v.sidebarHostsScroll = min(max(0, v.sidebarHostsScroll+int(dy)), maxS)
+			return true
+		}
+		if p.In(v.sidebarWorkspacesRect) {
+			maxS := max(0, v.sidebarWorkspacesContentHeight-v.sidebarWorkspacesRect.Dy())
+			v.sidebarWorkspacesScroll = min(max(0, v.sidebarWorkspacesScroll+int(dy)), maxS)
+			return true
+		}
+		if p.In(v.sidebarAgentsRect) {
+			if c.currentConfig().UI.SidebarAgentMode == "split" && p.In(v.agentShelfRect) {
+				v.agentShelfScroll = max(0, v.agentShelfScroll+int(dy))
+				return true
+			}
+			maxS := max(0, v.sidebarAgentsContentHeight-v.sidebarAgentsRect.Dy())
+			v.sidebarAgentsScroll = min(max(0, v.sidebarAgentsScroll+int(dy)), maxS)
+			return true
+		}
+		if c.currentConfig().UI.SidebarAgentMode == "split" && p.In(v.agentShelfRect) {
+			v.agentShelfScroll = max(0, v.agentShelfScroll+int(dy))
+			return true
+		}
+		if p.In(v.sidebarRect) {
+			v.sidebarScroll = max(0, v.sidebarScroll+int(dy))
+			return true
+		}
 	}
 	if w.isChatVisible() && p.In(w.chatListRect) {
 		switch w.currentRightPanelTab() {

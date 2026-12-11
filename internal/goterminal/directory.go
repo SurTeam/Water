@@ -27,7 +27,7 @@ func (t *Terminal) CurrentDirectory() string {
 			foreground = group
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	for _, candidate := range []int{foreground, pid} {
 		var dir string

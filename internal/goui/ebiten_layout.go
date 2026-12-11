@@ -54,6 +54,61 @@ func (w *EbitengineWindow) roundBordered(dst *ebiten.Image, r image.Rectangle, r
 	w.round(dst, r.Inset(borderW), max(0, radius-borderW), fillClr)
 }
 
+var sharedWhitePixel *ebiten.Image
+
+func nativeWhitePixel() *ebiten.Image {
+	if sharedWhitePixel == nil {
+		sharedWhitePixel = ebiten.NewImage(3, 3)
+		sharedWhitePixel.Fill(color.White)
+	}
+	return sharedWhitePixel
+}
+
+func drawScrollTriangle(dst *ebiten.Image, center image.Point, size int, dir string, clr color.NRGBA) {
+	if dst == nil || size <= 0 || clr.A == 0 {
+		return
+	}
+	cx, cy := float32(center.X), float32(center.Y)
+	half := float32(size) / 2
+	var path vector.Path
+	switch dir {
+	case "up":
+		path.MoveTo(cx, cy-half*0.7)
+		path.LineTo(cx+half, cy+half*0.7)
+		path.LineTo(cx-half, cy+half*0.7)
+	case "down":
+		path.MoveTo(cx-half, cy-half*0.7)
+		path.LineTo(cx+half, cy-half*0.7)
+		path.LineTo(cx, cy+half*0.7)
+	case "left":
+		path.MoveTo(cx-half*0.7, cy)
+		path.LineTo(cx+half*0.7, cy-half)
+		path.LineTo(cx+half*0.7, cy+half)
+	case "right":
+		path.MoveTo(cx+half*0.7, cy)
+		path.LineTo(cx-half*0.7, cy-half)
+		path.LineTo(cx-half*0.7, cy+half)
+	default:
+		return
+	}
+	path.Close()
+	vs, is := path.AppendVerticesAndIndicesForFilling(nil, nil)
+	r := float32(clr.R) / 255
+	g := float32(clr.G) / 255
+	b := float32(clr.B) / 255
+	a := float32(clr.A) / 255
+	for i := range vs {
+		vs[i].SrcX = 1
+		vs[i].SrcY = 1
+		vs[i].ColorR = r * a
+		vs[i].ColorG = g * a
+		vs[i].ColorB = b * a
+		vs[i].ColorA = a
+	}
+	op := &ebiten.DrawTrianglesOptions{AntiAlias: true}
+	dst.DrawTriangles(vs, is, nativeWhitePixel(), op)
+}
+
 func (w *EbitengineWindow) label(dst *ebiten.Image, c *WorkspaceClient, r image.Rectangle, value string, size float64, clr color.NRGBA, bold bool) {
 	w.alignedLabel(dst, c, r, value, size, clr, bold, false)
 }
@@ -353,6 +408,7 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 		tabTop := (baseHeight - tabHeight) / 2
 		v.tabRect = image.Rect(x, 0, x+available, titleHeight)
 		maxScroll := max(0, tabOffsets[totalTabs]-available)
+		v.tabMaxScroll = maxScroll
 		if activeAgentSess != nil {
 			for j, sess := range agentTabs {
 				if sess.id == activeAgentSess.id {
@@ -371,19 +427,37 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 			v.lastActiveTab = *workspace.ActiveTab
 		}
 		v.tabScroll = min(max(0, v.tabScroll), maxScroll)
+		hasLeftOverflow := v.tabScroll > 0
+		hasRightOverflow := v.tabScroll < maxScroll
+		v.tabOverflowLeft = hasLeftOverflow
+		v.tabOverflowRight = hasRightOverflow
+		arrowW := w.dp(18)
+		tabMinX := x
+		tabMaxX := x + available
+		if hasLeftOverflow && available > 2*arrowW {
+			tabMinX += arrowW + w.dp(2)
+		}
+		if hasRightOverflow && available > 2*arrowW {
+			tabMaxX -= arrowW + w.dp(2)
+		}
+		tabViewport := image.Rect(tabMinX, 0, max(tabMinX, tabMaxX), titleHeight)
+		var tabImg *ebiten.Image
+		if dst != nil && !tabViewport.Empty() {
+			tabImg = dst.SubImage(tabViewport.Intersect(dst.Bounds())).(*ebiten.Image)
+		}
 		for i, tab := range workspace.Tabs {
 			r := image.Rect(x+tabOffsets[i]-v.tabScroll, tabTop, x+tabOffsets[i]+tabWidths[i]-v.tabScroll, tabTop+tabHeight)
-			if r.Min.X < x || r.Max.X > x+available {
+			if r.Max.X <= tabMinX || r.Min.X >= tabMaxX {
 				continue
 			}
 			selected := activeAgentSess == nil && workspace.ActiveTab != nil && tab.ID == *workspace.ActiveTab
 			if selected {
-				w.round(dst, r.Add(image.Pt(0, w.dp(1))), w.dp(5), color.NRGBA{A: 40})
-				w.round(dst, r, w.dp(5), configColor(cfg.Theme.TabActiveBackground, 0x414145))
+				w.round(tabImg, r.Add(image.Pt(0, w.dp(1))), w.dp(5), color.NRGBA{A: 40})
+				w.round(tabImg, r, w.dp(5), configColor(cfg.Theme.TabActiveBackground, 0x414145))
 			} else {
-				w.round(dst, r, w.dp(5), configColor(cfg.Theme.TabInactiveBackground, 0x28282b))
-				if w.mouse.In(r) {
-					w.round(dst, r, w.dp(5), mixColor(chrome, fg, .05))
+				w.round(tabImg, r, w.dp(5), configColor(cfg.Theme.TabInactiveBackground, 0x28282b))
+				if w.mouse.In(r.Intersect(tabViewport)) {
+					w.round(tabImg, r, w.dp(5), mixColor(chrome, fg, .05))
 				}
 			}
 			labelColor := muted
@@ -400,28 +474,30 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 				v.tabTitleRevision = state.StateRevision
 			}
 			title := boundedTabTitle(v.tabTitles[tab.ID], cfg.UI.TabMaxTitleLength)
-			w.centeredLabel(dst, c, image.Rect(r.Min.X+w.dp(float64(cfg.UI.TabPadding)), r.Min.Y, r.Max.X-w.dp(float64(cfg.UI.TabPadding)), r.Max.Y), title, float64(cfg.UI.TabFontSize), labelColor, selected)
+			w.centeredLabel(tabImg, c, image.Rect(r.Min.X+w.dp(float64(cfg.UI.TabPadding)), r.Min.Y, r.Max.X-w.dp(float64(cfg.UI.TabPadding)), r.Max.Y), title, float64(cfg.UI.TabFontSize), labelColor, selected)
 			if w.longRunTabs[longRunLocation{w.multi.ActiveConnectionID(), workspace.ID, tab.ID}] > 0 {
-				w.drawLongRunDot(dst, r)
+				w.drawLongRunDot(tabImg, r)
 			}
-			w.hit(c, r, hitTab, tab.ID, title)
+			if hitR := r.Intersect(tabViewport); !hitR.Empty() {
+				w.hit(c, hitR, hitTab, tab.ID, title)
+			}
 		}
 		accentClr := configColor(cfg.Theme.Accent, 0x5c9cf5)
 		for j, sess := range agentTabs {
 			idx := len(workspace.Tabs) + j
 			r := image.Rect(x+tabOffsets[idx]-v.tabScroll, tabTop, x+tabOffsets[idx]+tabWidths[idx]-v.tabScroll, tabTop+tabHeight)
-			if r.Min.X < x || r.Max.X > x+available {
+			if r.Max.X <= tabMinX || r.Min.X >= tabMaxX {
 				continue
 			}
 			selected := activeAgentSess != nil && activeAgentSess.id == sess.id
 			if selected {
-				w.round(dst, r, w.dp(5), mixColor(chrome, accentClr, .35))
-				w.round(dst, r.Inset(1), w.dp(4), mixColor(configColor(cfg.Theme.TabActiveBackground, 0x414145), accentClr, .14))
+				w.round(tabImg, r, w.dp(5), mixColor(chrome, accentClr, .35))
+				w.round(tabImg, r.Inset(1), w.dp(4), mixColor(configColor(cfg.Theme.TabActiveBackground, 0x414145), accentClr, .14))
 			} else {
-				w.round(dst, r, w.dp(5), mixColor(chrome, accentClr, .20))
-				w.round(dst, r.Inset(1), w.dp(4), configColor(cfg.Theme.TabInactiveBackground, 0x28282b))
-				if w.mouse.In(r) {
-					w.round(dst, r.Inset(1), w.dp(4), mixColor(chrome, accentClr, .12))
+				w.round(tabImg, r, w.dp(5), mixColor(chrome, accentClr, .20))
+				w.round(tabImg, r.Inset(1), w.dp(4), configColor(cfg.Theme.TabInactiveBackground, 0x28282b))
+				if w.mouse.In(r.Intersect(tabViewport)) {
+					w.round(tabImg, r.Inset(1), w.dp(4), mixColor(chrome, accentClr, .12))
 				}
 			}
 			labelColor := mixColor(muted, accentClr, .45)
@@ -431,14 +507,42 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 			title := ">_ " + boundedTabTitle(sess.tabTitle(), cfg.UI.TabMaxTitleLength)
 			closeR := image.Rect(r.Max.X-closeBtnW-w.dp(2), r.Min.Y, r.Max.X-w.dp(2), r.Max.Y)
 			titleR := image.Rect(r.Min.X+w.dp(float64(cfg.UI.TabPadding)), r.Min.Y, max(r.Min.X+w.dp(float64(cfg.UI.TabPadding)), closeR.Min.X), r.Max.Y)
-			w.centeredLabel(dst, c, titleR, title, float64(cfg.UI.TabFontSize), labelColor, selected)
+			w.centeredLabel(tabImg, c, titleR, title, float64(cfg.UI.TabFontSize), labelColor, selected)
 			closeClr := muted
-			if w.mouse.In(closeR) {
+			if w.mouse.In(closeR.Intersect(tabViewport)) {
 				closeClr = fg
 			}
-			w.centeredLabel(dst, c, closeR, "×", 10.5, closeClr, false)
-			w.hit(c, r, hitAgentTab, sess.id, workspace.ID.String())
-			w.hit(c, closeR, hitAgentTabClose, sess.id, workspace.ID.String())
+			w.centeredLabel(tabImg, c, closeR, "×", 10.5, closeClr, false)
+			if hitR := r.Intersect(tabViewport); !hitR.Empty() {
+				w.hit(c, hitR, hitAgentTab, sess.id, workspace.ID.String())
+			}
+			if closeHitR := closeR.Intersect(tabViewport); !closeHitR.Empty() {
+				w.hit(c, closeHitR, hitAgentTabClose, sess.id, workspace.ID.String())
+			}
+		}
+		if hasLeftOverflow && available > 2*arrowW {
+			lr := image.Rect(x, tabTop, x+arrowW, tabTop+tabHeight)
+			bgClr := mixColor(chrome, fg, .06)
+			triClr := mixColor(chrome, fg, .72)
+			if w.mouse.In(lr) {
+				bgClr = mixColor(chrome, fg, .14)
+				triClr = fg
+			}
+			w.round(dst, lr, w.dp(4), bgClr)
+			drawScrollTriangle(dst, image.Pt((lr.Min.X+lr.Max.X)/2, (lr.Min.Y+lr.Max.Y)/2), max(6, w.dp(7)), "left", triClr)
+			w.hit(c, lr, hitTabScrollLeft, uuid.Nil, "tab-scroll-left")
+		}
+		if hasRightOverflow && available > 2*arrowW {
+			rr := image.Rect(x+available-arrowW, tabTop, x+available, tabTop+tabHeight)
+			bgClr := mixColor(chrome, fg, .06)
+			triClr := mixColor(chrome, fg, .72)
+			if w.mouse.In(rr) {
+				bgClr = mixColor(chrome, fg, .14)
+				triClr = fg
+			}
+			w.round(dst, rr, w.dp(4), bgClr)
+			drawScrollTriangle(dst, image.Pt((rr.Min.X+rr.Max.X)/2, (rr.Min.Y+rr.Max.Y)/2), max(6, w.dp(7)), "right", triClr)
+			w.hit(c, rr, hitTabScrollRight, uuid.Nil, "tab-scroll-right")
 		}
 		addX := min(x+tabOffsets[totalTabs]-v.tabScroll, x+available)
 		add := image.Rect(addX, tabTop, addX+w.dp(26), tabTop+tabHeight)

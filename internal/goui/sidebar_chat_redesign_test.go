@@ -54,20 +54,17 @@ func TestSidebarHostFilterAllLocalRemoteAndTwoColGridFold(t *testing.T) {
 
 	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
 
-	// Default filter is All (uuid.Nil): 8 workspaces folded to 6 cards in 2 columns + toggle button.
+	// Default filter is All (uuid.Nil): all 8 workspaces laid out in 2 columns inside the scrollable 40% section.
 	localView.hitRegions = nil
 	w.drawSidebar(localView, nil, image.Rect(0, 0, 260, 800), color.NRGBA{A: 255})
 	var wsHits []automationHit
 	var filterHits []automationHit
-	var hasMoreToggle bool
 	for _, h := range localView.hitRegions {
 		switch h.Kind {
 		case hitWorkspace:
 			wsHits = append(wsHits, h)
 		case hitSidebarHostFilter:
 			filterHits = append(filterHits, h)
-		case hitSidebarToggleWorkspaces:
-			hasMoreToggle = true
 		}
 	}
 	if len(filterHits) != 3 {
@@ -76,8 +73,8 @@ func TestSidebarHostFilterAllLocalRemoteAndTwoColGridFold(t *testing.T) {
 	if filterHits[0].ID != uuid.Nil {
 		t.Fatalf("expected first host filter pill to be All (uuid.Nil), got %v", filterHits[0].ID)
 	}
-	if len(wsHits) != 6 || !hasMoreToggle {
-		t.Fatalf("expected 6 folded workspace cards + more toggle, got %d cards, toggle=%v", len(wsHits), hasMoreToggle)
+	if len(wsHits) != 8 {
+		t.Fatalf("expected 8 workspace cards in scrollable grid, got %d cards", len(wsHits))
 	}
 	// Verify 2-column layout: card 0 and card 1 share the same Y row and card 1 is to the right of card 0.
 	if wsHits[0].Rect.Min.Y != wsHits[1].Rect.Min.Y || wsHits[1].Rect.Min.X <= wsHits[0].Rect.Max.X {

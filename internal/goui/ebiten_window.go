@@ -74,6 +74,17 @@ type nativeView struct {
 	lastUI                                         goconfig.UIConfig
 	sidebarRect, tabRect                           image.Rectangle
 	sidebarContentHeight                           int
+	sidebarHostsRect                               image.Rectangle
+	sidebarHostsScroll                             int
+	sidebarHostsContentHeight                      int
+	sidebarWorkspacesRect                          image.Rectangle
+	sidebarWorkspacesScroll                        int
+	sidebarWorkspacesContentHeight                 int
+	sidebarAgentsRect                              image.Rectangle
+	sidebarAgentsScroll                            int
+	sidebarAgentsContentHeight                     int
+	tabOverflowLeft, tabOverflowRight              bool
+	tabMaxScroll                                   int
 	rename                                         *nativeRename
 }
 
