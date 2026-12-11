@@ -9,7 +9,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/gopty"
 	"github.com/SurTeam/Water/internal/govt"
 	"github.com/google/uuid"
@@ -135,12 +137,21 @@ func detectAvailableProvider(preferred string) string {
 type protocolSession struct {
 	mu              sync.Mutex
 	startMu         sync.Mutex
+	id              uuid.UUID
+	workspaceID     uuid.UUID
 	provider        string
 	cwd             string
 	onChange        func()
+	onExit          func(exitCode int, userRequested bool)
+	exitRequested   bool
 	ptySess         *gopty.Session
+	ptyCols         int
+	ptyRows         int
 	emuMu           sync.Mutex
 	emu             *govt.Emulator
+	termClient      *terminalClient
+	tabVisible      bool
+	tuiInputBuf     []rune
 	watchCancel     context.CancelFunc
 	startedAt       time.Time
 	lastPTYOutput   time.Time
@@ -174,9 +185,12 @@ type protocolSession struct {
 
 func newProtocolSession(provider, cwd string, onChange func()) *protocolSession {
 	return &protocolSession{
+		id:         uuid.New(),
 		provider:   provider,
 		cwd:        cwd,
 		onChange:   onChange,
+		ptyCols:    120,
+		ptyRows:    40,
 		opts:       defaultOptionsForProvider(provider),
 		autoScroll: true,
 	}
@@ -476,6 +490,13 @@ func (s *protocolSession) ensureTUIRunning() error {
 	}
 	args := s.buildLaunchArgsLocked()
 	cwd := s.cwd
+	cols, rows := s.ptyCols, s.ptyRows
+	if cols < 20 {
+		cols = 120
+	}
+	if rows < 5 {
+		rows = 40
+	}
 	s.lastLaunchCmd = s.provider + " " + strings.Join(args, " ")
 	s.mu.Unlock()
 
@@ -486,12 +507,12 @@ func (s *protocolSession) ensureTUIRunning() error {
 		}
 	}
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
-	ptySess, err := gopty.Start(cmd, &gopty.Size{Cols: 120, Rows: 40})
+	ptySess, err := gopty.Start(cmd, &gopty.Size{Cols: uint16(cols), Rows: uint16(rows)})
 	if err != nil {
 		s.setError(err.Error())
 		return err
 	}
-	emu := govt.New(120, 40, 200)
+	emu := govt.New(cols, rows, 2000)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s.mu.Lock()
@@ -505,6 +526,9 @@ func (s *protocolSession) ensureTUIRunning() error {
 	}
 	s.ptySess = ptySess
 	s.emu = emu
+	s.ptyCols = cols
+	s.ptyRows = rows
+	tc := s.termClient
 	s.watchCancel = cancel
 	s.phase = tuiPhaseBooting
 	s.waitingPrompt = nil
@@ -512,6 +536,18 @@ func (s *protocolSession) ensureTUIRunning() error {
 	s.lastPTYOutput = time.Time{}
 	s.lastError = ""
 	s.mu.Unlock()
+
+	if tc != nil {
+		s.emuMu.Lock()
+		snap := emu.FrameSnapshot()
+		s.emuMu.Unlock()
+		tc.mu.Lock()
+		tc.emu = emu
+		tc.cols = cols
+		tc.rows = rows
+		tc.snapshot = snap
+		tc.mu.Unlock()
+	}
 
 	go s.readPTYLoop(ptySess, emu)
 	go s.watchTranscriptLoop(ctx)
@@ -528,7 +564,23 @@ func (s *protocolSession) readPTYLoop(ptySess *gopty.Session, emu *govt.Emulator
 			emu.Write(buf[:n])
 			responses := emu.TakeResponses()
 			state, reported := emu.ProgressState()
+			var frameSnap govt.Snapshot
+			hasSnap := false
+			s.mu.Lock()
+			tc := s.termClient
+			tabVis := s.tabVisible
+			s.mu.Unlock()
+			if tc != nil {
+				frameSnap = emu.FrameSnapshot()
+				hasSnap = true
+			}
 			s.emuMu.Unlock()
+			if tc != nil && hasSnap {
+				tc.mu.Lock()
+				tc.emu = emu
+				tc.snapshot = frameSnap
+				tc.mu.Unlock()
+			}
 			// Immediately answer VT/DSR/DA queries so interactive TUIs never hang on boot.
 			for _, resp := range responses {
 				_, _ = ptySess.Write(resp)
@@ -553,7 +605,11 @@ func (s *protocolSession) readPTYLoop(ptySess *gopty.Session, emu *govt.Emulator
 					}
 				}
 			}
-			if now.Sub(s.lastNotifyAt) >= 120*time.Millisecond {
+			minInterval := 120 * time.Millisecond
+			if tabVis {
+				minInterval = 16 * time.Millisecond
+			}
+			if now.Sub(s.lastNotifyAt) >= minInterval {
 				s.lastNotifyAt = now
 				shouldNotify = true
 			}
@@ -572,9 +628,14 @@ func (s *protocolSession) readPTYLoop(ptySess *gopty.Session, emu *govt.Emulator
 	// never loses exit diagnostics.
 	finalLines := s.snapshotDebugLinesFromEmu(emu)
 	s.mu.Lock()
+	var tc *terminalClient
+	var exitCb func(exitCode int, userRequested bool)
+	shouldFireExit := false
+	userRequested := false
 	if s.ptySess == ptySess {
 		s.ptySess = nil
 		s.emu = nil
+		tc = s.termClient
 		if s.watchCancel != nil {
 			s.watchCancel()
 			s.watchCancel = nil
@@ -584,7 +645,11 @@ func (s *protocolSession) readPTYLoop(ptySess *gopty.Session, emu *govt.Emulator
 		s.waitingPrompt = nil
 		s.running = false
 		s.tuiReady = false
-		if !s.closed && exitCode != 0 && s.lastError == "" {
+		userRequested = s.exitRequested
+		if !s.closed && (exitCode == 0 || userRequested) {
+			shouldFireExit = true
+			exitCb = s.onExit
+		} else if !s.closed && exitCode != 0 && s.lastError == "" {
 			if waitErr != nil {
 				s.lastError = fmt.Sprintf("%s exited (%d): %v", chatProviderDisplayName(s.provider), exitCode, waitErr)
 			} else {
@@ -593,9 +658,20 @@ func (s *protocolSession) readPTYLoop(ptySess *gopty.Session, emu *govt.Emulator
 		}
 	}
 	s.mu.Unlock()
+	if tc != nil {
+		tc.mu.Lock()
+		if tc.emu == emu {
+			tc.emu = nil
+		}
+		tc.mu.Unlock()
+	}
 	s.emuMu.Lock()
 	emu.Close()
 	s.emuMu.Unlock()
+	if shouldFireExit && exitCb != nil {
+		exitCb(exitCode, userRequested)
+		return
+	}
 	s.notify()
 }
 
@@ -1037,6 +1113,413 @@ func (s *protocolSession) writeRawToTUI(data []byte) error {
 	return err
 }
 
+func (s *protocolSession) setTabVisible(visible bool) {
+	s.mu.Lock()
+	s.tabVisible = visible
+	s.mu.Unlock()
+	s.notify()
+}
+
+func (s *protocolSession) isTabVisible() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tabVisible
+}
+
+func (s *protocolSession) tabTitle() string {
+	s.mu.Lock()
+	prov := s.provider
+	model := s.model
+	s.mu.Unlock()
+	title := chatProviderDisplayName(prov)
+	if model != "" {
+		if idx := strings.LastIndex(model, "/"); idx >= 0 && idx+1 < len(model) {
+			model = model[idx+1:]
+		}
+		title += " · " + model
+	}
+	return title
+}
+
+// ensureTermClient lazily builds an interactive terminalClient backed directly
+// by this managed TUI's gopty.Session and govt.Emulator so it can render as a
+// native interactive tab inside the workspace.
+func (s *protocolSession) ensureTermClient(cfg goconfig.AppConfig) *terminalClient {
+	s.mu.Lock()
+	if s.termClient != nil {
+		tc := s.termClient
+		s.mu.Unlock()
+		return tc
+	}
+	emu := s.emu
+	cols, rows := s.ptyCols, s.ptyRows
+	if cols < 20 {
+		cols = 120
+	}
+	if rows < 5 {
+		rows = 40
+	}
+	tc := &terminalClient{
+		id:         s.id,
+		emu:        emu,
+		cols:       cols,
+		rows:       rows,
+		view:       NewTerminalView(),
+		echoSignal: make(chan struct{}, 1),
+	}
+	tc.input = &TerminalInput{
+		BracketedPaste:        cfg.Features.BracketedPaste,
+		Hyperlinks:            cfg.Terminal.Hyperlinks,
+		HyperlinkCommandClick: cfg.Terminal.HyperlinkCommandClick,
+		OnInput: func(data []byte) {
+			s.writeUserInputToTUI(data)
+		},
+		OnMouse: func(ev govt.MouseEvent) bool {
+			s.mu.Lock()
+			curEmu := s.emu
+			ptySess := s.ptySess
+			s.mu.Unlock()
+			if curEmu == nil || ptySess == nil {
+				return false
+			}
+			s.emuMu.Lock()
+			if s.emu != curEmu {
+				s.emuMu.Unlock()
+				return false
+			}
+			accepted := curEmu.Mouse(ev)
+			responses := curEmu.TakeResponses()
+			s.emuMu.Unlock()
+			if accepted {
+				tc.mu.Lock()
+				tc.selection = Selection{}
+				tc.mu.Unlock()
+				for _, resp := range responses {
+					_, _ = ptySess.Write(resp)
+				}
+			}
+			return accepted
+		},
+		OnScroll: func(lines int) {
+			s.mu.Lock()
+			curEmu := s.emu
+			s.mu.Unlock()
+			if curEmu == nil {
+				return
+			}
+			s.emuMu.Lock()
+			if s.emu != curEmu {
+				s.emuMu.Unlock()
+				return
+			}
+			curEmu.Scroll(lines)
+			snap := curEmu.FrameSnapshot()
+			s.emuMu.Unlock()
+			tc.mu.Lock()
+			tc.snapshot = snap
+			tc.mu.Unlock()
+			s.notify()
+		},
+		OnSelectionBoundaryStart: func(col, row int, extend bool) {
+			tc.mu.Lock()
+			absoluteRow := tc.snapshot.YDisp + row
+			if extend && !tc.selection.empty() {
+				tc.selection.FocusCol = col
+				tc.selection.FocusRow = absoluteRow
+			} else {
+				tc.selection = Selection{
+					AnchorCol:  col,
+					AnchorRow:  absoluteRow,
+					FocusCol:   col,
+					FocusRow:   absoluteRow,
+					Active:     true,
+					Absolute:   true,
+					Boundaries: true,
+				}
+			}
+			tc.mu.Unlock()
+			s.notify()
+		},
+		OnSelectionStart: func(col, row, clickCount int) {
+			tc.mu.Lock()
+			absoluteRow := tc.snapshot.YDisp + row
+			tc.selection = Selection{
+				AnchorCol: col,
+				AnchorRow: absoluteRow,
+				FocusCol:  col,
+				FocusRow:  absoluteRow,
+				Active:    true,
+				Absolute:  true,
+			}
+			tc.mu.Unlock()
+			s.notify()
+		},
+		OnSelectionMove: func(col, row int) {
+			tc.mu.Lock()
+			if tc.selection.Active {
+				tc.selection.FocusCol = col
+				tc.selection.FocusRow = tc.snapshot.YDisp + row
+			}
+			tc.mu.Unlock()
+			s.notify()
+		},
+		OnSelectionEnd: func(col, row int) {
+			tc.mu.Lock()
+			if tc.selection.Active {
+				tc.selection.FocusCol = col
+				tc.selection.FocusRow = tc.snapshot.YDisp + row
+			}
+			tc.mu.Unlock()
+			s.notify()
+		},
+		OnCopy: func() string {
+			tc.mu.RLock()
+			sel := tc.selection
+			tc.mu.RUnlock()
+			if sel.empty() {
+				return ""
+			}
+			s.mu.Lock()
+			curEmu := s.emu
+			s.mu.Unlock()
+			if curEmu == nil {
+				return ""
+			}
+			s.emuMu.Lock()
+			defer s.emuMu.Unlock()
+			if s.emu != curEmu {
+				return ""
+			}
+			startCol, startRow, endCol, endRow := sel.normalized()
+			return curEmu.SelectionText(startRow, startCol, endRow, endCol)
+		},
+	}
+	s.termClient = tc
+	s.mu.Unlock()
+
+	if emu != nil {
+		s.emuMu.Lock()
+		if s.emu == emu {
+			snap := emu.FrameSnapshot()
+			tc.mu.Lock()
+			tc.snapshot = snap
+			tc.mu.Unlock()
+		}
+		s.emuMu.Unlock()
+	}
+	return tc
+}
+
+func (s *protocolSession) resizePTY(cols, rows int) {
+	if cols < 20 {
+		cols = 20
+	}
+	if rows < 5 {
+		rows = 5
+	}
+	s.mu.Lock()
+	if s.ptyCols == cols && s.ptyRows == rows {
+		s.mu.Unlock()
+		return
+	}
+	s.ptyCols = cols
+	s.ptyRows = rows
+	emu := s.emu
+	ptySess := s.ptySess
+	tc := s.termClient
+	s.mu.Unlock()
+
+	if emu != nil {
+		s.emuMu.Lock()
+		if s.emu == emu {
+			emu.Resize(cols, rows)
+			snap := emu.FrameSnapshot()
+			if tc != nil {
+				tc.mu.Lock()
+				tc.cols = cols
+				tc.rows = rows
+				tc.snapshot = snap
+				tc.mu.Unlock()
+			}
+		}
+		s.emuMu.Unlock()
+	}
+	if ptySess != nil {
+		_ = ptySess.Resize(&gopty.Size{Cols: uint16(cols), Rows: uint16(rows)})
+	}
+}
+
+// writeUserInputToTUI handles interactive user input typed or pasted inside the
+// workspace's special Agent PTY tab, forwarding bytes to the live PTY while
+// recognizing submitted user prompts so they appear immediately in the Agent
+// message feed (bidirectional sync).
+func (s *protocolSession) writeUserInputToTUI(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	// Check whether this input chunk submits a prompt (plain CR without Shift/Alt modifier).
+	submits, beforeCR, afterCR := splitTUISubmitChunk(data)
+
+	if len(beforeCR) > 0 {
+		s.mu.Lock()
+		s.trackTUIInputBytesLocked(beforeCR)
+		s.mu.Unlock()
+	}
+
+	if submits {
+		s.mu.Lock()
+		provider := s.provider
+		phase := s.phase
+		waiting := s.waitingPrompt
+		bufText := strings.TrimSpace(string(s.tuiInputBuf))
+		s.tuiInputBuf = nil
+		s.mu.Unlock()
+
+		// Only capture as a user chat message when not answering a TUI trust/approval dialog.
+		if phase != tuiPhaseWaitingUser && waiting == nil {
+			screen := s.tuiScreenText()
+			submitted := extractTUIPromptText(provider, screen)
+			if submitted == "" {
+				submitted = bufText
+			}
+			submitted = strings.TrimSpace(submitted)
+			if isAgentExitCommand(submitted) || isAgentExitCommand(bufText) {
+				s.mu.Lock()
+				s.exitRequested = true
+				s.mu.Unlock()
+			} else if submitted != "" && !strings.HasPrefix(submitted, "/") {
+				s.recordTUIUserMessage(submitted)
+			}
+		}
+	}
+
+	if len(afterCR) > 0 {
+		s.mu.Lock()
+		s.trackTUIInputBytesLocked(afterCR)
+		s.mu.Unlock()
+	}
+
+	_ = s.writeRawToTUI(data)
+}
+
+func (s *protocolSession) recordTUIUserMessage(textVal string) {
+	textVal = strings.TrimSpace(textVal)
+	if textVal == "" {
+		return
+	}
+	s.mu.Lock()
+	// Avoid duplicating if the exact same message was just recorded.
+	if n := len(s.pendingUser); n > 0 && strings.TrimSpace(s.pendingUser[n-1].text) == textVal {
+		s.mu.Unlock()
+		return
+	}
+	s.active = true
+	s.pendingUser = append(s.pendingUser, chatMessage{
+		role:      "user",
+		sender:    "You",
+		text:      textVal,
+		timestamp: time.Now(),
+	})
+	s.turnStartCount = len(s.messages)
+	s.running = true
+	s.lastError = ""
+	s.autoScroll = true
+	s.mu.Unlock()
+	s.notify()
+}
+
+// splitTUISubmitChunk detects a plain Enter (\r) submission in raw terminal
+// input bytes, ignoring bracketed-paste payloads and modified Enter sequences
+// (e.g. Shift+Enter / Alt+Enter / Kitty CSI u).
+func splitTUISubmitChunk(data []byte) (submits bool, before, after []byte) {
+	str := string(data)
+	// Bracketed paste chunk: never treat internal CR/LF as submit.
+	if strings.Contains(str, "\x1b[200~") || strings.Contains(str, "\x1b[201~") {
+		return false, data, nil
+	}
+	// Alt+Enter (\x1b\r) or Kitty modified Enter (\x1b[13;...u): newline, not submit.
+	if str == "\x1b\r" || (strings.HasPrefix(str, "\x1b[13;") && strings.HasSuffix(str, "u")) {
+		return false, data, nil
+	}
+	idx := strings.IndexByte(str, '\r')
+	if idx < 0 {
+		return false, data, nil
+	}
+	return true, data[:idx], data[idx+1:]
+}
+
+func (s *protocolSession) trackTUIInputBytesLocked(data []byte) {
+	// Strip bracketed-paste markers while retaining pasted text.
+	cleaned := strings.ReplaceAll(string(data), "\x1b[200~", "")
+	cleaned = strings.ReplaceAll(cleaned, "\x1b[201~", "")
+	b := []byte(cleaned)
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c == 0x1b {
+			// Skip ANSI CSI / SS3 / Alt-char escape sequence.
+			if i+1 < len(b) && b[i+1] == '[' {
+				j := i + 2
+				for j < len(b) && (b[j] < 0x40 || b[j] > 0x7e) {
+					j++
+				}
+				if j < len(b) {
+					j++
+				}
+				i = j
+				continue
+			}
+			if i+1 < len(b) && b[i+1] == 'O' {
+				i += min(3, len(b)-i)
+				continue
+			}
+			if i+1 < len(b) && (b[i+1] == '\r' || b[i+1] == '\n') {
+				s.tuiInputBuf = append(s.tuiInputBuf, '\n')
+				i += 2
+				continue
+			}
+			i += min(2, len(b)-i)
+			continue
+		}
+		switch c {
+		case 0x7f, 0x08: // Backspace
+			if len(s.tuiInputBuf) > 0 {
+				s.tuiInputBuf = s.tuiInputBuf[:len(s.tuiInputBuf)-1]
+			}
+			i++
+		case 0x15, 0x03: // Ctrl+U / Ctrl+C
+			s.tuiInputBuf = nil
+			i++
+		case 0x17: // Ctrl+W (delete previous word)
+			for len(s.tuiInputBuf) > 0 && s.tuiInputBuf[len(s.tuiInputBuf)-1] == ' ' {
+				s.tuiInputBuf = s.tuiInputBuf[:len(s.tuiInputBuf)-1]
+			}
+			for len(s.tuiInputBuf) > 0 && s.tuiInputBuf[len(s.tuiInputBuf)-1] != ' ' {
+				s.tuiInputBuf = s.tuiInputBuf[:len(s.tuiInputBuf)-1]
+			}
+			i++
+		case '\n':
+			s.tuiInputBuf = append(s.tuiInputBuf, '\n')
+			i++
+		case '\r':
+			i++
+		default:
+			if c < 0x20 {
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRune(b[i:])
+			if r != utf8.RuneError || size == 1 {
+				s.tuiInputBuf = append(s.tuiInputBuf, r)
+			}
+			i += size
+		}
+	}
+	// Bound buffer size.
+	if len(s.tuiInputBuf) > 8192 {
+		s.tuiInputBuf = s.tuiInputBuf[len(s.tuiInputBuf)-8192:]
+	}
+}
+
 func (s *protocolSession) setError(msg string) {
 	s.mu.Lock()
 	s.lastError = msg
@@ -1080,6 +1563,49 @@ func (s *protocolSession) stopTUIProcess() {
 	if ptySess != nil {
 		_ = ptySess.Kill()
 		_ = ptySess.Close()
+	}
+}
+
+func isAgentExitCommand(textVal string) bool {
+	cmd := strings.ToLower(strings.TrimSpace(textVal))
+	return cmd == "/exit" || cmd == "/quit"
+}
+
+// requestExit gracefully exits the managed Agent TUI (sending /exit when a PTY
+// is live, with a bounded fallback if the process does not terminate promptly)
+// and invokes onExit to remove the session from the sidebar and workspace tabs.
+func (s *protocolSession) requestExit() {
+	s.mu.Lock()
+	s.exitRequested = true
+	ptySess := s.ptySess
+	onExit := s.onExit
+	s.mu.Unlock()
+
+	if ptySess == nil {
+		s.close()
+		if onExit != nil {
+			onExit(0, true)
+		}
+		return
+	}
+
+	_ = s.writeRawToTUI([]byte("\x1b[200~/exit\x1b[201~"))
+	time.Sleep(80 * time.Millisecond)
+	_ = s.writeRawToTUI([]byte("\r"))
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		done := s.closed || s.ptySess == nil
+		s.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.close()
+	if onExit != nil {
+		onExit(0, true)
 	}
 }
 

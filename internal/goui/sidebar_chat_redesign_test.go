@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/gomodel"
+	"github.com/SurTeam/Water/internal/gopty"
 	"github.com/SurTeam/Water/internal/govt"
 	"github.com/google/uuid"
 )
@@ -195,11 +197,36 @@ func TestRightChatPanelToggleSendAndMirror(t *testing.T) {
 	}
 
 	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	if w.isChatVisible() {
+		t.Fatal("chat panel should be hidden by default")
+	}
+	w.toggleChatPanel()
 	if !w.isChatVisible() {
-		t.Fatal("chat panel should be visible by default")
+		t.Fatal("chat panel should be visible after toggle")
 	}
 
-	// Before + New or Resume, composer is disabled (no hitChatField / hitChatSend).
+	// Before setting workspace default CWD, Agent creation is gated (+ New / Resume disabled).
+	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
+	var hasSetDefault bool
+	for _, h := range view.hitRegions {
+		if h.Kind == hitChatNewSession {
+			t.Fatal("expected + New to be disabled before workspace default CWD is set")
+		}
+		if h.Kind == hitChatSetDefaultCWD {
+			hasSetDefault = true
+		}
+	}
+	if !hasSetDefault {
+		t.Fatal("expected Use current folder CTA when workspace default CWD is unset")
+	}
+	w.startNewChatSession(view)
+	if w.chatSessionActive(view) {
+		t.Fatal("startNewChatSession must not create a session before workspace default CWD is set")
+	}
+
+	// Once workspace default CWD is set, + New / Resume unlock; composer stays disabled until started.
+	view.SetWorkspaceDefaultCWD(wsID, t.TempDir())
+	view.hitRegions = nil
 	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
 	var hasField, hasSend, hasToggle, hasNew, hasClear bool
 	tabHits, optionHits := 0, 0
@@ -281,6 +308,7 @@ func TestRightChatPanelToggleSendAndMirror(t *testing.T) {
 	}
 
 	// Before setting workspace default CWD, Files tab shows guidance (no file list).
+	view.SetWorkspaceDefaultCWD(wsID, "")
 	paneDir := t.TempDir()
 	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: termID, ProcessName: "zsh", CWD: paneDir})
 	view.state = model.Dump()
@@ -498,5 +526,430 @@ func TestChatMarkdownParsing(t *testing.T) {
 	}
 	if blocks[4].kind != mdCodeBlock || blocks[4].lang != "go" || len(blocks[4].lines) != 1 {
 		t.Fatalf("unexpected code block: %#v", blocks[4])
+	}
+}
+
+func TestSidebarManagedAgentsPersistAcrossSwitches(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("proj")
+	_, paneID, err := model.CreateTab(wsID, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: uuid.New(), ProcessName: "zsh"})
+	view.state = model.Dump()
+	view.SetWorkspaceDefaultCWD(wsID, t.TempDir())
+
+	connID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: connID, Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	defer w.closeAllChatSessions()
+
+	// Create first managed session (Claude).
+	w.chatMu.Lock()
+	s1 := w.createChatSessionLocked(wsID, "claude", view.WorkspaceDefaultCWD(wsID))
+	s1.mu.Lock()
+	s1.active = true
+	s1.phase = tuiPhaseReady
+	s1.mu.Unlock()
+	w.chatMu.Unlock()
+
+	// Switch provider to Pi and create a second managed session.
+	w.selectChatProvider(view, "pi")
+	w.chatMu.Lock()
+	s2 := w.createChatSessionLocked(wsID, "pi", view.WorkspaceDefaultCWD(wsID))
+	s2.mu.Lock()
+	s2.active = true
+	s2.phase = tuiPhaseRunning
+	s2.mu.Unlock()
+	w.chatMu.Unlock()
+
+	// Switch provider to Codex (no session yet) — both Claude and Pi MUST remain persisted in sidebar!
+	w.selectChatProvider(view, "codex")
+
+	view.hitRegions = nil
+	w.drawSidebar(view, nil, image.Rect(0, 0, 260, 720), color.NRGBA{A: 255})
+	seen := map[uuid.UUID]bool{}
+	for _, h := range view.hitRegions {
+		if h.Kind == hitManagedAgent {
+			seen[h.ID] = true
+		}
+	}
+	if !seen[s1.id] || !seen[s2.id] {
+		t.Fatalf("expected both managed agents persisted in sidebar, got %v (want %v and %v)", seen, s1.id, s2.id)
+	}
+
+	// Clicking the first managed agent switches the active agent back to s1.
+	w.activateManagedAgent(s1.id)
+	w.chatMu.Lock()
+	active := w.activeChatSessionLocked(wsID)
+	w.chatMu.Unlock()
+	if active == nil || active.id != s1.id {
+		t.Fatalf("expected active agent to switch back to s1 (%v), got %v", s1.id, active)
+	}
+}
+
+func TestWorkspaceSpecialAgentTabToggleAndLayout(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("proj")
+	_, paneID, err := model.CreateTab(wsID, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: uuid.New(), ProcessName: "zsh"})
+	view.state = model.Dump()
+	view.SetWorkspaceDefaultCWD(wsID, t.TempDir())
+
+	connID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: connID, Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{
+		multi: manager,
+		scale: 1,
+		size:  image.Pt(1200, 760),
+		views: map[*WorkspaceClient]*nativeView{},
+		fonts: newNativeFonts(cfg),
+	}
+	defer w.closeAllChatSessions()
+
+	w.chatMu.Lock()
+	sess := w.createChatSessionLocked(wsID, "claude", view.WorkspaceDefaultCWD(wsID))
+	sess.mu.Lock()
+	sess.active = true
+	sess.phase = tuiPhaseReady
+	sess.mu.Unlock()
+	w.chatMu.Unlock()
+
+	// Initially special tab is hidden.
+	if w.activeAgentTabSession(view) != nil || len(w.visibleAgentTabs(wsID)) != 0 {
+		t.Fatal("expected special Agent tab hidden initially")
+	}
+
+	// Toggle >_ shows and activates the special interactive Agent tab in the workspace.
+	w.toggleAgentTerminalTab(view)
+	if got := w.activeAgentTabSession(view); got == nil || got.id != sess.id {
+		t.Fatalf("expected active special Agent tab %v, got %v", sess.id, got)
+	}
+	if w.chatFocused {
+		t.Fatal("expected chat composer unfocused when activating interactive Agent tab")
+	}
+
+	// Layout renders the special Agent tab in the tab bar and mounts its interactive pane.
+	w.layout(view, nil)
+	var hasAgentTab, hasAgentTabClose, hasAgentPane bool
+	for _, h := range view.hitRegions {
+		switch h.Kind {
+		case hitAgentTab:
+			if h.ID == sess.id {
+				hasAgentTab = true
+			}
+		case hitAgentTabClose:
+			if h.ID == sess.id {
+				hasAgentTabClose = true
+			}
+		case hitPane:
+			if h.ID == sess.id && h.Label == "agent-pty" {
+				hasAgentPane = true
+			}
+		}
+	}
+	if !hasAgentTab || !hasAgentTabClose || !hasAgentPane {
+		t.Fatalf("expected special Agent tab + close + interactive pane in layout: tab=%v close=%v pane=%v", hasAgentTab, hasAgentTabClose, hasAgentPane)
+	}
+
+	// Verify selection + copy on the managed Agent terminalClient uses normalized absolute coordinates.
+	emu := govt.New(40, 5, 100)
+	defer emu.Close()
+	emu.Write([]byte("hello world"))
+	sess.mu.Lock()
+	sess.emu = emu
+	sess.mu.Unlock()
+	tc := sess.ensureTermClient(cfg)
+	tc.mu.Lock()
+	tc.emu = emu
+	tc.snapshot = emu.FrameSnapshot()
+	tc.mu.Unlock()
+	// Select right-to-left over "world" (cols 11 -> 6 on row 0) to verify normalization and (row, col) order.
+	tc.input.OnSelectionBoundaryStart(11, 0, false)
+	tc.input.OnSelectionEnd(6, 0)
+	if !tc.selection.Absolute {
+		t.Fatal("expected Absolute=true on managed Agent terminal selection")
+	}
+	if got := tc.input.OnCopy(); got != "world" {
+		t.Fatalf("expected OnCopy to return %q, got %q", "world", got)
+	}
+
+	// Toggling >_ again hides the special tab and returns to normal workspace tabs.
+	w.toggleAgentTerminalTab(view)
+	if w.activeAgentTabSession(view) != nil || len(w.visibleAgentTabs(wsID)) != 0 {
+		t.Fatal("expected special Agent tab hidden after second toggle")
+	}
+}
+
+func TestTUIUserMessageRecognitionAndBidirectionalSync(t *testing.T) {
+	// 1. Prompt extraction from TUI screen across providers.
+	if got := extractTUIPromptText("claude", "Claude Code\n────────\n❯ fix the sidebar bug\n────────\nCTX 0/200k"); got != "fix the sidebar bug" {
+		t.Fatalf("expected claude prompt extraction, got %q", got)
+	}
+	if got := extractTUIPromptText("codex", "OpenAI Codex\n› explain this function\nmodel: gpt-5.3-codex"); got != "explain this function" {
+		t.Fatalf("expected codex prompt extraction, got %q", got)
+	}
+	if got := extractTUIPromptText("claude", "❯ Try \"refactor utils\""); got != "" {
+		t.Fatalf("placeholder prompt should be ignored, got %q", got)
+	}
+	if got := extractTUIPromptText("claude", "❯ /model"); got != "" {
+		t.Fatalf("slash command should be ignored, got %q", got)
+	}
+	if got := extractTUIPromptText("claude", "Security guide\n❯ No, exit\n  Yes, I trust this folder"); got != "" {
+		t.Fatalf("dialog cursor should be ignored, got %q", got)
+	}
+
+	// 2. Typing in interactive TUI tab captures user message on Enter and syncs to Agent message feed.
+	sess := newProtocolSession("claude", "/tmp", nil)
+	sess.mu.Lock()
+	sess.active = true
+	sess.phase = tuiPhaseReady
+	sess.mu.Unlock()
+
+	sess.writeUserInputToTUI([]byte("hello from TUI"))
+	sess.writeUserInputToTUI([]byte{0x7f, 0x7f, 0x7f}) // Backspace "TUI"
+	sess.writeUserInputToTUI([]byte("terminal"))
+	sess.writeUserInputToTUI([]byte("\r"))
+
+	snap := sess.snapshot()
+	if len(snap.messages) != 1 || snap.messages[0].role != "user" || snap.messages[0].text != "hello from terminal" {
+		t.Fatalf("expected bidirectional user message in Agent feed, got %#v", snap.messages)
+	}
+
+	// 3. Transcript deduplication removes pending copy once JSONL catches up.
+	deduped := deduplicatePendingUser(sess.pendingUser, []chatMessage{{role: "user", text: "hello from terminal"}})
+	if len(deduped) != 0 {
+		t.Fatalf("expected pending user message deduplicated against transcript, got %#v", deduped)
+	}
+
+	// 4. Pressing Enter while answering a trust/approval dialog does NOT record a user chat message.
+	sess.mu.Lock()
+	sess.pendingUser = nil
+	sess.phase = tuiPhaseWaitingUser
+	sess.waitingPrompt = &tuiWaitingPrompt{kind: "trust", summary: "Trust folder?"}
+	sess.mu.Unlock()
+	sess.writeUserInputToTUI([]byte("1\r"))
+	if snap := sess.snapshot(); len(snap.messages) != 0 {
+		t.Fatalf("expected no user message recorded during waiting dialog, got %#v", snap.messages)
+	}
+}
+
+func TestManagedAgentExitAndAutoClose(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("proj")
+	_, paneID, err := model.CreateTab(wsID, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: uuid.New(), ProcessName: "zsh"})
+	view.state = model.Dump()
+	view.SetWorkspaceDefaultCWD(wsID, t.TempDir())
+
+	connID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: connID, Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	defer w.closeAllChatSessions()
+
+	// 1. Create two managed agents; show special tab for s2; send /exit in composer -> s2 closes and falls back to s1.
+	w.chatMu.Lock()
+	s1 := w.createChatSessionLocked(wsID, "claude", view.WorkspaceDefaultCWD(wsID))
+	s1.mu.Lock()
+	s1.active = true
+	s1.phase = tuiPhaseReady
+	s1.mu.Unlock()
+	s2 := w.createChatSessionLocked(wsID, "pi", view.WorkspaceDefaultCWD(wsID))
+	s2.mu.Lock()
+	s2.active = true
+	s2.phase = tuiPhaseReady
+	s2.mu.Unlock()
+	w.chatMu.Unlock()
+
+	w.toggleAgentTerminalTab(view)
+	if got := w.activeAgentTabSession(view); got == nil || got.id != s2.id {
+		t.Fatalf("expected s2 special tab active, got %v", got)
+	}
+
+	w.chatEditor.SetText("/exit")
+	w.sendChatMessage(view)
+
+	if w.activeAgentTabSession(view) != nil || len(w.visibleAgentTabs(wsID)) != 0 {
+		t.Fatal("expected s2 special tab closed after /exit")
+	}
+	w.chatMu.Lock()
+	_, s2StillPresent := w.chatSessions[s2.id]
+	activeAfter := w.activeChatSessionLocked(wsID)
+	w.chatMu.Unlock()
+	if s2StillPresent {
+		t.Fatal("expected s2 removed from chatSessions after /exit")
+	}
+	if activeAfter == nil || activeAfter.id != s1.id {
+		t.Fatalf("expected active agent to fall back to s1 (%v), got %v", s1.id, activeAfter)
+	}
+
+	// 2. Typing /exit in interactive TUI sets exitRequested without recording a chat message.
+	s1.writeUserInputToTUI([]byte("/exit\r"))
+	s1.mu.Lock()
+	exitReq := s1.exitRequested
+	s1.mu.Unlock()
+	if !exitReq {
+		t.Fatal("expected exitRequested=true after typing /exit in TUI")
+	}
+	if snap := s1.snapshot(); len(snap.messages) != 0 {
+		t.Fatalf("expected /exit in TUI not recorded as user chat message, got %#v", snap.messages)
+	}
+
+	// 3. Real PTY clean exit (exit 0) triggers readPTYLoop -> onExit -> automatic close & sidebar removal.
+	w.chatMu.Lock()
+	s3 := w.createChatSessionLocked(wsID, "codex", view.WorkspaceDefaultCWD(wsID))
+	s3.mu.Lock()
+	s3.active = true
+	s3.tabVisible = true
+	s3.mu.Unlock()
+	w.workspaceActiveAgentTab[wsID] = s3.id
+	w.chatMu.Unlock()
+
+	ptyOK, err := gopty.Start(exec.Command("sh", "-c", "exit 0"), &gopty.Size{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start clean-exit PTY: %v", err)
+	}
+	emuOK := govt.New(80, 24, 100)
+	s3.mu.Lock()
+	s3.ptySess = ptyOK
+	s3.emu = emuOK
+	s3.mu.Unlock()
+	s3.readPTYLoop(ptyOK, emuOK)
+
+	w.chatMu.Lock()
+	_, s3StillPresent := w.chatSessions[s3.id]
+	w.chatMu.Unlock()
+	if s3StillPresent || w.activeAgentTabSession(view) != nil {
+		t.Fatalf("expected clean PTY exit (0) to auto-close s3 and clear special tab: present=%v", s3StillPresent)
+	}
+
+	// 4. Unexpected non-zero PTY exit preserves error for diagnostics until user sends /exit.
+	w.chatMu.Lock()
+	s4 := w.createChatSessionLocked(wsID, "codex", view.WorkspaceDefaultCWD(wsID))
+	s4.mu.Lock()
+	s4.active = true
+	s4.mu.Unlock()
+	w.chatMu.Unlock()
+
+	ptyFail, err := gopty.Start(exec.Command("sh", "-c", "exit 1"), &gopty.Size{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatalf("start failing PTY: %v", err)
+	}
+	emuFail := govt.New(80, 24, 100)
+	s4.mu.Lock()
+	s4.ptySess = ptyFail
+	s4.emu = emuFail
+	s4.mu.Unlock()
+	s4.readPTYLoop(ptyFail, emuFail)
+
+	w.chatMu.Lock()
+	_, s4StillPresent := w.chatSessions[s4.id]
+	w.chatMu.Unlock()
+	if !s4StillPresent || s4.snapshot().lastError == "" {
+		t.Fatalf("expected unexpected non-zero exit to stay visible with lastError: present=%v err=%q", s4StillPresent, s4.snapshot().lastError)
+	}
+	// User can still close the errored session with /exit.
+	w.chatEditor.SetText("/exit")
+	w.sendChatMessage(view)
+	w.chatMu.Lock()
+	_, s4StillPresent = w.chatSessions[s4.id]
+	w.chatMu.Unlock()
+	if s4StillPresent {
+		t.Fatal("expected /exit to close previously errored session")
+	}
+}
+
+func TestRightPanelPerWorkspaceVisibilityPersistence(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	model := gomodel.New()
+	wsA := model.CreateWorkspace("ws-a")
+	_, _, _ = model.CreateTab(wsA, "shell", true)
+	wsB := model.CreateWorkspace("ws-b")
+	_, _, _ = model.CreateTab(wsB, "shell", true)
+	_ = model.ActivateWorkspace(wsA)
+	view.state = model.Dump()
+
+	connID := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: connID, Name: "Local", Kind: "local", Status: "connected"}, view, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	// Both workspaces default to hidden.
+	if w.isChatVisible() {
+		t.Fatal("expected wsA right panel hidden by default")
+	}
+	// Expand right panel on wsA.
+	w.toggleChatPanel()
+	if !w.isChatVisible() {
+		t.Fatal("expected wsA right panel visible after toggle")
+	}
+	// Switch to wsB -> must remain hidden.
+	_ = model.ActivateWorkspace(wsB)
+	view.state = model.Dump()
+	if w.isChatVisible() {
+		t.Fatal("expected wsB right panel to remain hidden when never expanded")
+	}
+	// Switch back to wsA -> must restore visible.
+	_ = model.ActivateWorkspace(wsA)
+	view.state = model.Dump()
+	if !w.isChatVisible() {
+		t.Fatal("expected wsA right panel to restore visible on switch back")
+	}
+	// Hide wsA, expand wsB, and verify independent restoration.
+	w.toggleChatPanel()
+	if w.isChatVisible() {
+		t.Fatal("expected wsA right panel hidden after second toggle")
+	}
+	_ = model.ActivateWorkspace(wsB)
+	view.state = model.Dump()
+	w.toggleChatPanel()
+	if !w.isChatVisible() {
+		t.Fatal("expected wsB right panel visible after toggle")
+	}
+	_ = model.ActivateWorkspace(wsA)
+	view.state = model.Dump()
+	if w.isChatVisible() {
+		t.Fatal("expected wsA right panel to stay hidden")
+	}
+	_ = model.ActivateWorkspace(wsB)
+	view.state = model.Dump()
+	if !w.isChatVisible() {
+		t.Fatal("expected wsB right panel to restore visible")
 	}
 }

@@ -214,6 +214,7 @@ type sidebarAgentItem struct {
 	agent      nativeAgent
 	focused    bool
 	offline    bool
+	managedID  uuid.UUID // unique managed Agent session ID
 	managedWS  uuid.UUID // non-nil when backed by a Water-managed TUI session
 	managedSub string
 }
@@ -440,18 +441,28 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		}
 	}
 
-	// Also include active Water-managed TUI sessions as running Agents in the sidebar.
+	// Also include persisted Water-managed TUI sessions as Agents in the sidebar.
 	if !split {
 		w.chatMu.Lock()
 		type managedSnap struct {
-			wsID     uuid.UUID
-			provider string
-			snap     protocolSnapshot
+			id          uuid.UUID
+			wsID        uuid.UUID
+			provider    string
+			snap        protocolSnapshot
+			isSelected  bool
 		}
 		var managed []managedSnap
-		for wsID, sess := range w.chatSessions {
+		for _, id := range w.chatSessionOrder {
+			sess := w.chatSessions[id]
 			if sess != nil && sess.isActive() {
-				managed = append(managed, managedSnap{wsID: wsID, provider: sess.provider, snap: sess.snapshot()})
+				sel := w.workspaceActiveAgent != nil && w.workspaceActiveAgent[sess.workspaceID] == id
+				managed = append(managed, managedSnap{
+					id:         id,
+					wsID:       sess.workspaceID,
+					provider:   sess.provider,
+					snap:       sess.snapshot(),
+					isSelected: sel,
+				})
 			}
 		}
 		w.chatMu.Unlock()
@@ -494,7 +505,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 			case tuiPhaseExited:
 				status = "Offline"
 			}
-			focused := w.isChatVisible() && w.currentRightPanelTab() == "agent" && host.state.ActiveWorkspace != nil && *host.state.ActiveWorkspace == ms.wsID
+			focused := ms.isSelected && w.isChatVisible() && w.currentRightPanelTab() == "agent" && host.state.ActiveWorkspace != nil && *host.state.ActiveWorkspace == ms.wsID
 			item := sidebarAgentItem{
 				host: host,
 				agent: nativeAgent{
@@ -506,6 +517,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 					running:       status == "Running" || status == "Paused",
 				},
 				focused:    focused,
+				managedID:  ms.id,
 				managedWS:  ms.wsID,
 				managedSub: wsTitle,
 			}
@@ -694,8 +706,8 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 				w.round(content, row, w.dp(7), rowBg)
 			}
 			w.drawGroupedAgentRow(c, content, row, it, groupKind, inAllMode, bg, fg, muted, subtle, accent)
-			if it.managedWS != uuid.Nil {
-				w.hit(c, row, hitManagedAgent, it.managedWS, it.host.entry.ID.String())
+			if it.managedID != uuid.Nil {
+				w.hit(c, row, hitManagedAgent, it.managedID, it.host.entry.ID.String()+":"+it.managedWS.String())
 			} else {
 				w.hit(c, row, hitAgent, it.agent.pane, it.host.entry.ID.String()+":"+it.agent.tab.String())
 			}

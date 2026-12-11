@@ -154,6 +154,7 @@ type EbitengineWindow struct {
 	sidebarNeedsYouExpanded   bool
 	chatInitialized           bool
 	chatVisible               bool
+	workspaceChatVisible      map[uuid.UUID]bool
 	chatWidth                 float32
 	chatFocused               bool
 	chatScroll                int
@@ -165,8 +166,10 @@ type EbitengineWindow struct {
 	chatMu                    sync.Mutex
 	chatProvider              string
 	chatSessions              map[uuid.UUID]*protocolSession
+	chatSessionOrder          []uuid.UUID
+	workspaceActiveAgent      map[uuid.UUID]uuid.UUID
+	workspaceActiveAgentTab   map[uuid.UUID]uuid.UUID
 	rightPanelTab             string
-	chatDebugTUI              bool
 	chatMenu                  *chatDropdownMenu
 	contextMenu               *paneContextMenu
 	rightFiles                *rightFilesState

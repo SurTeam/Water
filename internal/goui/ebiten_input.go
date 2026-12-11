@@ -131,7 +131,9 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 			if !ok {
 				return false
 			}
-			_ = c.session.DispatchAsync(map[string]any{"type": "pane.focus", "pane_id": h.ID})
+			if h.Label != "agent-pty" {
+				_ = c.session.DispatchAsync(map[string]any{"type": "pane.focus", "pane_id": h.ID})
+			}
 			w.view(c).remoteFocused = false
 			w.chatFocused = false
 			w.chatMenu = nil
@@ -425,6 +427,12 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 	case hitRenameCancel:
 		w.view(c).rename = nil
 	case hitTab:
+		c.mu.RLock()
+		if c.state.ActiveWorkspace != nil {
+			w.clearActiveAgentTab(*c.state.ActiveWorkspace)
+		}
+		c.mu.RUnlock()
+		w.chatFocused = false
 		_ = c.session.DispatchAsync(map[string]any{"type": "tab.activate", "tab_id": h.ID})
 	case hitCloseWorkspaceConfirm:
 		c.confirmWorkspaceClose()
@@ -433,6 +441,12 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 	case hitNewWorkspace:
 		_ = c.session.DispatchAsync(map[string]any{"type": "workspace.new"})
 	case hitNewTab:
+		c.mu.RLock()
+		if c.state.ActiveWorkspace != nil {
+			w.clearActiveAgentTab(*c.state.ActiveWorkspace)
+		}
+		c.mu.RUnlock()
+		w.chatFocused = false
 		_ = c.session.DispatchAsync(c.creationCommand("tab.new"))
 	case hitSplitRight:
 		c.splitPane("right")
@@ -539,16 +553,33 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 	case hitChatTUIAction:
 		w.handleChatTUIAction(c, h.Label)
 	case hitChatDebugTUI:
-		w.chatDebugTUI = !w.chatDebugTUI
-		w.chatMenu = nil
+		w.toggleAgentTerminalTab(c)
+	case hitAgentTab:
+		w.activateAgentTab(nativeUUID(h.Label), h.ID)
+	case hitAgentTabClose:
+		w.hideAgentTab(nativeUUID(h.Label), h.ID)
+	case hitChatSetDefaultCWD:
+		w.applyWorkspaceDefaultFromPane(c, nativeUUID(h.Label), h.ID)
 	case hitManagedAgent:
-		connID := nativeUUID(h.Label)
-		if view := w.connectionView(connID); view != nil {
-			w.multi.ActivateConnection(connID)
-			_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": h.ID})
+		var targetWS uuid.UUID
+		parts := strings.Split(h.Label, ":")
+		if len(parts) == 2 {
+			connID := nativeUUID(parts[0])
+			targetWS = nativeUUID(parts[1])
+			if view := w.connectionView(connID); view != nil {
+				w.multi.ActivateConnection(connID)
+				_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": targetWS})
+			}
+		} else {
+			connID := nativeUUID(h.Label)
+			if view := w.connectionView(connID); view != nil {
+				w.multi.ActivateConnection(connID)
+			}
 		}
-		w.ensureChatInit()
-		w.chatVisible = true
+		if sess := w.activateManagedAgent(h.ID); sess != nil && targetWS == uuid.Nil {
+			targetWS = sess.workspaceID
+		}
+		w.setChatVisibleForWorkspace(targetWS, true)
 		w.rightPanelTab = "agent"
 		w.chatMenu = nil
 	}
@@ -1173,19 +1204,6 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 		return true
 	}
 	if !c.settings.visible && w.isChatVisible() && w.chatFocused && w.chatSessionActive(c) {
-		if w.chatDebugTUI {
-			// Forward keystrokes directly to the live managed TUI PTY for debugging.
-			ctx := w.chatContextFor(c)
-			w.chatMu.Lock()
-			sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
-			w.chatMu.Unlock()
-			if sess != nil {
-				if data := debugTUIKeyBytes(spec); len(data) > 0 {
-					_ = sess.writeRawToTUI(data)
-					return true
-				}
-			}
-		}
 		if strings.EqualFold(spec, "escape") {
 			w.chatFocused = false
 			return true
@@ -1298,13 +1316,18 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 		}
 		return w.editEditor(&f.editor, spec)
 	}
-	id, ok := c.activeTerminalID()
-	if !ok {
-		return false
+	var term *terminalClient
+	if agentSess := w.activeAgentTabSession(c); agentSess != nil {
+		term = agentSess.ensureTermClient(c.currentConfig())
+	} else {
+		id, ok := c.activeTerminalID()
+		if !ok {
+			return false
+		}
+		c.mu.RLock()
+		term = c.terminals[id]
+		c.mu.RUnlock()
 	}
-	c.mu.RLock()
-	term := c.terminals[id]
-	c.mu.RUnlock()
 	if term == nil {
 		return false
 	}
@@ -1509,7 +1532,14 @@ func (w *EbitengineWindow) nativeKeys(c *WorkspaceClient) {
 		mods += "cmd-"
 	}
 	kittyFlags := 0
-	if id, ok := c.activeTerminalID(); ok {
+	if agentSess := w.activeAgentTabSession(c); agentSess != nil && !w.chatFocused {
+		term := agentSess.ensureTermClient(c.currentConfig())
+		if term != nil {
+			term.mu.RLock()
+			kittyFlags = term.snapshot.KittyKeyboardFlags
+			term.mu.RUnlock()
+		}
+	} else if id, ok := c.activeTerminalID(); ok {
 		c.mu.RLock()
 		term := c.terminals[id]
 		c.mu.RUnlock()
@@ -1678,39 +1708,51 @@ func (w *EbitengineWindow) initComposer() {
 			x := min(r.Max.X-w.dp(10), r.Min.X+w.dp(10)+int(width))
 			return w.caretSessionOptions(image.Rect(x, r.Min.Y+w.dp(6), x+1, r.Max.Y-w.dp(6)))
 		}
-		if pane, ok := w.view(c).panes[c.frameFocusedPane]; ok {
-			pane.term.mu.RLock()
-			snap := pane.term.snapshot
-			pane.term.mu.RUnlock()
-			if snap.CursorY < 0 || snap.CursorY >= snap.Rows || snap.CursorX < 0 || snap.CursorX >= snap.Cols {
-				return nil
+			paneID := c.frameFocusedPane
+			if agentSess := w.activeAgentTabSession(c); agentSess != nil {
+				paneID = agentSess.id
 			}
-			x, y := pane.rect.Min.X+snap.CursorX*pane.cw, pane.rect.Min.Y+snap.CursorY*pane.lh
-			r = image.Rect(x, y, x+pane.cw, y+pane.lh)
+			if pane, ok := w.view(c).panes[paneID]; ok {
+				pane.term.mu.RLock()
+				snap := pane.term.snapshot
+				pane.term.mu.RUnlock()
+				if snap.CursorY < 0 || snap.CursorY >= snap.Rows || snap.CursorX < 0 || snap.CursorX >= snap.Cols {
+					return nil
+				}
+				x, y := pane.rect.Min.X+snap.CursorX*pane.cw, pane.rect.Min.Y+snap.CursorY*pane.lh
+				r = image.Rect(x, y, x+pane.cw, y+pane.lh)
+			}
+			return w.caretSessionOptions(r)
 		}
-		return w.caretSessionOptions(r)
-	}
-	w.composer.OnComposition = func(comp *textinput.Composition) {
-		w.composition = comp.Text()
-		imeComposing.Store(w.composition != "")
-		if c := w.active(); c != nil {
-			c.layoutMu.Lock()
-			id := c.frameActiveTerminal
-			if c.settings.visible || w.view(c).remoteFocused || w.view(c).rename != nil || (w.isChatVisible() && w.chatFocused) {
-				id = uuid.Nil
-			}
-			c.layoutMu.Unlock()
-			c.mu.RLock()
-			term := c.terminals[id]
-			c.mu.RUnlock()
-			if term != nil {
-				term.mu.Lock()
-				term.imePreedit = w.composition
-				term.imeComposing = w.composition != ""
-				term.mu.Unlock()
+		w.composer.OnComposition = func(comp *textinput.Composition) {
+			w.composition = comp.Text()
+			imeComposing.Store(w.composition != "")
+			if c := w.active(); c != nil {
+				c.layoutMu.Lock()
+				id := c.frameActiveTerminal
+				blocked := c.settings.visible || w.view(c).remoteFocused || w.view(c).rename != nil || (w.isChatVisible() && w.chatFocused)
+				if blocked {
+					id = uuid.Nil
+				}
+				c.layoutMu.Unlock()
+				var term *terminalClient
+				if !blocked {
+					if agentSess := w.activeAgentTabSession(c); agentSess != nil {
+						term = agentSess.ensureTermClient(c.currentConfig())
+					} else {
+						c.mu.RLock()
+						term = c.terminals[id]
+						c.mu.RUnlock()
+					}
+				}
+				if term != nil {
+					term.mu.Lock()
+					term.imePreedit = w.composition
+					term.imeComposing = w.composition != ""
+					term.mu.Unlock()
+				}
 			}
 		}
-	}
 	w.composer.OnCommit = func(commit *textinput.Commit) {
 		w.imeCommitted = true
 		if c := w.active(); c != nil && commit.Text() != "" {
@@ -1732,18 +1774,20 @@ func (w *EbitengineWindow) updateComposer(c *WorkspaceClient) (bool, error) {
 		w.composer.Cancel()
 		return false, nil
 	}
-	c.layoutMu.Lock()
-	target := inputTargetID{client: c, kind: 0, id: c.frameActiveTerminal}
-	if w.view(c).rename != nil {
-		target = inputTargetID{client: c, kind: 1, id: w.view(c).rename.id}
-	} else if c.settings.visible {
-		target = inputTargetID{client: c, kind: 2, focus: c.settings.focus}
-	} else if w.view(c).remoteFocused {
-		target = inputTargetID{client: c, kind: 3}
-	} else if w.isChatVisible() && w.chatFocused {
-		target = inputTargetID{client: c, kind: 4}
-	}
-	c.layoutMu.Unlock()
+		c.layoutMu.Lock()
+		target := inputTargetID{client: c, kind: 0, id: c.frameActiveTerminal}
+		if w.view(c).rename != nil {
+			target = inputTargetID{client: c, kind: 1, id: w.view(c).rename.id}
+		} else if c.settings.visible {
+			target = inputTargetID{client: c, kind: 2, focus: c.settings.focus}
+		} else if w.view(c).remoteFocused {
+			target = inputTargetID{client: c, kind: 3}
+		} else if w.isChatVisible() && w.chatFocused {
+			target = inputTargetID{client: c, kind: 4}
+		} else if agentSess := w.activeAgentTabSession(c); agentSess != nil {
+			target = inputTargetID{client: c, kind: 0, id: agentSess.id}
+		}
+		c.layoutMu.Unlock()
 	focused := w.isFocused()
 	if !w.inputTargetSet || target != w.inputTargetKey || !focused {
 		w.composer.Cancel()

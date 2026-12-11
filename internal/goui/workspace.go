@@ -130,6 +130,9 @@ const (
 	hitChatTUIAction
 	hitChatDebugTUI
 	hitManagedAgent
+	hitAgentTab
+	hitAgentTabClose
+	hitChatSetDefaultCWD
 )
 
 type automationHit struct {

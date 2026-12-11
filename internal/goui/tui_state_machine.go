@@ -363,3 +363,93 @@ func parseNumberedChoices(lines []string) []tuiChoice {
 	}
 	return out
 }
+
+// extractTUIPromptText reads the user's current unsent input line from a managed
+// TUI screen (Claude Code, Codex, Pi) right before Enter is pressed, ignoring
+// placeholder hints, slash commands, and dialog cursors.
+func extractTUIPromptText(provider, screen string) string {
+	lines := nonEmptyScreenLines(screen)
+	if len(lines) == 0 {
+		return ""
+	}
+	start := max(0, len(lines)-16)
+	tail := lines[start:]
+	for i := len(tail) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(tail[i])
+		var rest string
+		matched := false
+		for _, prefix := range []string{"❯", "›", ">"} {
+			if strings.HasPrefix(line, prefix) {
+				rest = strings.TrimSpace(strings.TrimPrefix(line, prefix))
+				matched = true
+				break
+			}
+		}
+		if !matched || rest == "" {
+			continue
+		}
+		// Skip dialog selection cursors like "❯ 1. Yes, ..." or "❯ No, exit".
+		if reNumberedChoice.MatchString(line) {
+			continue
+		}
+		low := strings.ToLower(rest)
+		if strings.HasPrefix(low, "yes,") || strings.HasPrefix(low, "no,") ||
+			strings.HasPrefix(low, "allow ") || strings.HasPrefix(low, "deny ") {
+			continue
+		}
+		if isTUIPlaceholderPrompt(provider, rest) {
+			continue
+		}
+		if strings.HasPrefix(rest, "/") {
+			return ""
+		}
+		// Collect wrapped continuation lines until the prompt footer divider/status line.
+		var parts []string
+		parts = append(parts, rest)
+		for j := i + 1; j < len(tail); j++ {
+			next := strings.TrimSpace(tail[j])
+			if isTUIPromptBoundaryLine(next) {
+				break
+			}
+			parts = append(parts, next)
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n"))
+	}
+	return ""
+}
+
+func isTUIPlaceholderPrompt(provider, text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return true
+	}
+	if strings.HasPrefix(low, "try \"") || strings.HasPrefix(low, "ask codex") ||
+		strings.HasPrefix(low, "ask anything") || strings.HasPrefix(low, "type a message") ||
+		strings.HasPrefix(low, "send a message") || strings.HasPrefix(low, "explain this codebase") {
+		return true
+	}
+	return false
+}
+
+func isTUIPromptBoundaryLine(line string) bool {
+	if line == "" {
+		return true
+	}
+	// Horizontal rules / box borders / footer status lines.
+	if strings.HasPrefix(line, "───") || strings.HasPrefix(line, "---") ||
+		strings.HasPrefix(line, "━━━") || strings.HasPrefix(line, "╰") ||
+		strings.HasPrefix(line, "└") || strings.HasPrefix(line, "╭") ||
+		strings.HasPrefix(line, "┌") {
+		return true
+	}
+	low := strings.ToLower(line)
+	if strings.Contains(low, "ctx ") || strings.Contains(low, "/effort") ||
+		strings.Contains(low, "esc to interrupt") || strings.Contains(low, "for shortcuts") ||
+		strings.Contains(low, "enter to confirm") || strings.Contains(low, "tab complete") ||
+		strings.Contains(low, "% left") || strings.Contains(low, "model:") ||
+		rePiModelLine.MatchString(line) {
+		return true
+	}
+	return false
+}
+

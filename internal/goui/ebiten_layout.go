@@ -181,6 +181,9 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 		if maxAvail >= w.dp(float64(minChatPanelWidth)) {
 			chatWidth = min(desired, maxAvail)
 		}
+	} else {
+		w.chatFocused = false
+		w.chatMenu = nil
 	}
 	mainRight := w.size.X - chatWidth
 
@@ -255,18 +258,22 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 	w.hit(c, chatToggleBtn, hitChatToggle, uuid.Nil, "chat-toggle")
 
 	if workspace != nil {
-		if tab := activeTab(*workspace); tab != nil {
+		activeAgentSess := w.activeAgentTabSession(c)
+		pad := w.dp(float64(cfg.UI.WindowPadding))
+		left := pad
+		if sideWidth > 0 {
+			left = sideWidth - pad + w.dp(float64(cfg.UI.SidebarResizeHandleWidth))
+		}
+		rightPad := pad
+		if chatWidth > 0 {
+			rightPad = max(w.dp(4), pad/2)
+		}
+		contentRect := image.Rect(left, titleHeight+pad, max(left+1, mainRight-rightPad), w.size.Y-pad)
+		if activeAgentSess != nil {
+			w.layoutAgentTerminalPane(c, dst, activeAgentSess, contentRect)
+		} else if tab := activeTab(*workspace); tab != nil {
 			if root := c.cachedTabTree(state, *tab); root != nil {
-				pad := w.dp(float64(cfg.UI.WindowPadding))
-				left := pad
-				if sideWidth > 0 {
-					left = sideWidth - pad + w.dp(float64(cfg.UI.SidebarResizeHandleWidth))
-				}
-				rightPad := pad
-				if chatWidth > 0 {
-					rightPad = max(w.dp(4), pad/2)
-				}
-				w.layoutNativePane(c, dst, root, *tab, image.Rect(left, titleHeight+pad, max(left+1, mainRight-rightPad), w.size.Y-pad), nil)
+				w.layoutNativePane(c, dst, root, *tab, contentRect, nil)
 			}
 		}
 		x := w.dp(float64(cfg.UI.WindowPadding))
@@ -296,10 +303,11 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 			v.tabMeasureKey = measureKey
 			v.tabTextWidths = map[string]int{}
 		}
-		tabWidths := make([]int, len(workspace.Tabs))
-		tabOffsets := make([]int, len(workspace.Tabs)+1)
-		for i, tab := range workspace.Tabs {
-			title := boundedTabTitle(v.tabTitles[tab.ID], cfg.UI.TabMaxTitleLength)
+		agentTabs := w.visibleAgentTabs(workspace.ID)
+		totalTabs := len(workspace.Tabs) + len(agentTabs)
+		tabWidths := make([]int, totalTabs)
+		tabOffsets := make([]int, totalTabs+1)
+		measureTabText := func(title string) int {
 			textWidth, ok := v.tabTextWidths[title]
 			if !ok {
 				// Measure both weights so selecting a tab cannot move its neighbors.
@@ -314,14 +322,35 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 				textWidth = int(math.Ceil(width + 2*space))
 				v.tabTextWidths[title] = textWidth
 			}
+			return textWidth
+		}
+		for i, tab := range workspace.Tabs {
+			title := boundedTabTitle(v.tabTitles[tab.ID], cfg.UI.TabMaxTitleLength)
+			textWidth := measureTabText(title)
 			tabWidths[i] = min(max(1, available), textWidth+2*w.dp(float64(cfg.UI.TabPadding)))
 			tabOffsets[i+1] = tabOffsets[i] + tabWidths[i] + w.dp(float64(cfg.UI.TabGap))
+		}
+		closeBtnW := w.dp(16)
+		for j, sess := range agentTabs {
+			idx := len(workspace.Tabs) + j
+			title := ">_ " + boundedTabTitle(sess.tabTitle(), cfg.UI.TabMaxTitleLength)
+			textWidth := measureTabText(title)
+			tabWidths[idx] = min(max(1, available), textWidth+2*w.dp(float64(cfg.UI.TabPadding))+closeBtnW)
+			tabOffsets[idx+1] = tabOffsets[idx] + tabWidths[idx] + w.dp(float64(cfg.UI.TabGap))
 		}
 		tabHeight := min(baseHeight, w.dp(float64(cfg.UI.TabHeight)))
 		tabTop := (baseHeight - tabHeight) / 2
 		v.tabRect = image.Rect(x, 0, x+available, titleHeight)
-		maxScroll := max(0, tabOffsets[len(workspace.Tabs)]-available)
-		if workspace.ActiveTab != nil && v.lastActiveTab != *workspace.ActiveTab {
+		maxScroll := max(0, tabOffsets[totalTabs]-available)
+		if activeAgentSess != nil {
+			for j, sess := range agentTabs {
+				if sess.id == activeAgentSess.id {
+					idx := len(workspace.Tabs) + j
+					v.tabScroll = max(tabOffsets[idx]+tabWidths[idx]-available, min(v.tabScroll, tabOffsets[idx]))
+					break
+				}
+			}
+		} else if workspace.ActiveTab != nil && v.lastActiveTab != *workspace.ActiveTab {
 			for i, tab := range workspace.Tabs {
 				if tab.ID == *workspace.ActiveTab {
 					v.tabScroll = max(tabOffsets[i]+tabWidths[i]-available, min(v.tabScroll, tabOffsets[i]))
@@ -336,7 +365,7 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 			if r.Min.X < x || r.Max.X > x+available {
 				continue
 			}
-			selected := workspace.ActiveTab != nil && tab.ID == *workspace.ActiveTab
+			selected := activeAgentSess == nil && workspace.ActiveTab != nil && tab.ID == *workspace.ActiveTab
 			if selected {
 				w.round(dst, r.Add(image.Pt(0, w.dp(1))), w.dp(5), color.NRGBA{A: 40})
 				w.round(dst, r, w.dp(5), configColor(cfg.Theme.TabActiveBackground, 0x414145))
@@ -366,7 +395,41 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 			}
 			w.hit(c, r, hitTab, tab.ID, title)
 		}
-		addX := min(x+tabOffsets[len(workspace.Tabs)]-v.tabScroll, x+available)
+		accentClr := configColor(cfg.Theme.Accent, 0x5c9cf5)
+		for j, sess := range agentTabs {
+			idx := len(workspace.Tabs) + j
+			r := image.Rect(x+tabOffsets[idx]-v.tabScroll, tabTop, x+tabOffsets[idx]+tabWidths[idx]-v.tabScroll, tabTop+tabHeight)
+			if r.Min.X < x || r.Max.X > x+available {
+				continue
+			}
+			selected := activeAgentSess != nil && activeAgentSess.id == sess.id
+			if selected {
+				w.round(dst, r, w.dp(5), mixColor(chrome, accentClr, .35))
+				w.round(dst, r.Inset(1), w.dp(4), mixColor(configColor(cfg.Theme.TabActiveBackground, 0x414145), accentClr, .14))
+			} else {
+				w.round(dst, r, w.dp(5), mixColor(chrome, accentClr, .20))
+				w.round(dst, r.Inset(1), w.dp(4), configColor(cfg.Theme.TabInactiveBackground, 0x28282b))
+				if w.mouse.In(r) {
+					w.round(dst, r.Inset(1), w.dp(4), mixColor(chrome, accentClr, .12))
+				}
+			}
+			labelColor := mixColor(muted, accentClr, .45)
+			if selected {
+				labelColor = fg
+			}
+			title := ">_ " + boundedTabTitle(sess.tabTitle(), cfg.UI.TabMaxTitleLength)
+			closeR := image.Rect(r.Max.X-closeBtnW-w.dp(2), r.Min.Y, r.Max.X-w.dp(2), r.Max.Y)
+			titleR := image.Rect(r.Min.X+w.dp(float64(cfg.UI.TabPadding)), r.Min.Y, max(r.Min.X+w.dp(float64(cfg.UI.TabPadding)), closeR.Min.X), r.Max.Y)
+			w.centeredLabel(dst, c, titleR, title, float64(cfg.UI.TabFontSize), labelColor, selected)
+			closeClr := muted
+			if w.mouse.In(closeR) {
+				closeClr = fg
+			}
+			w.centeredLabel(dst, c, closeR, "×", 10.5, closeClr, false)
+			w.hit(c, r, hitAgentTab, sess.id, workspace.ID.String())
+			w.hit(c, closeR, hitAgentTabClose, sess.id, workspace.ID.String())
+		}
+		addX := min(x+tabOffsets[totalTabs]-v.tabScroll, x+available)
 		add := image.Rect(addX, tabTop, addX+w.dp(26), tabTop+tabHeight)
 		w.round(dst, add, w.dp(5), configColor(cfg.Theme.TabAddBackground, 0x28282b))
 		if w.mouse.In(add) {
@@ -595,6 +658,34 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 		if cfg.UI.DimInactivePanes && !paneFocused {
 			w.round(dst, r, radius, color.NRGBA{A: 55})
 		}
+	}
+}
+
+func (w *EbitengineWindow) layoutAgentTerminalPane(c *WorkspaceClient, dst *ebiten.Image, sess *protocolSession, r image.Rectangle) {
+	if sess == nil || r.Empty() {
+		return
+	}
+	cfg := c.currentConfig()
+	v := w.view(c)
+	radius := w.dp(float64(cfg.UI.PaneCornerRadius))
+	w.round(dst, r, radius, configColor(cfg.Theme.PaneBackground, 0x1e1e20))
+
+	content := r.Inset(w.dp(float64(cfg.UI.PanePadding)))
+	term := sess.ensureTermClient(cfg)
+	applyViewConfig(term.view, cfg)
+	syncTerminalCursor(term, cfg)
+	cell := measureNativeCell(w.terminalFaces(c), w.dp(float64(cfg.Terminal.LineHeight)))
+	cw, lh := cell.width, cell.height
+	content = fittedTerminalGrid(content, cw, lh)
+	cols := max(20, content.Dx()/max(1, cw))
+	rows := max(5, content.Dy()/max(1, lh))
+	sess.resizePTY(cols, rows)
+
+	v.panes[sess.id] = nativePane{content, term, sess.id, cw, lh}
+	w.hit(c, content, hitPane, sess.id, "agent-pty")
+	if dst != nil {
+		paneFocused := !w.chatFocused && w.isFocused()
+		w.drawTerminal(c, dst, term, content, cw, lh, paneFocused)
 	}
 }
 

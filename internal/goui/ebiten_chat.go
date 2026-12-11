@@ -50,17 +50,19 @@ type chatDropdownMenu struct {
 }
 
 type chatContext struct {
-	sessionKey uuid.UUID
-	cwd        string
-	cwdName    string
-	isRemote   bool
-	hostTag    string
+	sessionKey    uuid.UUID
+	focusedPane   uuid.UUID
+	hasDefaultCWD bool
+	defaultCWD    string
+	cwd           string
+	cwdName       string
+	isRemote      bool
+	hostTag       string
 }
 
 func (w *EbitengineWindow) ensureChatInit() {
 	if !w.chatInitialized {
 		w.chatInitialized = true
-		w.chatVisible = true
 		if w.chatWidth <= 0 {
 			w.chatWidth = defaultChatPanelWidth
 		}
@@ -70,6 +72,39 @@ func (w *EbitengineWindow) ensureChatInit() {
 		if w.rightPanelTab == "" {
 			w.rightPanelTab = "agent"
 		}
+	}
+}
+
+func (w *EbitengineWindow) activeWorkspaceID() uuid.UUID {
+	if w.multi == nil {
+		return uuid.Nil
+	}
+	c := w.active()
+	if c == nil {
+		return uuid.Nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.state.ActiveWorkspace == nil {
+		return uuid.Nil
+	}
+	return *c.state.ActiveWorkspace
+}
+
+func (w *EbitengineWindow) setChatVisibleForWorkspace(wsID uuid.UUID, visible bool) {
+	w.ensureChatInit()
+	w.chatMu.Lock()
+	if wsID != uuid.Nil {
+		if w.workspaceChatVisible == nil {
+			w.workspaceChatVisible = make(map[uuid.UUID]bool)
+		}
+		w.workspaceChatVisible[wsID] = visible
+	}
+	w.chatVisible = visible
+	w.chatMu.Unlock()
+	if !visible {
+		w.chatFocused = false
+		w.chatMenu = nil
 	}
 }
 
@@ -83,6 +118,12 @@ func (w *EbitengineWindow) currentRightPanelTab() string {
 
 func (w *EbitengineWindow) isChatVisible() bool {
 	w.ensureChatInit()
+	wsID := w.activeWorkspaceID()
+	w.chatMu.Lock()
+	defer w.chatMu.Unlock()
+	if wsID != uuid.Nil {
+		return w.workspaceChatVisible[wsID]
+	}
 	return w.chatVisible
 }
 
@@ -96,7 +137,7 @@ func (w *EbitengineWindow) chatSessionActive(c *WorkspaceClient) bool {
 		return false
 	}
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
 	w.chatMu.Unlock()
 	return sess != nil && sess.isActive()
 }
@@ -119,11 +160,8 @@ func (w *EbitengineWindow) currentChatProvider() string {
 
 func (w *EbitengineWindow) toggleChatPanel() {
 	w.ensureChatInit()
-	w.chatVisible = !w.chatVisible
-	if !w.chatVisible {
-		w.chatFocused = false
-		w.chatMenu = nil
-	}
+	wsID := w.activeWorkspaceID()
+	w.setChatVisibleForWorkspace(wsID, !w.isChatVisible())
 }
 
 func (w *EbitengineWindow) chatContextFor(c *WorkspaceClient) chatContext {
@@ -138,6 +176,8 @@ func (w *EbitengineWindow) chatContextFor(c *WorkspaceClient) chatContext {
 	if state.ActiveWorkspace != nil {
 		ctx.sessionKey = *state.ActiveWorkspace
 		if defDir := c.WorkspaceDefaultCWD(*state.ActiveWorkspace); defDir != "" {
+			ctx.hasDefaultCWD = true
+			ctx.defaultCWD = defDir
 			ctx.cwd = defDir
 		}
 	} else if state.FocusedPane != nil {
@@ -147,6 +187,7 @@ func (w *EbitengineWindow) chatContextFor(c *WorkspaceClient) chatContext {
 	var focusedPane uuid.UUID
 	if state.FocusedPane != nil {
 		focusedPane = *state.FocusedPane
+		ctx.focusedPane = focusedPane
 	}
 	if ctx.cwd == "" && focusedPane != uuid.Nil {
 		ctx.cwd = w.resolvePaneCWD(c, focusedPane)
@@ -212,22 +253,252 @@ func findPaneCWDInPaneTree(node *paneTree, paneID uuid.UUID) string {
 	return findPaneCWDInPaneTree(node.Second, paneID)
 }
 
-func (w *EbitengineWindow) chatSessionLocked(key uuid.UUID, provider, cwd string, create bool) *protocolSession {
-	if key == uuid.Nil {
+func (w *EbitengineWindow) activeChatSessionLocked(wsID uuid.UUID) *protocolSession {
+	if wsID == uuid.Nil || w.chatSessions == nil {
+		return nil
+	}
+	if w.workspaceActiveAgent != nil {
+		if agentID := w.workspaceActiveAgent[wsID]; agentID != uuid.Nil {
+			if sess := w.chatSessions[agentID]; sess != nil {
+				return sess
+			}
+		}
+	}
+	return nil
+}
+
+func (w *EbitengineWindow) createChatSessionLocked(wsID uuid.UUID, provider, cwd string) *protocolSession {
+	if wsID == uuid.Nil {
 		return nil
 	}
 	if w.chatSessions == nil {
-		if !create {
-			return nil
-		}
 		w.chatSessions = make(map[uuid.UUID]*protocolSession)
 	}
-	sess := w.chatSessions[key]
-	if sess == nil && create {
-		sess = newProtocolSession(provider, cwd, func() {
-			w.invalidateOutput()
-		})
-		w.chatSessions[key] = sess
+	if w.workspaceActiveAgent == nil {
+		w.workspaceActiveAgent = make(map[uuid.UUID]uuid.UUID)
+	}
+	sess := newProtocolSession(provider, cwd, func() {
+		w.invalidateOutput()
+	})
+	sess.workspaceID = wsID
+	sess.onExit = func(exitCode int, userRequested bool) {
+		w.closeManagedAgent(sess.id)
+	}
+	w.chatSessions[sess.id] = sess
+	w.chatSessionOrder = append(w.chatSessionOrder, sess.id)
+	w.workspaceActiveAgent[wsID] = sess.id
+	return sess
+}
+
+func (w *EbitengineWindow) closeManagedAgent(agentID uuid.UUID) {
+	if agentID == uuid.Nil {
+		return
+	}
+	w.chatMu.Lock()
+	sess := w.chatSessions[agentID]
+	if sess == nil {
+		w.chatMu.Unlock()
+		return
+	}
+	wsID := sess.workspaceID
+	delete(w.chatSessions, agentID)
+	filtered := w.chatSessionOrder[:0]
+	for _, id := range w.chatSessionOrder {
+		if id != agentID {
+			filtered = append(filtered, id)
+		}
+	}
+	w.chatSessionOrder = filtered
+	if w.workspaceActiveAgentTab != nil && w.workspaceActiveAgentTab[wsID] == agentID {
+		delete(w.workspaceActiveAgentTab, wsID)
+	}
+	if w.workspaceActiveAgent != nil && w.workspaceActiveAgent[wsID] == agentID {
+		var fallback uuid.UUID
+		for i := len(w.chatSessionOrder) - 1; i >= 0; i-- {
+			id := w.chatSessionOrder[i]
+			if rem := w.chatSessions[id]; rem != nil && rem.workspaceID == wsID {
+				fallback = id
+				break
+			}
+		}
+		if fallback != uuid.Nil {
+			w.workspaceActiveAgent[wsID] = fallback
+		} else {
+			delete(w.workspaceActiveAgent, wsID)
+			w.chatFocused = false
+		}
+	}
+	w.chatMu.Unlock()
+
+	sess.setTabVisible(false)
+	sess.close()
+	w.chatMenu = nil
+	w.invalidateOutput()
+}
+
+func (w *EbitengineWindow) findResumedSessionLocked(wsID uuid.UUID, provider, sessionID string) *protocolSession {
+	if wsID == uuid.Nil || sessionID == "" {
+		return nil
+	}
+	for _, id := range w.chatSessionOrder {
+		sess := w.chatSessions[id]
+		if sess == nil || sess.workspaceID != wsID || sess.provider != provider {
+			continue
+		}
+		sess.mu.Lock()
+		match := sess.sessionID == sessionID
+		sess.mu.Unlock()
+		if match {
+			if w.workspaceActiveAgent == nil {
+				w.workspaceActiveAgent = make(map[uuid.UUID]uuid.UUID)
+			}
+			w.workspaceActiveAgent[wsID] = sess.id
+			return sess
+		}
+	}
+	return nil
+}
+
+func (w *EbitengineWindow) activateManagedAgent(agentID uuid.UUID) *protocolSession {
+	w.chatMu.Lock()
+	sess := w.chatSessions[agentID]
+	if sess != nil && sess.workspaceID != uuid.Nil {
+		if w.workspaceActiveAgent == nil {
+			w.workspaceActiveAgent = make(map[uuid.UUID]uuid.UUID)
+		}
+		w.workspaceActiveAgent[sess.workspaceID] = sess.id
+		w.chatProvider = sess.provider
+	}
+	w.chatMu.Unlock()
+	w.chatMenu = nil
+	w.chatScroll = 1 << 29
+	return sess
+}
+
+func (w *EbitengineWindow) toggleAgentTerminalTab(c *WorkspaceClient) {
+	if c == nil {
+		return
+	}
+	ctx := w.chatContextFor(c)
+	if ctx.sessionKey == uuid.Nil {
+		return
+	}
+	w.chatMu.Lock()
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
+	if sess == nil || !sess.isActive() {
+		w.chatMu.Unlock()
+		return
+	}
+	if w.workspaceActiveAgentTab == nil {
+		w.workspaceActiveAgentTab = make(map[uuid.UUID]uuid.UUID)
+	}
+	wasVisible := sess.isTabVisible()
+	if wasVisible {
+		if w.workspaceActiveAgentTab[ctx.sessionKey] == sess.id {
+			delete(w.workspaceActiveAgentTab, ctx.sessionKey)
+		}
+		w.chatMu.Unlock()
+		sess.setTabVisible(false)
+		w.chatMenu = nil
+		w.invalidateOutput()
+		return
+	}
+	w.workspaceActiveAgentTab[ctx.sessionKey] = sess.id
+	w.chatMu.Unlock()
+
+	sess.ensureTermClient(c.currentConfig())
+	sess.setTabVisible(true)
+	go sess.ensureTUIRunning()
+	w.chatFocused = false
+	w.chatMenu = nil
+	w.invalidateOutput()
+}
+
+func (w *EbitengineWindow) hideAgentTab(wsID, agentID uuid.UUID) {
+	w.chatMu.Lock()
+	sess := w.chatSessions[agentID]
+	if w.workspaceActiveAgentTab != nil && w.workspaceActiveAgentTab[wsID] == agentID {
+		delete(w.workspaceActiveAgentTab, wsID)
+	}
+	w.chatMu.Unlock()
+	if sess != nil {
+		sess.setTabVisible(false)
+	}
+	w.invalidateOutput()
+}
+
+func (w *EbitengineWindow) activateAgentTab(wsID, agentID uuid.UUID) {
+	w.chatMu.Lock()
+	sess := w.chatSessions[agentID]
+	if sess != nil && sess.isTabVisible() {
+		if w.workspaceActiveAgentTab == nil {
+			w.workspaceActiveAgentTab = make(map[uuid.UUID]uuid.UUID)
+		}
+		w.workspaceActiveAgentTab[wsID] = agentID
+		if w.workspaceActiveAgent == nil {
+			w.workspaceActiveAgent = make(map[uuid.UUID]uuid.UUID)
+		}
+		w.workspaceActiveAgent[wsID] = agentID
+		w.chatProvider = sess.provider
+	}
+	w.chatMu.Unlock()
+	w.chatFocused = false
+	w.chatMenu = nil
+	w.invalidateOutput()
+}
+
+func (w *EbitengineWindow) clearActiveAgentTab(wsID uuid.UUID) {
+	if wsID == uuid.Nil {
+		return
+	}
+	w.chatMu.Lock()
+	if w.workspaceActiveAgentTab != nil {
+		delete(w.workspaceActiveAgentTab, wsID)
+	}
+	w.chatMu.Unlock()
+}
+
+func (w *EbitengineWindow) visibleAgentTabs(wsID uuid.UUID) []*protocolSession {
+	if wsID == uuid.Nil {
+		return nil
+	}
+	w.chatMu.Lock()
+	defer w.chatMu.Unlock()
+	var out []*protocolSession
+	for _, id := range w.chatSessionOrder {
+		sess := w.chatSessions[id]
+		if sess != nil && sess.workspaceID == wsID && sess.isTabVisible() {
+			out = append(out, sess)
+		}
+	}
+	return out
+}
+
+func (w *EbitengineWindow) activeAgentTabSession(c *WorkspaceClient) *protocolSession {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	var wsID uuid.UUID
+	if c.state.ActiveWorkspace != nil {
+		wsID = *c.state.ActiveWorkspace
+	}
+	c.mu.RUnlock()
+	if wsID == uuid.Nil {
+		return nil
+	}
+	w.chatMu.Lock()
+	defer w.chatMu.Unlock()
+	if w.workspaceActiveAgentTab == nil {
+		return nil
+	}
+	agentID := w.workspaceActiveAgentTab[wsID]
+	if agentID == uuid.Nil {
+		return nil
+	}
+	sess := w.chatSessions[agentID]
+	if sess == nil || !sess.isTabVisible() {
+		return nil
 	}
 	return sess
 }
@@ -239,17 +510,24 @@ func (w *EbitengineWindow) selectChatProvider(c *WorkspaceClient, provider strin
 	ctx := w.chatContextFor(c)
 	w.chatMu.Lock()
 	w.chatProvider = provider
-	var old *protocolSession
-	if ctx.sessionKey != uuid.Nil && w.chatSessions != nil {
-		if sess := w.chatSessions[ctx.sessionKey]; sess != nil && sess.provider != provider {
-			old = sess
-			delete(w.chatSessions, ctx.sessionKey)
+	if ctx.sessionKey != uuid.Nil {
+		if w.workspaceActiveAgent == nil {
+			w.workspaceActiveAgent = make(map[uuid.UUID]uuid.UUID)
 		}
+		// Keep all existing managed Agent sessions persisted in the left sidebar;
+		// switch the right panel to the latest session of the chosen provider in this
+		// workspace if one exists, otherwise show the start screen for that provider.
+		var matched uuid.UUID
+		for i := len(w.chatSessionOrder) - 1; i >= 0; i-- {
+			id := w.chatSessionOrder[i]
+			if sess := w.chatSessions[id]; sess != nil && sess.workspaceID == ctx.sessionKey && sess.provider == provider {
+				matched = id
+				break
+			}
+		}
+		w.workspaceActiveAgent[ctx.sessionKey] = matched
 	}
 	w.chatMu.Unlock()
-	if old != nil {
-		go old.close()
-	}
 	w.chatMenu = nil
 	w.chatScroll = 0
 }
@@ -260,15 +538,15 @@ func (w *EbitengineWindow) startNewChatSession(c *WorkspaceClient) {
 	}
 	w.chatMenu = nil
 	ctx := w.chatContextFor(c)
-	if ctx.sessionKey == uuid.Nil {
+	if ctx.sessionKey == uuid.Nil || !ctx.hasDefaultCWD {
 		return
 	}
 	provider := w.currentChatProvider()
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, true)
+	sess := w.createChatSessionLocked(ctx.sessionKey, provider, ctx.defaultCWD)
 	w.chatMu.Unlock()
 	if sess != nil {
-		sess.setCWD(ctx.cwd)
+		sess.setCWD(ctx.defaultCWD)
 		sess.startNewSession()
 		w.chatFocused = true
 	}
@@ -285,10 +563,14 @@ func (w *EbitengineWindow) handleChatOption(c *WorkspaceClient, optKey string, a
 		return
 	}
 	ctx := w.chatContextFor(c)
+	if optKey == "resume" && !ctx.hasDefaultCWD {
+		w.chatMenu = nil
+		return
+	}
 	provider := w.currentChatProvider()
 
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, false)
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
 	w.chatMu.Unlock()
 
 	snap := protocolSnapshot{opts: defaultOptionsForProvider(provider)}
@@ -300,9 +582,6 @@ func (w *EbitengineWindow) handleChatOption(c *WorkspaceClient, optKey string, a
 	// Single-click action without a dropdown: Pi's live compact RPC.
 	if optKey == "compact" {
 		w.chatMenu = nil
-		w.chatMu.Lock()
-		sess = w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, true)
-		w.chatMu.Unlock()
 		if sess != nil {
 			sess.setOptionValue("compact", "")
 		}
@@ -438,18 +717,32 @@ func (w *EbitengineWindow) handleChatMenuItemClick(c *WorkspaceClient, idxStr st
 	if ctx.sessionKey == uuid.Nil {
 		return
 	}
-	provider := w.currentChatProvider()
-	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, true)
-	w.chatMu.Unlock()
-	if sess == nil {
+	if menu.kind == "resume" && item.session != nil {
+		if !ctx.hasDefaultCWD {
+			return
+		}
+		provider := w.currentChatProvider()
+		w.chatMu.Lock()
+		sess := w.findResumedSessionLocked(ctx.sessionKey, provider, item.session.id)
+		alreadyActive := sess != nil
+		if sess == nil {
+			sess = w.createChatSessionLocked(ctx.sessionKey, provider, ctx.defaultCWD)
+		}
+		w.chatMu.Unlock()
+		if sess != nil {
+			if !alreadyActive {
+				sess.setCWD(ctx.defaultCWD)
+				go sess.resumeSession(*item.session)
+			}
+			w.chatFocused = true
+			w.chatScroll = 1 << 29
+		}
 		return
 	}
-	if menu.kind == "resume" && item.session != nil {
-		sess.setCWD(ctx.cwd)
-		go sess.resumeSession(*item.session)
-		w.chatFocused = true
-		w.chatScroll = 1 << 29
+	w.chatMu.Lock()
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
+	w.chatMu.Unlock()
+	if sess == nil {
 		return
 	}
 	sess.setOptionValue(menu.kind, item.value)
@@ -464,7 +757,7 @@ func (w *EbitengineWindow) handleChatTUIAction(c *WorkspaceClient, keySeq string
 		return
 	}
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
 	w.chatMu.Unlock()
 	if sess != nil {
 		sess.respondToWaitingPrompt(keySeq)
@@ -484,7 +777,7 @@ func (w *EbitengineWindow) toggleChatTool(c *WorkspaceClient, idxStr string) {
 		return
 	}
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
 	w.chatMu.Unlock()
 	if sess != nil {
 		sess.toggleToolExpanded(idx)
@@ -503,15 +796,26 @@ func (w *EbitengineWindow) sendChatMessage(c *WorkspaceClient) {
 	if ctx.sessionKey == uuid.Nil {
 		return
 	}
-	provider := w.currentChatProvider()
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, provider, ctx.cwd, false)
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
 	w.chatMu.Unlock()
 	if sess == nil || !sess.isActive() {
 		return
 	}
 	w.chatEditor.SetText("")
 	w.chatMenu = nil
+
+	if isAgentExitCommand(textVal) {
+		sess.mu.Lock()
+		hasPTY := sess.ptySess != nil
+		sess.mu.Unlock()
+		if hasPTY {
+			go sess.requestExit()
+		} else {
+			w.closeManagedAgent(sess.id)
+		}
+		return
+	}
 
 	sess.sendPrompt(textVal)
 	w.chatScroll = 1 << 29
@@ -526,7 +830,7 @@ func (w *EbitengineWindow) stopChatTurn(c *WorkspaceClient) {
 		return
 	}
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, "", "", false)
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
 	w.chatMu.Unlock()
 	if sess != nil {
 		go sess.stopTurn()
@@ -543,6 +847,9 @@ func (w *EbitengineWindow) closeAllChatSessions() {
 	w.chatMu.Lock()
 	sessions := w.chatSessions
 	w.chatSessions = nil
+	w.chatSessionOrder = nil
+	w.workspaceActiveAgent = nil
+	w.workspaceActiveAgentTab = nil
 	w.chatMu.Unlock()
 	for _, s := range sessions {
 		if s != nil {
@@ -785,13 +1092,15 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 	activeProvider := w.currentChatProvider()
 
 	w.chatMu.Lock()
-	sess := w.chatSessionLocked(ctx.sessionKey, activeProvider, ctx.cwd, false)
+	sess := w.activeChatSessionLocked(ctx.sessionKey)
 	w.chatMu.Unlock()
 
 	snap := protocolSnapshot{opts: defaultOptionsForProvider(activeProvider)}
+	tabShown := false
 	if sess != nil {
 		activeProvider = sess.provider
 		snap = sess.snapshot()
+		tabShown = sess.isTabVisible()
 		if snap.autoScroll {
 			w.chatScroll = 1 << 29
 		}
@@ -816,35 +1125,44 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 	resumeLabel := c.tr("Resume") + " ▾"
 	resumeW := w.measureUIText(cfg.UI.UIFontFamily, 10, false, resumeLabel) + w.dp(14)
 	resumeBtn := image.Rect(subBar.Max.X-w.dp(10)-resumeW, subBtnY, subBar.Max.X-w.dp(10), subBtnY+subBtnH)
-	if w.mouse.In(resumeBtn) || (w.chatMenu != nil && w.chatMenu.kind == "resume") {
-		w.round(dst, resumeBtn, w.dp(5), surfaceBg)
+	resumeClr := subtle
+	if ctx.hasDefaultCWD {
+		resumeClr = muted
+		if w.mouse.In(resumeBtn) || (w.chatMenu != nil && w.chatMenu.kind == "resume") {
+			w.round(dst, resumeBtn, w.dp(5), surfaceBg)
+		}
+		w.hit(c, resumeBtn, hitChatOption, uuid.Nil, "resume")
 	}
-	w.centeredLabel(dst, c, resumeBtn, resumeLabel, 10, muted, false)
-	w.hit(c, resumeBtn, hitChatOption, uuid.Nil, "resume")
+	w.centeredLabel(dst, c, resumeBtn, resumeLabel, 10, resumeClr, false)
 
 	newLabel := c.tr("+ New")
 	newW := w.measureUIText(cfg.UI.UIFontFamily, 10, false, newLabel) + w.dp(12)
 	newBtn := image.Rect(resumeBtn.Min.X-w.dp(4)-newW, subBtnY, resumeBtn.Min.X-w.dp(4), subBtnY+subBtnH)
-	if w.mouse.In(newBtn) {
-		w.round(dst, newBtn, w.dp(5), surfaceBg)
+	newClr := subtle
+	if ctx.hasDefaultCWD {
+		newClr = muted
+		if w.mouse.In(newBtn) {
+			w.round(dst, newBtn, w.dp(5), surfaceBg)
+		}
+		w.hit(c, newBtn, hitChatNewSession, uuid.Nil, "new-session")
 	}
-	w.centeredLabel(dst, c, newBtn, newLabel, 10, muted, false)
-	w.hit(c, newBtn, hitChatNewSession, uuid.Nil, "new-session")
+	w.centeredLabel(dst, c, newBtn, newLabel, 10, newClr, false)
 
-	// Live PTY TUI debug toggle button (>_).
+	// Workspace interactive Agent PTY tab toggle button (>_).
 	debugW := w.dp(24)
 	debugBtn := image.Rect(newBtn.Min.X-w.dp(4)-debugW, subBtnY, newBtn.Min.X-w.dp(4), subBtnY+subBtnH)
-	if w.chatDebugTUI {
-		w.round(dst, debugBtn, w.dp(5), mixColor(panelBg, accent, .20))
-	} else if w.mouse.In(debugBtn) {
-		w.round(dst, debugBtn, w.dp(5), surfaceBg)
+	debugClr := subtle
+	if sess != nil && snap.active {
+		debugClr = muted
+		if tabShown {
+			w.round(dst, debugBtn, w.dp(5), mixColor(panelBg, accent, .20))
+			debugClr = accent
+		} else if w.mouse.In(debugBtn) {
+			w.round(dst, debugBtn, w.dp(5), surfaceBg)
+		}
+		w.hit(c, debugBtn, hitChatDebugTUI, uuid.Nil, "agent-pty-tab")
 	}
-	debugClr := muted
-	if w.chatDebugTUI {
-		debugClr = accent
-	}
-	w.centeredLabel(dst, c, debugBtn, ">_", 9.5, debugClr, w.chatDebugTUI)
-	w.hit(c, debugBtn, hitChatDebugTUI, uuid.Nil, "debug-tui")
+	w.centeredLabel(dst, c, debugBtn, ">_", 9.5, debugClr, tabShown)
 
 	// Composer area pinned at the bottom.
 	pad := w.dp(12)
@@ -904,79 +1222,46 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 		if dst != nil {
 			listImg = dst.SubImage(listRect.Intersect(dst.Bounds())).(*ebiten.Image)
 		}
-		if w.chatDebugTUI {
-			// Live interactive PTY TUI debug view connected directly to the running managed TUI.
-			termBg := configColor(cfg.Theme.TerminalBackground, 0x121214)
-			nativeRect(listImg, listRect, termBg)
-			var lines []string
-			var debugHeader string
-			if sess != nil {
-				lines, debugHeader = sess.tuiDebugLines()
-			}
-			var monoFace text.Face
-			lineH := w.dp(13)
-			if w.fonts != nil {
-				fam := cfg.Terminal.FontFamily
-				if fam == "" {
-					fam = cfg.UI.UIFontFamily
-				}
-				monoFace = w.fonts.face(fam, float64(w.dp(9.5)), true, false, false)
-				lineH = max(w.dp(12), int(monoFace.Metrics().HAscent+monoFace.Metrics().HDescent)+w.dp(2))
-			}
-			ly := listRect.Min.Y + w.dp(4)
-			if debugHeader != "" {
-				hdrBar := image.Rect(listRect.Min.X+w.dp(6), ly, listRect.Max.X-w.dp(6), ly+w.dp(16))
-				w.sidebarLabel(listImg, c, hdrBar, debugHeader, 9.5, muted, false, "left")
-				ly = hdrBar.Max.Y + w.dp(4)
-				nativeRect(listImg, image.Rect(listRect.Min.X, ly-w.dp(2), listRect.Max.X, ly-w.dp(1)), borderClr)
-			}
-			if len(lines) == 0 {
-				msg := "TUI PTY is idle (click + New or Resume)"
-				if sess != nil && sess.isActive() {
-					msg = "Starting TUI PTY…"
-				}
-				w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, ly, listRect.Max.X-pad, listRect.Max.Y), msg, 10.5, subtle, false)
-			} else if monoFace != nil && listImg != nil {
-				termFg := configColor(cfg.Theme.TerminalForeground, 0xe4e4e7)
-				for _, ln := range lines {
-					if ly > listRect.Max.Y {
-						break
-					}
-					if ln != "" {
-						op := &text.DrawOptions{}
-						op.GeoM.Translate(float64(listRect.Min.X+w.dp(8)), float64(ly))
-						op.ColorScale.ScaleWithColor(termFg)
-						text.Draw(listImg, ln, monoFace, op)
-					}
-					ly += lineH
-				}
-			}
-			w.hit(c, listRect, hitChatField, uuid.Nil, "chat-debug-pty")
-		} else if len(snap.messages) == 0 && !snap.running {
+		if len(snap.messages) == 0 && !snap.running {
 			provName := chatProviderDisplayName(activeProvider)
-			dirLabel := ctx.cwdName
-			if dirLabel == "" {
-				dirLabel = "~"
-			}
 			midY := listRect.Min.Y + listRect.Dy()/2
-			w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(42), listRect.Max.X-pad, midY-w.dp(22)), c.trf("Start a %s session", provName), 12.5, fg, true)
-			w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(18), listRect.Max.X-pad, midY), c.trf("Runs natively via %s protocol in %s", provName, dirLabel), 10, subtle, false)
-			if !snap.active {
-				btnW := w.dp(92)
-				btnH := w.dp(26)
-				gap := w.dp(8)
-				totalW := btnW*2 + gap
-				bx0 := listRect.Min.X + (listRect.Dx()-totalW)/2
-				by0 := midY + w.dp(10)
-				newAction := image.Rect(bx0, by0, bx0+btnW, by0+btnH)
-				resAction := image.Rect(newAction.Max.X+gap, by0, newAction.Max.X+gap+btnW, by0+btnH)
-				w.round(listImg, newAction, w.dp(6), accent)
-				w.centeredLabel(listImg, c, newAction, c.tr("New session"), 10.5, panelBg, true)
-				w.hit(c, newAction, hitChatNewSession, uuid.Nil, "new-session-cta")
-				w.round(listImg, resAction, w.dp(6), borderClr)
-				w.round(listImg, resAction.Inset(1), w.dp(5), surfaceBg)
-				w.centeredLabel(listImg, c, resAction, c.tr("Resume")+" ▾", 10.5, fg, false)
-				w.hit(c, resAction, hitChatOption, uuid.Nil, "resume")
+			if !ctx.hasDefaultCWD && !snap.active {
+				w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(42), listRect.Max.X-pad, midY-w.dp(22)), c.tr("Set workspace folder first"), 12.5, fg, true)
+				w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(18), listRect.Max.X-pad, midY), c.tr("Right-click a terminal pane → Set as workspace folder"), 10, subtle, false)
+				if ctx.focusedPane != uuid.Nil {
+					btnW := w.dp(136)
+					btnH := w.dp(26)
+					bx0 := listRect.Min.X + (listRect.Dx()-btnW)/2
+					by0 := midY + w.dp(10)
+					setAction := image.Rect(bx0, by0, bx0+btnW, by0+btnH)
+					w.round(listImg, setAction, w.dp(6), accent)
+					w.centeredLabel(listImg, c, setAction, c.tr("Use current folder"), 10.5, panelBg, true)
+					w.hit(c, setAction, hitChatSetDefaultCWD, ctx.focusedPane, ctx.sessionKey.String())
+				}
+			} else {
+				dirLabel := ctx.cwdName
+				if dirLabel == "" {
+					dirLabel = "~"
+				}
+				w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(42), listRect.Max.X-pad, midY-w.dp(22)), c.trf("Start a %s session", provName), 12.5, fg, true)
+				w.centeredLabel(listImg, c, image.Rect(listRect.Min.X+pad, midY-w.dp(18), listRect.Max.X-pad, midY), c.trf("Runs natively via %s protocol in %s", provName, dirLabel), 10, subtle, false)
+				if !snap.active && ctx.hasDefaultCWD {
+					btnW := w.dp(92)
+					btnH := w.dp(26)
+					gap := w.dp(8)
+					totalW := btnW*2 + gap
+					bx0 := listRect.Min.X + (listRect.Dx()-totalW)/2
+					by0 := midY + w.dp(10)
+					newAction := image.Rect(bx0, by0, bx0+btnW, by0+btnH)
+					resAction := image.Rect(newAction.Max.X+gap, by0, newAction.Max.X+gap+btnW, by0+btnH)
+					w.round(listImg, newAction, w.dp(6), accent)
+					w.centeredLabel(listImg, c, newAction, c.tr("New session"), 10.5, panelBg, true)
+					w.hit(c, newAction, hitChatNewSession, uuid.Nil, "new-session-cta")
+					w.round(listImg, resAction, w.dp(6), borderClr)
+					w.round(listImg, resAction.Inset(1), w.dp(5), surfaceBg)
+					w.centeredLabel(listImg, c, resAction, c.tr("Resume")+" ▾", 10.5, fg, false)
+					w.hit(c, resAction, hitChatOption, uuid.Nil, "resume")
+				}
 			}
 			w.chatContentHeight = 0
 			w.chatScroll = 0
@@ -1262,7 +1547,11 @@ func (w *EbitengineWindow) drawChatPanel(c *WorkspaceClient, dst *ebiten.Image, 
 		inputLineH = max(w.dp(15), int(inputFace.Metrics().HAscent+inputFace.Metrics().HDescent)+w.dp(3))
 	}
 	if !composerEnabled {
-		w.label(dst, c, inputArea, c.tr("Click + New or Resume to start…"), 11, subtle, false)
+		msg := c.tr("Click + New or Resume to start…")
+		if !ctx.hasDefaultCWD {
+			msg = c.tr("Set workspace folder to start…")
+		}
+		w.label(dst, c, inputArea, msg, 11, subtle, false)
 	} else if displayText == "" {
 		placeholder := c.trf("Message %s…", chatProviderDisplayName(activeProvider))
 		w.label(dst, c, inputArea, placeholder, 11.5, subtle, false)
