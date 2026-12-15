@@ -17,7 +17,9 @@ parser.add_argument("--app", type=Path, default=root / "dist/Water Dev.app")
 args = parser.parse_args()
 app = args.app.resolve()
 water = str(app / "Contents/MacOS/water-dev")
-server = str(app / "Contents/MacOS/water-srv-dev")
+server_bin = app / "Contents/MacOS/water-srv-dev"
+server = str(server_bin)
+server_cmd = [server] if server_bin.exists() else [water, "--internal-server"]
 directory = Path(tempfile.mkdtemp(prefix="water-detached-startup.", dir="/tmp"))
 socket = str(directory / "control.sock")
 config = directory / "config.json"
@@ -60,7 +62,7 @@ try:
     env = os.environ.copy()
     env["WATER_GO_DAEMON_CHILD"] = "1"
     started = time.monotonic()
-    subprocess.run([server, "--config", str(config), "--control-socket", socket,
+    subprocess.run([*server_cmd, "--config", str(config), "--control-socket", socket,
                     "--daemonize"], env=env, capture_output=True, check=True, timeout=3)
     info = wait(lambda: json.loads(ctl("server", "info")), "standalone daemon ready")
     print(f"PASS daemon launcher returned in {time.monotonic()-started:.3f}s; "

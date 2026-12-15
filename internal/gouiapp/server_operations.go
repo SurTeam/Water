@@ -69,7 +69,7 @@ func (o *serverOperations) operate(entry goui.ConnectionEntry, session *goclient
 			if err != nil {
 				return fail(err)
 			}
-			if _, err := resolveSiblingServer(executable, o.variant); err != nil {
+			if err := preflightLocalServerRestart(executable, o.variant); err != nil {
 				return fail(fmt.Errorf("replacement preflight; server left running: %w", err))
 			}
 		}

@@ -70,3 +70,23 @@ func TestResolveServerCommandPrefersMergedMainBinary(t *testing.T) {
 		t.Fatalf("unexpected server command: path=%q prefix=%v", gotPath, gotPrefix)
 	}
 }
+
+func TestLocalRestartPreflightAcceptsMergedMainBinary(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	descriptor := goprotocol.Descriptor{BuildVariant: "release", ServerRevision: gobuild.ServerRevision, ProtocolVersion: goprotocol.ProtocolVersion, APISignature: goprotocol.APISignature, Capabilities: goprotocol.ServerCapabilities()}
+	raw, _ := json.Marshal(descriptor)
+	merged := filepath.Join(dir, "water")
+	script := "#!/bin/sh\nif [ \"$1\" = \"--internal-server\" ] && [ \"$2\" = \"--server-info\" ]; then printf '%s\\n' '" + string(raw) + "'; exit 0; fi\nexit 2\n"
+	if err := os.WriteFile(merged, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightLocalServerRestart(merged, "release"); err != nil {
+		t.Fatalf("local restart preflight rejected merged binary without sibling water-server: %v", err)
+	}
+	if err := preflightLocalServerRestart(merged, "dev"); err == nil {
+		t.Fatal("local restart preflight accepted release merged binary for dev variant")
+	} else if !strings.Contains(err.Error(), merged+" --internal-server") {
+		t.Fatalf("preflight diagnostic missing merged binary failure: %v", err)
+	}
+}

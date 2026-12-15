@@ -381,13 +381,19 @@ func matchesServerDescriptor(candidate string, prefixArgs []string, variant stri
 	return nil
 }
 
+func preflightLocalServerRestart(executable, variant string) error {
+	_, _, err := resolveServerCommand(executable, variant)
+	return err
+}
+
 func resolveServerCommand(executable, variant string) (string, []string, error) {
-	if matchesServerDescriptor(executable, []string{goservercmd.ServerFlag}, variant) == nil {
+	selfErr := matchesServerDescriptor(executable, []string{goservercmd.ServerFlag}, variant)
+	if selfErr == nil {
 		return executable, []string{goservercmd.ServerFlag}, nil
 	}
 	sibling, err := resolveSiblingServer(executable, variant)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("%s %s: %v; %w", executable, goservercmd.ServerFlag, selfErr, err)
 	}
 	return sibling, nil, nil
 }
