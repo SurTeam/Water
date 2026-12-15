@@ -85,22 +85,82 @@ func (w *EbitengineWindow) cycleWorkspaceAcrossHosts(delta int) bool {
 		view      *WorkspaceClient
 		workspace uuid.UUID
 	}
-	var targets []target
-	current := -1
-	active := w.multi.ActiveConnectionID()
-	for _, host := range w.hosts() {
-		for _, ws := range host.state.Workspaces {
-			if host.entry.ID == active && host.state.ActiveWorkspace != nil && *host.state.ActiveWorkspace == ws.ID {
-				current = len(targets)
+	hosts := w.hosts()
+	visibleHosts := hosts
+	if w.sidebarHostFilter != uuid.Nil {
+		var filtered []nativeHost
+		for _, h := range hosts {
+			if h.entry.ID == w.sidebarHostFilter {
+				filtered = append(filtered, h)
+				break
 			}
-			targets = append(targets, target{host.entry.ID, host.view, ws.ID})
 		}
+		if len(filtered) > 0 {
+			visibleHosts = filtered
+		}
+	}
+	buildTargets := func(hs []nativeHost, applyOrder bool) []target {
+		var list []target
+		for _, host := range hs {
+			for _, ws := range host.state.Workspaces {
+				list = append(list, target{host.entry.ID, host.view, ws.ID})
+			}
+		}
+		if applyOrder && len(w.sidebarWorkspaceOrder) > 0 && len(list) > 1 {
+			byKey := make(map[sidebarWorkspaceKey]target, len(list))
+			for _, t := range list {
+				byKey[sidebarWorkspaceKey{connID: t.host, wsID: t.workspace}] = t
+			}
+			ordered := make([]target, 0, len(list))
+			used := make(map[sidebarWorkspaceKey]bool, len(list))
+			for _, key := range w.sidebarWorkspaceOrder {
+				if t, ok := byKey[key]; ok && !used[key] {
+					ordered = append(ordered, t)
+					used[key] = true
+				}
+			}
+			for _, t := range list {
+				key := sidebarWorkspaceKey{connID: t.host, wsID: t.workspace}
+				if !used[key] {
+					ordered = append(ordered, t)
+				}
+			}
+			return ordered
+		}
+		return list
+	}
+	inAllMode := w.sidebarHostFilter == uuid.Nil
+	targets := buildTargets(visibleHosts, inAllMode)
+	active := w.multi.ActiveConnectionID()
+	findCurrent := func(list []target) int {
+		for i, t := range list {
+			if t.host != active || t.view == nil {
+				continue
+			}
+			t.view.mu.RLock()
+			activeWS := t.view.state.ActiveWorkspace
+			t.view.mu.RUnlock()
+			if activeWS != nil && *activeWS == t.workspace {
+				return i
+			}
+		}
+		return -1
+	}
+	current := findCurrent(targets)
+	if current < 0 && !inAllMode {
+		targets = buildTargets(hosts, true)
+		current = findCurrent(targets)
 	}
 	if current < 0 || len(targets) == 0 {
 		return false
 	}
 	next := targets[(current+delta+len(targets))%len(targets)]
 	w.multi.ActivateConnection(next.host)
-	_ = next.view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": next.workspace})
+	if next.view != nil && next.view.session != nil {
+		_ = next.view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": next.workspace})
+	}
+	w.sidebarRevealWorkspace = sidebarWorkspaceKey{connID: next.host, wsID: next.workspace}
+	w.sidebarRevealPending = true
+	w.invalidateOutput()
 	return true
 }

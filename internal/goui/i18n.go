@@ -163,7 +163,7 @@ var chineseText = map[string]string{
 	"Switch Tab: use a modifier followed by #, such as cmd-#":             "切换标签页：请使用修饰键加 #，例如 cmd-#",
 	"Shortcut conflict: %s and %s":                                        "快捷键冲突：%s 与 %s",
 	"Appearance and shortcuts apply now. Other settings require restart.": "外观与快捷键立即生效，其他设置需重启。",
-	"All": "全部", "Needs you": "需要关注", "Needs input": "等待输入", "Working": "进行中", "Other agents": "其他 Agent",
+	"All": "全部", "Needs you": "需要关注", "Needs input": "等待输入", "Working": "进行中", "Other agents": "其他 Agent", "No active agents": "暂无运行中的 Agent",
 	"%d more": "展开其余 %d 项", "Show less": "收起",
 	"%d tabs": "%d 个标签", "1 tab": "1 个标签", "0 tabs": "0 个标签",
 	"Chat": "对话", "Clear": "清空", "Sync": "同步输出", "Send": "发送",

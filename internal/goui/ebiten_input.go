@@ -100,6 +100,8 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 			}
 		case hitSidebarResize:
 			w.drag = &nativeDrag{kind: hitSidebarResize, hit: h, start: p, sidebarWidth: w.view(c).sidebarWidth}
+		case hitSidebarSectionResize:
+			w.drag = &nativeDrag{kind: hitSidebarSectionResize, hit: h, start: p, sidebarAgentsRatio: w.effectiveSidebarAgentsRatio()}
 		case hitChatResize:
 			w.drag = &nativeDrag{kind: hitChatResize, hit: h, start: p, chatWidth: w.currentChatWidth()}
 		case hitChatField:
@@ -290,7 +292,14 @@ func (w *EbitengineWindow) pointerMove(c *WorkspaceClient, p image.Point) {
 	case hitSidebarResize:
 		cfg := c.currentConfig()
 		width := d.sidebarWidth + float32(float64(p.X-d.start.X)/w.scale)
-		w.view(c).sidebarWidth = min(cfg.UI.SidebarMaxWidth, max(cfg.UI.SidebarMinWidth, width))
+		clamped := min(cfg.UI.SidebarMaxWidth, max(cfg.UI.SidebarMinWidth, width))
+		w.sidebarWidthOverride = clamped
+		w.view(c).sidebarWidth = clamped
+	case hitSidebarSectionResize:
+		avail := max(1, w.sidebarBodyRect.Dy()-w.sidebarSectionSepGap)
+		agentsH := w.sidebarBodyRect.Max.Y - p.Y - w.sidebarSectionSepGap/2
+		ratio := float64(agentsH) / float64(avail)
+		w.sidebarAgentsRatio = min(maxSidebarAgentsRatio, max(minSidebarAgentsRatio, ratio))
 	case hitChatResize:
 		width := d.chatWidth - float32(float64(p.X-d.start.X)/w.scale)
 		w.chatWidth = min(maxChatPanelWidth, max(minChatPanelWidth, width))
@@ -354,7 +363,7 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 				}
 			}
 			return
-		case hitSidebarResize, hitChatResize:
+		case hitSidebarResize, hitSidebarSectionResize, hitChatResize:
 			return
 		case hitDivider:
 			_ = c.session.DispatchAsync(map[string]any{"type": "pane.resize_split", "tab_id": d.split.tab, "path": d.split.path, "ratio": d.split.ratio})
@@ -414,11 +423,15 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 		step := w.dp(60)
 		switch h.Label {
 		case "hosts":
-			v.sidebarHostsScroll = max(0, v.sidebarHostsScroll-step)
+			w.sidebarHostsScroll = max(0, w.sidebarHostsScroll-step)
+			v.sidebarHostsScroll = w.sidebarHostsScroll
 		case "workspaces":
-			v.sidebarWorkspacesScroll = max(0, v.sidebarWorkspacesScroll-step)
+			w.sidebarWorkspacesScroll = max(0, w.sidebarWorkspacesScroll-step)
+			v.sidebarWorkspacesScroll = w.sidebarWorkspacesScroll
+			v.sidebarScroll = w.sidebarWorkspacesScroll
 		case "agents":
-			v.sidebarAgentsScroll = max(0, v.sidebarAgentsScroll-step)
+			w.sidebarAgentsScroll = max(0, w.sidebarAgentsScroll-step)
+			v.sidebarAgentsScroll = w.sidebarAgentsScroll
 		}
 		c.layoutMu.Unlock()
 	case hitSidebarScrollDown:
@@ -428,13 +441,17 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 		switch h.Label {
 		case "hosts":
 			maxS := max(0, v.sidebarHostsContentHeight-v.sidebarHostsRect.Dy())
-			v.sidebarHostsScroll = min(maxS, v.sidebarHostsScroll+step)
+			w.sidebarHostsScroll = min(maxS, w.sidebarHostsScroll+step)
+			v.sidebarHostsScroll = w.sidebarHostsScroll
 		case "workspaces":
 			maxS := max(0, v.sidebarWorkspacesContentHeight-v.sidebarWorkspacesRect.Dy())
-			v.sidebarWorkspacesScroll = min(maxS, v.sidebarWorkspacesScroll+step)
+			w.sidebarWorkspacesScroll = min(maxS, w.sidebarWorkspacesScroll+step)
+			v.sidebarWorkspacesScroll = w.sidebarWorkspacesScroll
+			v.sidebarScroll = w.sidebarWorkspacesScroll
 		case "agents":
 			maxS := max(0, v.sidebarAgentsContentHeight-v.sidebarAgentsRect.Dy())
-			v.sidebarAgentsScroll = min(maxS, v.sidebarAgentsScroll+step)
+			w.sidebarAgentsScroll = min(maxS, w.sidebarAgentsScroll+step)
+			v.sidebarAgentsScroll = w.sidebarAgentsScroll
 		}
 		c.layoutMu.Unlock()
 	case hitTabScrollLeft:
@@ -534,7 +551,12 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 		c.hyperlinkMu.Unlock()
 	case hitSidebarHostFilter:
 		w.sidebarHostFilter = h.ID
-		w.view(c).sidebarScroll = 0
+		w.sidebarWorkspacesScroll = 0
+		w.sidebarAgentsScroll = 0
+		v := w.view(c)
+		v.sidebarScroll = 0
+		v.sidebarWorkspacesScroll = 0
+		v.sidebarAgentsScroll = 0
 		w.chatFocused = false
 		if h.ID != uuid.Nil {
 			_, _, activate := c.connectionSnapshot()
@@ -543,7 +565,11 @@ func (w *EbitengineWindow) pointerUp(c *WorkspaceClient, p image.Point) {
 			}
 		}
 	case hitSidebarToggleWorkspaces:
-		w.sidebarWorkspacesExpanded = !w.sidebarWorkspacesExpanded
+		w.sidebarWorkspacesCollapsed = !w.sidebarWorkspacesCollapsed
+		w.sidebarWorkspacesExpanded = !w.sidebarWorkspacesCollapsed
+	case hitSidebarToggleAgents:
+		w.sidebarAgentsManualState = true
+		w.sidebarAgentsCollapsed = !w.sidebarAgentsCollapsed
 	case hitSidebarToggleNeedsYou:
 		w.sidebarNeedsYouExpanded = !w.sidebarNeedsYouExpanded
 	case hitSidebarToggle:
@@ -705,6 +731,8 @@ func (w *EbitengineWindow) updateCursor(c *WorkspaceClient) {
 		switch h.Kind {
 		case hitSidebarResize, hitChatResize:
 			shape = ebiten.CursorShapeEWResize
+		case hitSidebarSectionResize:
+			shape = ebiten.CursorShapeNSResize
 		case hitDivider:
 			if w.view(c).splits[h.Label].vertical {
 				shape = ebiten.CursorShapeNSResize
@@ -780,12 +808,15 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 	if !c.sidebarHidden {
 		if p.In(v.sidebarHostsRect) {
 			maxS := max(0, v.sidebarHostsContentHeight-v.sidebarHostsRect.Dy())
-			v.sidebarHostsScroll = min(max(0, v.sidebarHostsScroll+int(dy)), maxS)
+			w.sidebarHostsScroll = min(max(0, w.sidebarHostsScroll+int(dy)), maxS)
+			v.sidebarHostsScroll = w.sidebarHostsScroll
 			return true
 		}
 		if p.In(v.sidebarWorkspacesRect) {
 			maxS := max(0, v.sidebarWorkspacesContentHeight-v.sidebarWorkspacesRect.Dy())
-			v.sidebarWorkspacesScroll = min(max(0, v.sidebarWorkspacesScroll+int(dy)), maxS)
+			w.sidebarWorkspacesScroll = min(max(0, w.sidebarWorkspacesScroll+int(dy)), maxS)
+			v.sidebarWorkspacesScroll = w.sidebarWorkspacesScroll
+			v.sidebarScroll = w.sidebarWorkspacesScroll
 			return true
 		}
 		if p.In(v.sidebarAgentsRect) {
@@ -794,7 +825,8 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 				return true
 			}
 			maxS := max(0, v.sidebarAgentsContentHeight-v.sidebarAgentsRect.Dy())
-			v.sidebarAgentsScroll = min(max(0, v.sidebarAgentsScroll+int(dy)), maxS)
+			w.sidebarAgentsScroll = min(max(0, w.sidebarAgentsScroll+int(dy)), maxS)
+			v.sidebarAgentsScroll = w.sidebarAgentsScroll
 			return true
 		}
 		if c.currentConfig().UI.SidebarAgentMode == "split" && p.In(v.agentShelfRect) {
@@ -802,7 +834,9 @@ func (w *EbitengineWindow) wheel(c *WorkspaceClient, p image.Point, dx, dy float
 			return true
 		}
 		if p.In(v.sidebarRect) {
-			v.sidebarScroll = max(0, v.sidebarScroll+int(dy))
+			w.sidebarWorkspacesScroll = max(0, w.sidebarWorkspacesScroll+int(dy))
+			v.sidebarWorkspacesScroll = w.sidebarWorkspacesScroll
+			v.sidebarScroll = w.sidebarWorkspacesScroll
 			return true
 		}
 	}

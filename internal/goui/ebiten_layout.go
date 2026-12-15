@@ -226,8 +226,12 @@ func (w *EbitengineWindow) layout(c *WorkspaceClient, dst *ebiten.Image) {
 		}
 		if v.lastUI.SidebarWidth != cfg.UI.SidebarWidth {
 			v.sidebarWidth = cfg.UI.SidebarWidth
+			w.sidebarWidthOverride = 0
 		}
 		v.lastUI = cfg.UI
+	}
+	if w.sidebarWidthOverride > 0 {
+		v.sidebarWidth = w.sidebarWidthOverride
 	}
 	sideWidth := w.dp(float64(v.sidebarWidth))
 	if c.sidebarHidden {

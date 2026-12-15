@@ -138,6 +138,8 @@ const (
 	hitDisconnectCancel
 	hitSidebarScrollUp
 	hitSidebarScrollDown
+	hitSidebarToggleAgents
+	hitSidebarSectionResize
 	hitTabScrollLeft
 	hitTabScrollRight
 )
@@ -1023,6 +1025,10 @@ func automationHitKindName(kind automationHitKind) string {
 		return "sidebar_scroll_up"
 	case hitSidebarScrollDown:
 		return "sidebar_scroll_down"
+	case hitSidebarToggleAgents:
+		return "sidebar_toggle_agents"
+	case hitSidebarSectionResize:
+		return "sidebar_section_resize"
 	case hitTabScrollLeft:
 		return "tab_scroll_left"
 	case hitTabScrollRight:

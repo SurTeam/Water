@@ -99,6 +99,7 @@ type textInputFrame struct {
 type nativeDrag struct {
 	editor                          *widget.Editor
 	sidebarWidth                    float32
+	sidebarAgentsRatio              float64
 	chatWidth                       float32
 	kind                            automationHitKind
 	hit                             automationHit
@@ -160,13 +161,26 @@ type EbitengineWindow struct {
 	longRunTabs             map[longRunLocation]int
 	longRunWorkspaces       map[longRunLocation]int
 	menuEvents              chan string
-	sidebarHostFilter         uuid.UUID
-	sidebarWorkspacesExpanded bool
-	sidebarNeedsYouExpanded   bool
-	sidebarWorkspaceOrder     []sidebarWorkspaceKey
-	sidebarWorkspaceCards     []sidebarWorkspaceCardLayout
-	sidebarWorkspaceCols      int
-	sidebarWorkspaceGridRect  image.Rectangle
+	sidebarHostFilter          uuid.UUID
+	sidebarWorkspacesExpanded  bool
+	sidebarNeedsYouExpanded    bool
+	sidebarWorkspaceOrder      []sidebarWorkspaceKey
+	sidebarWorkspaceCards      []sidebarWorkspaceCardLayout
+	sidebarWorkspaceCols       int
+	sidebarWorkspaceGridRect   image.Rectangle
+	sidebarHostsScroll         int
+	sidebarWorkspacesScroll    int
+	sidebarAgentsScroll        int
+	sidebarRevealWorkspace     sidebarWorkspaceKey
+	sidebarRevealPending       bool
+	sidebarWorkspacesCollapsed bool
+	sidebarAgentsCollapsed     bool
+	sidebarAgentsManualState   bool
+	sidebarAgentsHadItems      bool
+	sidebarAgentsRatio         float64
+	sidebarBodyRect            image.Rectangle
+	sidebarSectionSepGap       int
+	sidebarWidthOverride       float32
 	disconnectConfirm         *disconnectPrompt
 	chatInitialized           bool
 	chatVisible               bool

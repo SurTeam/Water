@@ -650,3 +650,287 @@ func absInt(x int) int {
 	}
 	return x
 }
+
+func TestSidebarWorkspaceClickPreservesScrollAcrossHosts(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	localView := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	localModel := gomodel.New()
+	for i := 0; i < 10; i++ {
+		wsID := localModel.CreateWorkspace("local-ws")
+		_, _, _ = localModel.CreateTab(wsID, "shell", true)
+	}
+	localView.state = localModel.Dump()
+	localConn := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: localConn, Name: "Local", Kind: "local", Status: "connected"}, localView, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteView := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	remoteModel := gomodel.New()
+	var remoteWS uuid.UUID
+	for i := 0; i < 10; i++ {
+		wsID := remoteModel.CreateWorkspace("remote-ws")
+		_, _, _ = remoteModel.CreateTab(wsID, "shell", true)
+		if i == 0 {
+			remoteWS = wsID
+		}
+	}
+	remoteView.state = remoteModel.Dump()
+	remoteConn := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: remoteConn, Name: "build-box", Kind: "remote", Status: "connected"}, remoteView, nil, false); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, size: image.Pt(1000, 420), views: map[*WorkspaceClient]*nativeView{}}
+	sidebarRect := image.Rect(0, 0, 260, 420)
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+
+	// Scroll down in the Workspaces list while Local is active.
+	lv := w.view(localView)
+	wsCenter := image.Pt((lv.sidebarWorkspacesRect.Min.X+lv.sidebarWorkspacesRect.Max.X)/2, (lv.sidebarWorkspacesRect.Min.Y+lv.sidebarWorkspacesRect.Max.Y)/2)
+	if !w.wheel(localView, wsCenter, 0, 120) {
+		t.Fatal("expected wheel over Workspaces to scroll")
+	}
+	scrolled := w.sidebarWorkspacesScroll
+	if scrolled <= 0 {
+		t.Fatalf("expected positive workspace scroll, got %d", scrolled)
+	}
+
+	// Re-draw at scrolled offset, then click a visible Remote workspace card.
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	var targetHit *automationHit
+	for i := range localView.hitRegions {
+		h := &localView.hitRegions[i]
+		if h.Kind == hitWorkspace && h.ID == remoteWS && !h.Rect.Empty() {
+			targetHit = h
+			break
+		}
+	}
+	if targetHit == nil {
+		t.Fatal("expected visible remote workspace hit after scrolling")
+	}
+	clickPt := image.Pt((targetHit.Rect.Min.X+targetHit.Rect.Max.X)/2, (targetHit.Rect.Min.Y+targetHit.Rect.Max.Y)/2)
+	w.pointerDown(localView, clickPt, 1)
+	w.pointerUp(localView, clickPt)
+
+	if manager.ActiveConnectionID() != remoteConn {
+		t.Fatalf("expected active connection to switch to remoteConn %s, got %s", remoteConn, manager.ActiveConnectionID())
+	}
+
+	// Drawing the sidebar with the newly active remote connection must preserve the exact scroll offset.
+	remoteView.hitRegions = nil
+	w.drawSidebar(remoteView, nil, sidebarRect, color.NRGBA{A: 255})
+	if w.sidebarWorkspacesScroll != scrolled {
+		t.Fatalf("expected workspace scroll %d to stay unchanged across host switch click, got %d", scrolled, w.sidebarWorkspacesScroll)
+	}
+	if w.view(remoteView).sidebarWorkspacesScroll != scrolled {
+		t.Fatalf("expected remote nativeView scroll %d to stay synced, got %d", scrolled, w.view(remoteView).sidebarWorkspacesScroll)
+	}
+}
+
+func TestSidebarShortcutCycleFollowsActiveWorkspace(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	localView := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	localModel := gomodel.New()
+	wsIDs := make([]uuid.UUID, 0, 16)
+	for i := 0; i < 16; i++ {
+		wsID := localModel.CreateWorkspace("ws")
+		_, _, _ = localModel.CreateTab(wsID, "shell", true)
+		wsIDs = append(wsIDs, wsID)
+	}
+	_ = localModel.ActivateWorkspace(wsIDs[0])
+	localView.state = localModel.Dump()
+	localConn := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: localConn, Name: "Local", Kind: "local", Status: "connected"}, localView, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, size: image.Pt(1000, 380), views: map[*WorkspaceClient]*nativeView{}}
+	sidebarRect := image.Rect(0, 0, 260, 380)
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+
+	// Confirm the last workspace starts below the visible viewport.
+	wsListRect := w.view(localView).sidebarWorkspacesRect
+	lastIdx := len(wsIDs) - 1
+	if w.sidebarWorkspaceCards[lastIdx].rect.Max.Y <= wsListRect.Max.Y {
+		t.Fatalf("expected last workspace card to start below viewport: card=%v viewport=%v", w.sidebarWorkspaceCards[lastIdx].rect, wsListRect)
+	}
+
+	// Cycle backwards by 1 from workspace 0 -> wraps to last workspace (off-screen below).
+	if !w.cycleWorkspaceAcrossHosts(-1) {
+		t.Fatal("expected cycleWorkspaceAcrossHosts(-1) to succeed")
+	}
+	_ = localModel.ActivateWorkspace(wsIDs[lastIdx])
+	localView.state = localModel.Dump()
+
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	wsListRect = w.view(localView).sidebarWorkspacesRect
+	if w.sidebarWorkspacesScroll <= 0 {
+		t.Fatalf("expected shortcut switch to scroll down to reveal last workspace, got scroll=%d", w.sidebarWorkspacesScroll)
+	}
+	lastCard := w.sidebarWorkspaceCards[lastIdx].rect
+	if lastCard.Min.Y < wsListRect.Min.Y || lastCard.Max.Y > wsListRect.Max.Y {
+		t.Fatalf("expected last workspace card %v to be visible within %v", lastCard, wsListRect)
+	}
+
+	// Cycle forwards by 1 -> wraps back to workspace 0 (off-screen above).
+	if !w.cycleWorkspaceAcrossHosts(1) {
+		t.Fatal("expected cycleWorkspaceAcrossHosts(1) to succeed")
+	}
+	_ = localModel.ActivateWorkspace(wsIDs[0])
+	localView.state = localModel.Dump()
+
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	firstCard := w.sidebarWorkspaceCards[0].rect
+	if firstCard.Min.Y < wsListRect.Min.Y || firstCard.Max.Y > wsListRect.Max.Y {
+		t.Fatalf("expected first workspace card %v to be visible within %v after cycling back", firstCard, wsListRect)
+	}
+}
+
+func TestSidebarAgentsAutoDockRestoreCollapseAndSashResize(t *testing.T) {
+	cfg := goconfig.Default()
+	manager := NewMultiWorkspaceClient(nil)
+	defer manager.Close()
+
+	localView := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	localModel := gomodel.New()
+	wsID := localModel.CreateWorkspace("main")
+	tabID, paneID, _ := localModel.CreateTab(wsID, "shell", true)
+	localView.state = localModel.Dump()
+	localConn := uuid.New()
+	if err := manager.AddConnection(ConnectionEntry{ID: localConn, Name: "Local", Kind: "local", Status: "connected"}, localView, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &EbitengineWindow{multi: manager, scale: 1, size: image.Pt(1000, 560), views: map[*WorkspaceClient]*nativeView{}}
+	sidebarRect := image.Rect(0, 0, 260, 560)
+
+	findHit := func(kind automationHitKind) *automationHit {
+		for i := range localView.hitRegions {
+			if localView.hitRegions[i].Kind == kind {
+				return &localView.hitRegions[i]
+			}
+		}
+		return nil
+	}
+
+	// 1. With no agents, Agents header is NOT hidden — it is docked at the bottom, and no sash is shown.
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	agentsHdr := findHit(hitSidebarToggleAgents)
+	if agentsHdr == nil {
+		t.Fatal("expected Agents toggle header to remain visible when no agents exist")
+	}
+	if !w.sidebarAgentsCollapsed {
+		t.Fatal("expected Agents section to be auto-docked (collapsed) when no agents exist")
+	}
+	if findHit(hitSidebarSectionResize) != nil {
+		t.Fatal("expected no resize sash when Agents is collapsed")
+	}
+	wsRectDocked := w.view(localView).sidebarWorkspacesRect
+	if agentsHdr.Rect.Min.Y <= wsRectDocked.Max.Y {
+		t.Fatalf("expected docked Agents header (%v) below Workspaces (%v)", agentsHdr.Rect, wsRectDocked)
+	}
+
+	// 2. Clicking the docked Agents header manually expands it and shows the draggable sash.
+	hdrPt := image.Pt((agentsHdr.Rect.Min.X+agentsHdr.Rect.Max.X)/2, (agentsHdr.Rect.Min.Y+agentsHdr.Rect.Max.Y)/2)
+	w.pointerDown(localView, hdrPt, 1)
+	w.pointerUp(localView, hdrPt)
+
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	if w.sidebarAgentsCollapsed {
+		t.Fatal("expected Agents section to expand after clicking its header")
+	}
+	sash := findHit(hitSidebarSectionResize)
+	if sash == nil {
+		t.Fatal("expected draggable sash when both Workspaces and Agents are expanded")
+	}
+	agentsRectBefore := w.view(localView).sidebarAgentsRect
+	if agentsRectBefore.Empty() {
+		t.Fatal("expected non-empty Agents viewport when expanded")
+	}
+
+	// 3. Drag the sash upward to give Agents a larger proportion.
+	sashStart := image.Pt((sash.Rect.Min.X+sash.Rect.Max.X)/2, (sash.Rect.Min.Y+sash.Rect.Max.Y)/2)
+	w.pointerDown(localView, sashStart, 1)
+	w.pointerMove(localView, image.Pt(sashStart.X, sashStart.Y-60))
+	w.pointerUp(localView, image.Pt(sashStart.X, sashStart.Y-60))
+	draggedRatio := w.sidebarAgentsRatio
+	if draggedRatio <= defaultSidebarAgentsRatio {
+		t.Fatalf("expected dragging sash up to increase agents ratio above %.2f, got %.2f", defaultSidebarAgentsRatio, draggedRatio)
+	}
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	if w.view(localView).sidebarAgentsRect.Dy() <= agentsRectBefore.Dy() {
+		t.Fatalf("expected Agents viewport to grow after dragging sash up: before=%d after=%d", agentsRectBefore.Dy(), w.view(localView).sidebarAgentsRect.Dy())
+	}
+
+	// 4. Collapse Agents manually, then add an Agent -> auto-expands and restores draggedRatio.
+	agentsHdr = findHit(hitSidebarToggleAgents)
+	hdrPt = image.Pt((agentsHdr.Rect.Min.X+agentsHdr.Rect.Max.X)/2, (agentsHdr.Rect.Min.Y+agentsHdr.Rect.Max.Y)/2)
+	w.pointerDown(localView, hdrPt, 1)
+	w.pointerUp(localView, hdrPt)
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	if !w.sidebarAgentsCollapsed {
+		t.Fatal("expected Agents to collapse after second header click")
+	}
+
+	// Now an agent appears.
+	localView.state.StateRevision++
+	localView.state.Agents = []any{
+		map[string]any{
+			"kind":         "pi",
+			"label":        "Pi",
+			"workspace_id": wsID,
+			"tab_id":       tabID,
+			"pane_id":      paneID,
+			"terminal_id":  uuid.New(),
+			"status":       "Running",
+			"active":       true,
+		},
+	}
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	if w.sidebarAgentsCollapsed {
+		t.Fatal("expected Agents to auto-restore when an agent appears")
+	}
+	if absInt(int((w.effectiveSidebarAgentsRatio()-draggedRatio)*1000)) > 1 {
+		t.Fatalf("expected restored ratio %.3f to match dragged ratio %.3f", w.effectiveSidebarAgentsRatio(), draggedRatio)
+	}
+
+	// 5. Remove all agents -> auto-docks back to bottom.
+	localView.state.StateRevision++
+	localView.state.Agents = nil
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	if !w.sidebarAgentsCollapsed {
+		t.Fatal("expected Agents to auto-dock at bottom when all agents exit")
+	}
+
+	// 6. Collapse Workspaces header -> Workspaces viewport becomes empty.
+	wsHdr := findHit(hitSidebarToggleWorkspaces)
+	if wsHdr == nil {
+		t.Fatal("expected Workspaces toggle header")
+	}
+	wsHdrPt := image.Pt((wsHdr.Rect.Min.X+wsHdr.Rect.Max.X)/2, (wsHdr.Rect.Min.Y+wsHdr.Rect.Max.Y)/2)
+	w.pointerDown(localView, wsHdrPt, 1)
+	w.pointerUp(localView, wsHdrPt)
+	localView.hitRegions = nil
+	w.drawSidebar(localView, nil, sidebarRect, color.NRGBA{A: 255})
+	if !w.sidebarWorkspacesCollapsed || !w.view(localView).sidebarWorkspacesRect.Empty() {
+		t.Fatalf("expected Workspaces to collapse with empty viewport, collapsed=%v rect=%v", w.sidebarWorkspacesCollapsed, w.view(localView).sidebarWorkspacesRect)
+	}
+}
