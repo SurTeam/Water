@@ -19,6 +19,7 @@ import (
 	"github.com/SurTeam/Water/internal/gopty"
 	"github.com/SurTeam/Water/internal/govt"
 	"github.com/google/uuid"
+	"github.com/hajimehoshi/ebiten/v2"
 )
 
 func TestSidebarHostFilterAllLocalRemoteAndTwoColGridFold(t *testing.T) {
@@ -1339,6 +1340,36 @@ func TestPreviewZoomPanReloadAndRightHeaderDrag(t *testing.T) {
 		t.Fatalf("expected opening a different file to reset zoom/scroll, got z=%v y=%d x=%d", st.previewZoom, st.previewScroll, st.previewScrollX)
 	}
 	st.mu.Unlock()
+
+	// 5. After GPU texture upload clears CPU previewPages, subsequent frames and
+	// zooms must still lay out and render from st.previewTextures.
+	st.openPreview(pngPath)
+	st.mu.Lock()
+	if len(st.previewPages) != 1 {
+		st.mu.Unlock()
+		t.Fatalf("expected 1 decoded page before texture upload, got %d", len(st.previewPages))
+	}
+	tex := newUnmanagedImageFromImage(st.previewPages[0])
+	defer tex.Deallocate()
+	st.previewTextures = []*ebiten.Image{tex}
+	st.previewPages = nil
+	st.previewTexturesDirty = false
+	st.mu.Unlock()
+
+	view.hitRegions = nil
+	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
+	uploadedBaseH := st.previewContentHeight
+	if uploadedBaseH != baseH {
+		t.Fatalf("expected post-upload layout height %d to match pre-upload baseH %d", uploadedBaseH, baseH)
+	}
+	if !w.zoomPreviewAt(anchor, 2.0) {
+		t.Fatal("expected zoomPreviewAt to succeed after CPU previewPages cleared")
+	}
+	view.hitRegions = nil
+	w.drawChatPanel(view, nil, image.Rect(600, 0, 940, 700), 36)
+	if st.previewContentHeight <= uploadedBaseH || st.previewContentWidth <= 340 {
+		t.Fatalf("expected zoomed layout after CPU page release to stay visible and grow (baseH=%d, h=%d, w=%d)", uploadedBaseH, st.previewContentHeight, st.previewContentWidth)
+	}
 }
 
 func TestToggleRightSidebarShortcutAndSettings(t *testing.T) {

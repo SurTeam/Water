@@ -1382,7 +1382,27 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 		w.centeredLabel(viewImg, c, viewRect.Inset(pad), msg, 10.5, muted, false)
 		return
 	}
-	if kind == previewKindPDF && loading && len(pages) == 0 {
+	// After textures are uploaded to GPU, st.previewPages is cleared to avoid
+	// retaining CPU-side image copies; derive page bounds from st.previewTextures
+	// once uploaded (or from pages while textures are still dirty with dst == nil).
+	var pageBounds []image.Rectangle
+	if texturesDirty && dst == nil {
+		pageBounds = make([]image.Rectangle, len(pages))
+		for i, img := range pages {
+			if img != nil {
+				pageBounds[i] = img.Bounds()
+			}
+		}
+	} else {
+		pageBounds = make([]image.Rectangle, len(st.previewTextures))
+		for i, tex := range st.previewTextures {
+			if tex != nil {
+				pageBounds[i] = tex.Bounds()
+			}
+		}
+	}
+
+	if kind == previewKindPDF && loading && len(pageBounds) == 0 {
 		w.centeredLabel(viewImg, c, viewRect.Inset(pad), c.tr("Rendering PDF…"), 11, subtle, false)
 		return
 	}
@@ -1390,20 +1410,19 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 		availW := max(w.dp(60), viewRect.Dx()-2*pad)
 		pageGap := w.dp(12)
 		pageHdrH := w.dp(18)
-		showPageLabels := kind == previewKindPDF && len(pages) > 1
+		showPageLabels := kind == previewKindPDF && len(pageBounds) > 1
 
 		type pageLayout struct {
 			drawW int
 			drawH int
 		}
-		layouts := make([]pageLayout, len(pages))
+		layouts := make([]pageLayout, len(pageBounds))
 		totalH := pad
 		maxPageW := 0
-		for i, img := range pages {
-			if img == nil {
+		for i, b := range pageBounds {
+			if b.Empty() {
 				continue
 			}
-			b := img.Bounds()
 			iw, ih := max(1, b.Dx()), max(1, b.Dy())
 			baseScale := 1.0
 			if kind == previewKindPDF || iw > availW {
@@ -1435,15 +1454,15 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 		st.mu.Unlock()
 
 		y := viewRect.Min.Y + pad - scrollY
-		for i, img := range pages {
-			if img == nil {
+		for i, b := range pageBounds {
+			if b.Empty() {
 				continue
 			}
 			pl := layouts[i]
 			if showPageLabels {
 				hdrRect := image.Rect(viewRect.Min.X+pad, y, viewRect.Max.X-pad, y+pageHdrH)
 				if hdrRect.Max.Y >= viewRect.Min.Y && hdrRect.Min.Y <= viewRect.Max.Y {
-					w.sidebarLabel(viewImg, c, hdrRect, c.trf("Page %d / %d", i+1, len(pages)), 9.5, subtle, false, "left")
+					w.sidebarLabel(viewImg, c, hdrRect, c.trf("Page %d / %d", i+1, len(pageBounds)), 9.5, subtle, false, "left")
 				}
 				y += pageHdrH
 			}
