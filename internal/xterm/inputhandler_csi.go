@@ -228,6 +228,9 @@ func (h *InputHandler) eraseInDisplayInternal(params *Params, respectProtect boo
 				} else if h.bufferService.IsUserScrolling {
 					buf.YDisp = max(0, buf.YDisp-1)
 				}
+				if buf.YBase > 0 {
+					buf.Lines.Get(buf.YBase - 1).Compact()
+				}
 			}
 			if !h.bufferService.IsUserScrolling {
 				buf.YDisp = buf.YBase

@@ -1015,6 +1015,31 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 					tex.Deallocate()
 				}
 				delete(w.textures, id)
+				c.mu.RLock()
+				term := c.terminals[id]
+				c.mu.RUnlock()
+				if term != nil && term.view != nil {
+					term.view.mu.Lock()
+					term.view.cache = map[int]preparedRow{}
+					term.view.mu.Unlock()
+				}
+			}
+		}
+		if st := w.rightFiles; st != nil {
+			st.mu.Lock()
+			dropPreviewTextures := st.previewPath == "" || (st.previewTexturesDirty && st.previewKind != previewKindImage && st.previewKind != previewKindPDF)
+			if dropPreviewTextures {
+				st.previewPages = nil
+				st.previewTexturesDirty = false
+			}
+			st.mu.Unlock()
+			if dropPreviewTextures && len(st.previewTextures) > 0 {
+				for _, tex := range st.previewTextures {
+					if tex != nil {
+						tex.Deallocate()
+					}
+				}
+				st.previewTextures = nil
 			}
 		}
 	}

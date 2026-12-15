@@ -9,6 +9,10 @@ const (
 	cellFg      = 1
 	cellBg      = 2
 
+	// defaultNullContent is the packed Content word for a standard empty cell
+	// (codepoint 0, width 1, not combined).
+	defaultNullContent = uint32(NullCellWidth) << ContentWidthShift
+
 	// cleanupThreshold controls when shrink triggers memory cleanup.
 	cleanupThreshold = 2
 )
@@ -52,37 +56,115 @@ func (bl *BufferLine) ensureExtendedAttrs() {
 	}
 }
 
+func (bl *BufferLine) ensureMaterialized() {
+	need := bl.Len * cellSize
+	if len(bl.data) >= need {
+		return
+	}
+	old := len(bl.data)
+	if cap(bl.data) >= need {
+		bl.data = bl.data[:need]
+	} else {
+		next := make([]uint32, need)
+		copy(next, bl.data)
+		bl.data = next
+	}
+	for i := old; i < need; i += cellSize {
+		bl.data[i+cellContent] = defaultNullContent
+		bl.data[i+cellFg] = 0
+		bl.data[i+cellBg] = 0
+	}
+}
+
+// Compact trims trailing default null cells from the backing slice so
+// scrollback lines do not retain full-width empty tails. Logical length
+// (bl.Len) and all read/write semantics are preserved.
+func (bl *BufferLine) Compact() {
+	if bl == nil {
+		return
+	}
+	if len(bl.combined) == 0 {
+		bl.combined = nil
+	}
+	if len(bl.extendedAttrs) == 0 {
+		bl.extendedAttrs = nil
+	}
+	stored := len(bl.data) / cellSize
+	trimmed := stored
+	for trimmed > 0 {
+		si := (trimmed - 1) * cellSize
+		if bl.data[si+cellContent] != defaultNullContent || bl.data[si+cellFg] != 0 || bl.data[si+cellBg] != 0 {
+			break
+		}
+		trimmed--
+	}
+	if trimmed == 0 {
+		bl.data = nil
+		return
+	}
+	trimmedU32 := trimmed * cellSize
+	if trimmedU32*cleanupThreshold <= cap(bl.data) {
+		compact := make([]uint32, trimmedU32)
+		copy(compact, bl.data[:trimmedU32])
+		bl.data = compact
+	}
+}
+
 // --- Primitive getters ---
 
 // GetWidth returns the display width of the cell at index.
 func (bl *BufferLine) GetWidth(index int) int {
-	return int(bl.data[index*cellSize+cellContent] >> ContentWidthShift)
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return NullCellWidth
+	}
+	return int(bl.data[si+cellContent] >> ContentWidthShift)
 }
 
 // HasWidth returns non-zero if the cell at index has a width set.
 func (bl *BufferLine) HasWidth(index int) uint32 {
-	return bl.data[index*cellSize+cellContent] & ContentWidthMask
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return defaultNullContent
+	}
+	return bl.data[si+cellContent] & ContentWidthMask
 }
 
 // GetFg returns the fg attribute of the cell at index.
 func (bl *BufferLine) GetFg(index int) uint32 {
-	return bl.data[index*cellSize+cellFg]
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return 0
+	}
+	return bl.data[si+cellFg]
 }
 
 // GetBg returns the bg attribute of the cell at index.
 func (bl *BufferLine) GetBg(index int) uint32 {
-	return bl.data[index*cellSize+cellBg]
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return 0
+	}
+	return bl.data[si+cellBg]
 }
 
 // HasContent returns non-zero if the cell at index has content.
 func (bl *BufferLine) HasContent(index int) uint32 {
-	return bl.data[index*cellSize+cellContent] & ContentHasContentMask
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return 0
+	}
+	return bl.data[si+cellContent] & ContentHasContentMask
 }
 
 // GetCodePoint returns the codepoint of the cell at index.
 // For combined cells, returns the last char code of the combined string.
 func (bl *BufferLine) GetCodePoint(index int) uint32 {
-	content := bl.data[index*cellSize+cellContent]
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return 0
+	}
+	content := bl.data[si+cellContent]
 	if content&ContentIsCombinedMask != 0 {
 		s := bl.combined[index]
 		if len(s) == 0 {
@@ -97,12 +179,20 @@ func (bl *BufferLine) GetCodePoint(index int) uint32 {
 
 // IsCombined returns non-zero if the cell at index has combined content.
 func (bl *BufferLine) IsCombined(index int) uint32 {
-	return bl.data[index*cellSize+cellContent] & ContentIsCombinedMask
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return 0
+	}
+	return bl.data[si+cellContent] & ContentIsCombinedMask
 }
 
 // GetString returns the string content of the cell at index.
 func (bl *BufferLine) GetString(index int) string {
-	content := bl.data[index*cellSize+cellContent]
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return ""
+	}
+	content := bl.data[si+cellContent]
 	if content&ContentIsCombinedMask != 0 {
 		return bl.combined[index]
 	}
@@ -115,14 +205,22 @@ func (bl *BufferLine) GetString(index int) string {
 
 // IsProtected returns non-zero if the cell at index has the PROTECTED flag.
 func (bl *BufferLine) IsProtected(index int) uint32 {
-	return bl.data[index*cellSize+cellBg] & BgFlagProtected
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return 0
+	}
+	return bl.data[si+cellBg] & BgFlagProtected
 }
 
 // --- Get/Set (legacy CharData) ---
 
 // Get returns the cell at index as a legacy CharData tuple.
 func (bl *BufferLine) Get(index int) CharData {
-	content := bl.data[index*cellSize+cellContent]
+	si := index * cellSize
+	if si >= len(bl.data) {
+		return NewCharData(0, NullCellChar, NullCellWidth, NullCellCode)
+	}
+	content := bl.data[si+cellContent]
 	cp := content & ContentCodepointMask
 	var ch string
 	if content&ContentIsCombinedMask != 0 {
@@ -140,7 +238,7 @@ func (bl *BufferLine) Get(index int) CharData {
 		code = cp
 	}
 	return NewCharData(
-		bl.data[index*cellSize+cellFg],
+		bl.data[si+cellFg],
 		ch,
 		int(content>>ContentWidthShift),
 		code,
@@ -149,6 +247,7 @@ func (bl *BufferLine) Get(index int) CharData {
 
 // Set sets the cell at index from a legacy CharData tuple.
 func (bl *BufferLine) Set(index int, value CharData) {
+	bl.ensureMaterialized()
 	bl.revision++
 	bl.data[index*cellSize+cellFg] = CharDataAttr(value)
 	ch := CharDataChar(value)
@@ -172,6 +271,14 @@ func (bl *BufferLine) Set(index int, value CharData) {
 // LoadCell loads the cell at index into the provided CellData, returning it.
 func (bl *BufferLine) LoadCell(index int, cell *CellData) *CellData {
 	si := index * cellSize
+	if si >= len(bl.data) {
+		cell.Content = defaultNullContent
+		cell.Fg = 0
+		cell.Bg = 0
+		cell.CombinedData = ""
+		cell.Extended = nil
+		return cell
+	}
 	cell.Content = bl.data[si+cellContent]
 	cell.Fg = bl.data[si+cellFg]
 	cell.Bg = bl.data[si+cellBg]
@@ -190,6 +297,7 @@ func (bl *BufferLine) LoadCell(index int, cell *CellData) *CellData {
 
 // SetCell sets the cell at index from a CellData.
 func (bl *BufferLine) SetCell(index int, cell *CellData) {
+	bl.ensureMaterialized()
 	bl.revision++
 	if cell.Content&ContentIsCombinedMask != 0 {
 		bl.ensureCombined()
@@ -211,6 +319,7 @@ func (bl *BufferLine) SetCell(index int, cell *CellData) {
 
 // SetCellFromCodepoint sets a cell from a codepoint, width, and attribute data.
 func (bl *BufferLine) SetCellFromCodepoint(index int, codePoint uint32, width int, attrs *AttributeData) {
+	bl.ensureMaterialized()
 	bl.revision++
 	if bl.combined != nil {
 		delete(bl.combined, index)
@@ -231,6 +340,7 @@ func (bl *BufferLine) SetCellFromCodepoint(index int, codePoint uint32, width in
 // contiguous cell range. The caller guarantees that attrs has no extended
 // payload. Sparse cell metadata is cleared only when it exists.
 func (bl *BufferLine) setASCIIBytes(index int, data []byte, attrs *AttributeData) {
+	bl.ensureMaterialized()
 	bl.revision++
 	if len(data) == 0 || index < 0 || index >= bl.Len {
 		return
@@ -258,6 +368,7 @@ func (bl *BufferLine) setASCIIBytes(index int, data []byte, attrs *AttributeData
 }
 
 func (bl *BufferLine) setASCIICodepoints(index int, data []uint32, attrs *AttributeData) {
+	bl.ensureMaterialized()
 	bl.revision++
 	if len(data) == 0 || index < 0 || index >= bl.Len {
 		return
@@ -290,6 +401,7 @@ const maxCombinedCellBytes = 256
 
 // AddCodepointToCell adds a combining codepoint to the cell at index.
 func (bl *BufferLine) AddCodepointToCell(index int, codePoint uint32, width int) {
+	bl.ensureMaterialized()
 	content := bl.data[index*cellSize+cellContent]
 	if content&ContentIsCombinedMask != 0 {
 		bl.ensureCombined()
@@ -323,6 +435,7 @@ func (bl *BufferLine) AddCodepointToCell(index int, codePoint uint32, width int)
 // InsertCells inserts n cells at pos, shifting existing cells right.
 // Cells that fall off the end are lost. New cells are filled with fillCell.
 func (bl *BufferLine) InsertCells(pos, n int, fillCell *CellData) {
+	bl.ensureMaterialized()
 	bl.revision++
 	pos %= bl.Len
 	// Handle fullwidth at pos: reset cell to the left if pos is second cell of a wide char
@@ -352,6 +465,7 @@ func (bl *BufferLine) InsertCells(pos, n int, fillCell *CellData) {
 // DeleteCells deletes n cells at pos, shifting remaining cells left.
 // Vacated cells at the end are filled with fillCell.
 func (bl *BufferLine) DeleteCells(pos, n int, fillCell *CellData) {
+	bl.ensureMaterialized()
 	bl.revision++
 	pos %= bl.Len
 	if n < bl.Len-pos {
@@ -378,6 +492,7 @@ func (bl *BufferLine) DeleteCells(pos, n int, fillCell *CellData) {
 
 // ReplaceCells replaces cells in [start, end) with fillCell.
 func (bl *BufferLine) ReplaceCells(start, end int, fillCell *CellData, respectProtect bool) {
+	bl.ensureMaterialized()
 	bl.revision++
 	if respectProtect {
 		if start > 0 && bl.GetWidth(start-1) == 2 && bl.IsProtected(start-1) == 0 {
@@ -438,6 +553,12 @@ func (bl *BufferLine) Resize(cols int, fillCell *CellData) bool {
 	}
 	uint32Cells := cols * cellSize
 	if cols > bl.Len {
+		if len(bl.data) < bl.Len*cellSize && fillCell != nil &&
+			fillCell.Content == defaultNullContent && fillCell.Fg == 0 && fillCell.Bg == 0 {
+			bl.Len = cols
+			return len(bl.data)*4*cleanupThreshold < cap(bl.data)*4
+		}
+		bl.ensureMaterialized()
 		if cap(bl.data) >= uint32Cells {
 			bl.data = bl.data[:uint32Cells]
 		} else {
@@ -449,7 +570,9 @@ func (bl *BufferLine) Resize(cols int, fillCell *CellData) bool {
 			bl.SetCell(i, fillCell)
 		}
 	} else {
-		bl.data = bl.data[:uint32Cells]
+		if len(bl.data) > uint32Cells {
+			bl.data = bl.data[:uint32Cells]
+		}
 		// Remove combined data and extended attrs beyond new length
 		for k := range bl.combined {
 			if k >= cols {
@@ -463,13 +586,17 @@ func (bl *BufferLine) Resize(cols int, fillCell *CellData) bool {
 		}
 	}
 	bl.Len = cols
-	return uint32Cells*4*cleanupThreshold < cap(bl.data)*4
+	return len(bl.data)*4*cleanupThreshold < cap(bl.data)*4
 }
 
 // CleanupMemory reallocates the backing array if it exceeds the threshold.
 // Returns 1 if cleanup happened, 0 otherwise.
 func (bl *BufferLine) CleanupMemory() int {
 	if len(bl.data)*4*cleanupThreshold < cap(bl.data)*4 {
+		if len(bl.data) == 0 {
+			bl.data = nil
+			return 1
+		}
 		newData := make([]uint32, len(bl.data))
 		copy(newData, bl.data)
 		bl.data = newData
@@ -480,6 +607,7 @@ func (bl *BufferLine) CleanupMemory() int {
 
 // Fill fills all cells with fillCell.
 func (bl *BufferLine) Fill(fillCell *CellData, respectProtect bool) {
+	bl.ensureMaterialized()
 	bl.revision++
 	if respectProtect {
 		for i := range bl.Len {
@@ -503,10 +631,17 @@ func (bl *BufferLine) Fill(fillCell *CellData, respectProtect bool) {
 // CopyFrom copies all data from another BufferLine.
 func (bl *BufferLine) CopyFrom(line *BufferLine) {
 	bl.revision++
-	if bl.Len != line.Len {
-		bl.data = make([]uint32, len(line.data))
+	need := len(line.data)
+	if need == 0 {
+		bl.data = nil
+	} else {
+		if cap(bl.data) >= need {
+			bl.data = bl.data[:need]
+		} else {
+			bl.data = make([]uint32, need)
+		}
+		copy(bl.data, line.data)
 	}
-	copy(bl.data, line.data)
 	bl.Len = line.Len
 	bl.copySparseMapsFrom(line)
 	bl.IsWrapped = line.IsWrapped
@@ -514,12 +649,16 @@ func (bl *BufferLine) CopyFrom(line *BufferLine) {
 
 // Clone returns a deep copy of the BufferLine.
 func (bl *BufferLine) Clone() *BufferLine {
+	var data []uint32
+	if len(bl.data) > 0 {
+		data = make([]uint32, len(bl.data))
+		copy(data, bl.data)
+	}
 	newLine := &BufferLine{
-		data:      make([]uint32, len(bl.data)),
+		data:      data,
 		Len:       bl.Len,
 		IsWrapped: bl.IsWrapped,
 	}
-	copy(newLine.data, bl.data)
 	newLine.copySparseMapsFrom(bl)
 	return newLine
 }
@@ -528,7 +667,8 @@ func (bl *BufferLine) Clone() *BufferLine {
 
 // GetTrimmedLength returns the number of columns with content, accounting for wide chars.
 func (bl *BufferLine) GetTrimmedLength() int {
-	for i := bl.Len - 1; i >= 0; i-- {
+	limit := min(bl.Len, len(bl.data)/cellSize)
+	for i := limit - 1; i >= 0; i-- {
 		if bl.data[i*cellSize+cellContent]&ContentHasContentMask != 0 {
 			return i + int(bl.data[i*cellSize+cellContent]>>ContentWidthShift)
 		}
@@ -538,7 +678,8 @@ func (bl *BufferLine) GetTrimmedLength() int {
 
 // GetNoBgTrimmedLength returns the trimmed length considering both content and bg color.
 func (bl *BufferLine) GetNoBgTrimmedLength() int {
-	for i := bl.Len - 1; i >= 0; i-- {
+	limit := min(bl.Len, len(bl.data)/cellSize)
+	for i := limit - 1; i >= 0; i-- {
 		if bl.data[i*cellSize+cellContent]&ContentHasContentMask != 0 ||
 			bl.data[i*cellSize+cellBg]&AttrCMMask != 0 {
 			return i + int(bl.data[i*cellSize+cellContent]>>ContentWidthShift)
@@ -549,21 +690,35 @@ func (bl *BufferLine) GetNoBgTrimmedLength() int {
 
 // CopyCellsFrom copies length cells from src starting at srcCol to bl starting at destCol.
 func (bl *BufferLine) CopyCellsFrom(src *BufferLine, srcCol, destCol, length int, applyInReverse bool) {
+	bl.ensureMaterialized()
 	bl.revision++
 	srcData := src.data
+	srcCols := len(srcData) / cellSize
+	copyOne := func(cell int) {
+		sc := srcCol + cell
+		dc := destCol + cell
+		di := dc * cellSize
+		if sc >= srcCols {
+			bl.data[di+cellContent] = defaultNullContent
+			bl.data[di+cellFg] = 0
+			bl.data[di+cellBg] = 0
+			delete(bl.combined, dc)
+			delete(bl.extendedAttrs, dc)
+			return
+		}
+		si := sc * cellSize
+		bl.data[di+cellContent] = srcData[si+cellContent]
+		bl.data[di+cellFg] = srcData[si+cellFg]
+		bl.data[di+cellBg] = srcData[si+cellBg]
+		bl.copyCellMapsFrom(src, sc, dc)
+	}
 	if applyInReverse {
 		for cell := length - 1; cell >= 0; cell-- {
-			for i := range cellSize {
-				bl.data[(destCol+cell)*cellSize+i] = srcData[(srcCol+cell)*cellSize+i]
-			}
-			bl.copyCellMapsFrom(src, srcCol+cell, destCol+cell)
+			copyOne(cell)
 		}
 	} else {
 		for cell := range length {
-			for i := range cellSize {
-				bl.data[(destCol+cell)*cellSize+i] = srcData[(srcCol+cell)*cellSize+i]
-			}
-			bl.copyCellMapsFrom(src, srcCol+cell, destCol+cell)
+			copyOne(cell)
 		}
 	}
 }
@@ -633,7 +788,13 @@ func (bl *BufferLine) TranslateToString(trimRight bool, startCol, endCol int) st
 	}
 	result := make([]byte, 0, endCol-startCol)
 	for startCol < endCol {
-		content := bl.data[startCol*cellSize+cellContent]
+		si := startCol * cellSize
+		if si >= len(bl.data) {
+			result = append(result, WhitespaceCellChar...)
+			startCol++
+			continue
+		}
+		content := bl.data[si+cellContent]
 		cp := content & ContentCodepointMask
 		var chars string
 		if content&ContentIsCombinedMask != 0 {

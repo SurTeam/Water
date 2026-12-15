@@ -969,3 +969,49 @@ func TestImageSizeSameAsBackendSize(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedAtlasPageSizeCapped(t *testing.T) {
+	// Keep one tiny long-lived image (like a 3x3 pixel or cached ASCII glyph),
+	// then overflow the first shared atlas page with transient images. The
+	// shared page must stop growing at 2048x2048 instead of doubling to
+	// maxImageSizeForTesting (4096+), and overflow pages must be disposed when
+	// their transient images are deallocated.
+	anchor := atlas.NewImage(3, 3, atlas.ImageTypeRegular)
+	defer anchor.Deallocate()
+	anchor.WritePixels(make([]byte, 4*3*3), image.Rect(0, 0, 3, 3))
+
+	baseBackends := atlas.BackendCountForTesting()
+
+	var transient []*atlas.Image
+	defer func() {
+		for _, img := range transient {
+			img.Deallocate()
+		}
+	}()
+	const tile = 1000
+	pix := make([]byte, 4*tile*tile)
+	for range 6 {
+		img := atlas.NewImage(tile, tile, atlas.ImageTypeRegular)
+		img.WritePixels(pix, image.Rect(0, 0, tile, tile))
+		w, h := img.BackendSizeForTesting()
+		if w > 2048 || h > 2048 {
+			t.Fatalf("shared atlas page grew beyond 2048x2048: got (%d, %d)", w, h)
+		}
+		transient = append(transient, img)
+	}
+	if atlas.BackendCountForTesting() <= baseBackends {
+		t.Fatalf("expected overflow into additional atlas page, backend count stayed at %d", atlas.BackendCountForTesting())
+	}
+
+	for _, img := range transient {
+		img.Deallocate()
+	}
+	transient = nil
+
+	if got := atlas.BackendCountForTesting(); got != baseBackends {
+		t.Fatalf("expected overflow atlas pages to be disposed, got %d backends (want %d)", got, baseBackends)
+	}
+	if w, h := anchor.BackendSizeForTesting(); w > 2048 || h > 2048 {
+		t.Fatalf("anchor atlas page grew beyond 2048x2048: got (%d, %d)", w, h)
+	}
+}

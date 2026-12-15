@@ -41,6 +41,8 @@ supervisor 的原始历史使用最大 2 MiB 的环形缓冲，满后仅覆盖�
 
 GUI Go 堆软预算至少 192 MiB，并给存活数据保留 64 MiB 余量；显式 `GOMEMLIMIT` 优先。server/CLI 不套用 GUI 预算，native/GPU 分配不在其中。
 
+Ebitengine 共享纹理 atlas 单页上限为 2048×2048（见 [WATER_CHANGES](../third_party/ebiten/WATER_CHANGES.md)），防止含常驻像素/字形的共享 atlas 在 Metal 上倍增到数百 MiB，溢出页在变空时整页释放；终端内联图、右侧文件/PDF 预览图及配对 QR 码均使用 `Unmanaged` 独立纹理，`Deallocate()` 时直接归还 GPU 内存。右侧文件/PDF 预览在上传 GPU 纹理后释放 CPU 侧 `[]image.Image`，退出预览时释放旧预览纹理；不可见 pane 清理 `w.textures` 时同步清空 `preparedRow` 缓存。`xterm.BufferLine` 在行滚入 scrollback 或由 CSI 2 J 推入历史时无损裁剪尾部默认空 cell 与空稀疏 map（空行零字节），读写、reflow、选区与复制仍保持完整逻辑列宽。
+
 server replay 扫描 escape 以识别主副屏边界与不完整序列，普通 escape 和相邻文本按连续原始 span 写入，避免逐 escape 重复统计与追加；跨块未完成序列仍保留到下一块或事件屏障。主屏压缩资格判断使用增量片段元数据，escape 裁剪使用单调游标，减少重复扫描原始字节；每次 publish 仍遍历保留事件重算 replay accounting。超限副本不得持有超大输入；原样返回切片可能 alias，其所有权不能被假设为独立。主屏按行保留与单帧传输限制见 [终端输出与渲染](terminal-rendering.md)。
 
 ## 静态审查确认的边界

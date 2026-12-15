@@ -125,6 +125,9 @@ func (bs *BufferService) Scroll(eraseAttr *AttributeData, isWrapped bool) {
 		} else if bs.IsUserScrolling {
 			buffer.YDisp = max(buffer.YDisp-1, 0)
 		}
+		if buffer.HasScrollback() && buffer.YBase > 0 {
+			buffer.Lines.Get(buffer.YBase - 1).Compact()
+		}
 	} else {
 		// Non-zero scrollTop: shift lines in-place within the scroll region.
 		scrollRegionHeight := bottomRow - topRow + 1

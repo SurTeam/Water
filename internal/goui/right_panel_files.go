@@ -1305,7 +1305,7 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 		st.previewTextures = nil
 		for _, img := range pages {
 			if img != nil {
-				st.previewTextures = append(st.previewTextures, ebiten.NewImageFromImage(img))
+				st.previewTextures = append(st.previewTextures, newUnmanagedImageFromImage(img))
 			} else {
 				st.previewTextures = append(st.previewTextures, nil)
 			}
@@ -1313,6 +1313,7 @@ func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.I
 		st.mu.Lock()
 		if st.previewGen == gen {
 			st.previewTexturesDirty = false
+			st.previewPages = nil
 		}
 		st.mu.Unlock()
 	}

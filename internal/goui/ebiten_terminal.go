@@ -2,6 +2,7 @@ package goui
 
 import (
 	"image"
+	"image/draw"
 	"math"
 	"sort"
 	"time"
@@ -12,6 +13,31 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/text/v2"
 	"github.com/hajimehoshi/ebiten/v2/vector"
 )
+
+// newUnmanagedImageFromImage creates an Unmanaged ebiten.Image from src so
+// transient or large bitmaps (file/PDF previews, QR codes) never expand the
+// shared glyph atlas and release GPU memory immediately on Deallocate.
+func newUnmanagedImageFromImage(src image.Image) *ebiten.Image {
+	if src == nil {
+		return nil
+	}
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	var pix []byte
+	if rgba, ok := src.(*image.RGBA); ok && rgba.Stride == w*4 && rgba.Rect.Min == bounds.Min && len(rgba.Pix) >= w*h*4 {
+		pix = rgba.Pix[:w*h*4]
+	} else {
+		rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(rgba, rgba.Bounds(), src, bounds.Min, draw.Src)
+		pix = rgba.Pix
+	}
+	img := ebiten.NewImageWithOptions(image.Rect(0, 0, w, h), &ebiten.NewImageOptions{Unmanaged: true})
+	img.WritePixels(pix)
+	return img
+}
 
 type nativeCellMetrics struct {
 	width, height int
@@ -376,7 +402,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		visibleImages[graphic.ID] = true
 		tex := cache.images[graphic.ID]
 		if tex == nil && graphic.PixelWidth > 0 && graphic.PixelHeight > 0 && len(graphic.RGBA) == graphic.PixelWidth*graphic.PixelHeight*4 {
-			tex = ebiten.NewImage(graphic.PixelWidth, graphic.PixelHeight)
+			tex = ebiten.NewImageWithOptions(image.Rect(0, 0, graphic.PixelWidth, graphic.PixelHeight), &ebiten.NewImageOptions{Unmanaged: true})
 			tex.WritePixels(graphic.RGBA)
 			cache.images[graphic.ID] = tex
 		}

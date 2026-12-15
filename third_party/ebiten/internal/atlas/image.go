@@ -37,6 +37,18 @@ var (
 	maxSize            = 0
 )
 
+// maxAtlasPageSizeLimit caps the maximum dimension of a shared texture atlas
+// page (2048x2048 = 16 MiB RGBA). Without a cap, Metal's 16384 max texture size
+// lets a single atlas containing long-lived glyphs grow to 256-512 MiB and
+// never shrink. Overflowing into additional pages allows temporary pages to be
+// disposed once their images are freed, while larger individual images still
+// allocate dedicated backends up to maxSize.
+const maxAtlasPageSizeLimit = 2048
+
+func maxAtlasPageSize() int {
+	return min(maxSize, maxAtlasPageSizeLimit)
+}
+
 func appendDeferred(f func()) {
 	deferredM.Lock()
 	defer deferredM.Unlock()
@@ -291,10 +303,13 @@ func (i *Image) resetUsedAsSourceCount() {
 }
 
 func (i *imageImpl) paddingSize() int {
-	if i.imageType == ImageTypeRegular {
-		return 1
+	if i.imageType != ImageTypeRegular {
+		return 0
 	}
-	return 0
+	if maxSize > 0 && !i.canBePutOnAtlas() {
+		return 0
+	}
+	return 1
 }
 
 func (i *Image) ensureIsolatedFromSource(backends []*backend) {
@@ -702,14 +717,15 @@ func NewImage(width, height int, imageType ImageType) *Image {
 	}
 }
 
-func (i *Image) canBePutOnAtlas() bool {
+func (i *imageImpl) canBePutOnAtlas() bool {
 	if minSourceSize == 0 || minDestinationSize == 0 || maxSize == 0 {
 		panic("atlas: min*Size or maxSize must be initialized")
 	}
 	if i.imageType != ImageTypeRegular {
 		return false
 	}
-	return i.width <= maxSize && i.height <= maxSize
+	pageMax := maxAtlasPageSize()
+	return i.width <= pageMax && i.height <= pageMax
 }
 
 func (i *imageImpl) cleanup() {
@@ -781,27 +797,28 @@ loop:
 		}
 	}
 
+	pageMax := maxAtlasPageSize()
 	var width, height int
 	if asSource {
-		width, height = minSourceSize, minSourceSize
+		width, height = min(minSourceSize, pageMax), min(minSourceSize, pageMax)
 	} else {
-		width, height = minDestinationSize, minDestinationSize
+		width, height = min(minDestinationSize, pageMax), min(minDestinationSize, pageMax)
 	}
 	for i.width > width {
-		if width == maxSize {
+		if width >= pageMax {
 			panic(fmt.Sprintf("atlas: the image being put on an atlas is too big: width: %d, height: %d", i.width, i.height))
 		}
-		width *= 2
+		width = min(width*2, pageMax)
 	}
 	for i.height > height {
-		if height == maxSize {
+		if height >= pageMax {
 			panic(fmt.Sprintf("atlas: the image being put on an atlas is too big: width: %d, height: %d", i.width, i.height))
 		}
-		height *= 2
+		height = min(height*2, pageMax)
 	}
 
 	// Only a regular image can be put on an atlas, so every image on this page has the same padding.
-	page := packing.NewPage(width, height, maxSize, i.paddingSize())
+	page := packing.NewPage(width, height, pageMax, i.paddingSize())
 	b := &backend{
 		width:        width,
 		height:       height,

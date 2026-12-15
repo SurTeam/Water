@@ -289,7 +289,7 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 						if c.server.pairTexture != nil {
 							c.server.pairTexture.Deallocate()
 						}
-						c.server.pairTexture = ebiten.NewImageFromImage(state.PairQR)
+						c.server.pairTexture = newUnmanagedImageFromImage(state.PairQR)
 						c.server.pairTextureSource = state.PairQR
 					}
 					texture := c.server.pairTexture
