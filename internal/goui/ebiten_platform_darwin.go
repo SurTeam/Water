@@ -24,6 +24,7 @@ type macMenuState struct {
 
 type macNativePlatform struct {
 	emit          func(string)
+	wake          func()
 	canQuitServer bool
 	mainQueue     uintptr
 	dispatch      func(uintptr, objc.Block)
@@ -65,8 +66,34 @@ func macString(value objc.ID) string {
 }
 func macApplication() objc.ID { return macSend(macClass("NSApplication"), "sharedApplication") }
 
-func newNativePlatform(emit func(string), canQuitServer bool) (nativePlatform, error) {
-	p := &macNativePlatform{emit: emit, canQuitServer: canQuitServer, items: map[string]macMenuItem{}}
+var (
+	activeMacPlatform atomic.Pointer[macNativePlatform]
+	reopenHooked      atomic.Bool
+	reopenCallback    uintptr
+)
+
+type macActivationState struct {
+	appActive      bool
+	hasKeyWindow   bool
+	hasModalWindow bool
+	filePickerOpen bool
+	hasMainWindow  bool
+	miniaturized   bool
+	deminiaturize  bool
+}
+
+func shouldPromoteMainWindow(s macActivationState) bool {
+	if !s.appActive || s.hasKeyWindow || s.hasModalWindow || s.filePickerOpen || !s.hasMainWindow {
+		return false
+	}
+	if s.miniaturized && !s.deminiaturize {
+		return false
+	}
+	return true
+}
+
+func newNativePlatform(emit func(string), wake func(), canQuitServer bool) (nativePlatform, error) {
+	p := &macNativePlatform{emit: emit, wake: wake, canQuitServer: canQuitServer, items: map[string]macMenuItem{}}
 	lib, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 	if err != nil {
 		return nil, fmt.Errorf("load main queue: %w", err)
@@ -121,6 +148,21 @@ func newNativePlatform(emit func(string), canQuitServer bool) (nativePlatform, e
 					*serviceError = macText("Water is busy opening folders. Please try again.")
 				}
 			}
+		},
+	}, {
+		Cmd: objc.RegisterName("waterAppDidBecomeActive:"),
+		Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+			p.handleAppActivated()
+		},
+	}, {
+		Cmd: objc.RegisterName("waterAppDidUnhide:"),
+		Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+			p.handleAppActivated()
+		},
+	}, {
+		Cmd: objc.RegisterName("waterWindowStateChanged:"),
+		Fn: func(_ objc.ID, _ objc.SEL, notification objc.ID) {
+			p.handleWindowNotification(notification)
 		},
 	}})
 	if err != nil {
@@ -184,6 +226,8 @@ func (p *macNativePlatform) install() {
 	}
 	p.installed = true
 	p.ensureNotificationDelegate()
+	p.registerActivationObservers()
+	p.installReopenHandler()
 	p.menuTitles = map[objc.ID]string{}
 	var collect func(objc.ID)
 	collect = func(menu objc.ID) {
@@ -356,6 +400,7 @@ func (p *macNativePlatform) publish() {
 			return
 		}
 	}
+	wasVisible := p.chromeVisible()
 	snapshot := map[string]any{"ready": p.installed, "hidden": hidden, "items": items}
 	if p.layer != 0 {
 		snapshot["window_number"] = number
@@ -367,6 +412,143 @@ func (p *macNativePlatform) publish() {
 		snapshot["window_opaque"] = opaque
 	}
 	p.state.Store(&snapshot)
+	if !wasVisible && !hidden && !occluded {
+		p.notifyWake()
+	}
+}
+
+func (p *macNativePlatform) notifyWake() {
+	if p.wake != nil {
+		p.wake()
+	}
+}
+
+func (p *macNativePlatform) registerActivationObservers() {
+	center := macSend(macClass("NSNotificationCenter"), "defaultCenter")
+	if center == 0 || p.controller == 0 {
+		return
+	}
+	add := func(name, sel string) {
+		macSend(center, "addObserver:selector:name:object:", p.controller, objc.RegisterName(sel), macText(name), objc.ID(0))
+	}
+	add("NSApplicationDidBecomeActiveNotification", "waterAppDidBecomeActive:")
+	add("NSApplicationDidUnhideNotification", "waterAppDidUnhide:")
+	add("NSWindowDidBecomeKeyNotification", "waterWindowStateChanged:")
+	add("NSWindowDidResignKeyNotification", "waterWindowStateChanged:")
+	add("NSWindowDidChangeOcclusionStateNotification", "waterWindowStateChanged:")
+	add("NSWindowDidDeminiaturizeNotification", "waterWindowStateChanged:")
+}
+
+func (p *macNativePlatform) installReopenHandler() {
+	activeMacPlatform.Store(p)
+	if !reopenHooked.CompareAndSwap(false, true) {
+		return
+	}
+	class := objc.GetClass("GLFWApplicationDelegate")
+	if class == 0 {
+		return
+	}
+	lib, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	if err != nil {
+		return
+	}
+	var addMethod func(uintptr, uintptr, uintptr, string) bool
+	purego.RegisterLibFunc(&addMethod, lib, "class_addMethod")
+	sel := uintptr(objc.RegisterName("applicationShouldHandleReopen:hasVisibleWindows:"))
+	reopenCallback = purego.NewCallback(func(_, _, _, _ uintptr) uintptr {
+		if current := activeMacPlatform.Load(); current != nil {
+			current.handleReopen()
+		}
+		return 0
+	})
+	if !addMethod(uintptr(class), sel, reopenCallback, "B@:@B") {
+		return
+	}
+	app := macApplication()
+	if delegate := macSend(app, "delegate"); delegate != 0 {
+		// Re-assign the existing delegate so AppKit refreshes its cached
+		// respondsToSelector: flags for applicationShouldHandleReopen:.
+		macSend(app, "setDelegate:", objc.ID(0))
+		macSend(app, "setDelegate:", delegate)
+	}
+}
+
+func (p *macNativePlatform) ensureWindowFirstResponder(win objc.ID) {
+	if win == 0 {
+		return
+	}
+	responder := macSend(win, "firstResponder")
+	if responder == 0 || responder == win {
+		if view := macSend(win, "contentView"); view != 0 {
+			macSend(win, "makeFirstResponder:", view)
+		}
+	}
+}
+
+func (p *macNativePlatform) ensureMainWindowKey(deminiaturize bool) {
+	app := macApplication()
+	if app == 0 {
+		return
+	}
+	win := p.mainWindow()
+	if !shouldPromoteMainWindow(macActivationState{
+		appActive:      macSend(app, "isActive") != 0,
+		hasKeyWindow:   macSend(app, "keyWindow") != 0,
+		hasModalWindow: macSend(app, "modalWindow") != 0,
+		filePickerOpen: p.filePickerOpen.Load(),
+		hasMainWindow:  win != 0,
+		miniaturized:   win != 0 && macSend(win, "isMiniaturized") != 0,
+		deminiaturize:  deminiaturize,
+	}) {
+		return
+	}
+	if macSend(win, "isMiniaturized") != 0 {
+		macSend(win, "deminiaturize:", objc.ID(0))
+	}
+	macSend(win, "makeKeyAndOrderFront:", objc.ID(0))
+	p.ensureWindowFirstResponder(win)
+}
+
+func (p *macNativePlatform) handleAppActivated() {
+	p.ensureMainWindowKey(false)
+	if app := macApplication(); app != 0 {
+		if win := p.mainWindow(); win != 0 && macSend(app, "keyWindow") == win {
+			p.ensureWindowFirstResponder(win)
+		}
+	}
+	p.publish()
+	p.notifyWake()
+}
+
+func (p *macNativePlatform) handleReopen() {
+	app := macApplication()
+	if app == 0 || p.filePickerOpen.Load() || macSend(app, "modalWindow") != 0 {
+		return
+	}
+	if macSend(app, "isHidden") != 0 {
+		macSend(app, "unhide:", objc.ID(0))
+	}
+	win := p.mainWindow()
+	if win == 0 {
+		return
+	}
+	if macSend(win, "isMiniaturized") != 0 {
+		macSend(win, "deminiaturize:", objc.ID(0))
+	}
+	macSend(win, "makeKeyAndOrderFront:", objc.ID(0))
+	p.ensureWindowFirstResponder(win)
+	p.publish()
+	p.notifyWake()
+}
+
+func (p *macNativePlatform) handleWindowNotification(notification objc.ID) {
+	if notification != 0 && p.window != 0 {
+		if obj := macSend(notification, "object"); obj != 0 && obj != p.window {
+			return
+		}
+	}
+	p.publish()
+	p.notifyWake()
 }
 
 // chromeVisible reads the immutable published state without copying the control
@@ -398,6 +580,16 @@ func (p *macNativePlatform) mainWindow() objc.ID {
 		return p.window
 	}
 	app := macApplication()
+	glfwClass := macClass("GLFWWindow")
+	if windows := macSend(app, "windows"); windows != 0 && glfwClass != 0 {
+		count := int(macSend(windows, "count"))
+		for i := 0; i < count; i++ {
+			win := macSend(windows, "objectAtIndex:", uintptr(i))
+			if win != 0 && macSend(win, "isKindOfClass:", glfwClass) != 0 {
+				return win
+			}
+		}
+	}
 	if win := macSend(app, "keyWindow"); win != 0 {
 		return win
 	}
@@ -431,9 +623,11 @@ func (p *macNativePlatform) Show(activate bool) {
 					macSend(win, "deminiaturize:", objc.ID(0))
 				}
 				macSend(win, "makeKeyAndOrderFront:", objc.ID(0))
+				p.ensureWindowFirstResponder(win)
 			}
 		}
 		p.publish()
+		p.notifyWake()
 	})
 }
 func (p *macNativePlatform) Invoke(action string) error {

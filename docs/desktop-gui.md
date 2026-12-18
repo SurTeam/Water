@@ -23,6 +23,8 @@ Ebitengine 的 Water 维护副本位于 `third_party/ebiten`，具体差异见�
 
 macOS 最小化恢复调用返回不代表动画及事件处理完成；AppKit/Dock 可在后续事件读取中暂时阻塞主线程。原生对照也可复现，不能把恢复期查询延迟等同于 CPU 开销或保证固定恢复时长。
 
+macOS 无边框主窗口在应用激活（`NSApplicationDidBecomeActiveNotification`、`NSApplicationDidUnhideNotification`）时，若应用已处于激活态、无 modal 窗口或原生文件选择器打开且当前无 `keyWindow`，会自动将主 `GLFWWindow` 设为 key & front 并确保 `firstResponder` 指向 `contentView`（普通激活不强行还原已最小化窗口，非激活测试实例不抢焦）；通过 Dock/Spotlight/Launcher 重新唤起（`applicationShouldHandleReopen:hasVisibleWindows:`，挂接在现有 `GLFWApplicationDelegate` 上并保持该 delegate）时会 unhide、deminiaturize 并前置主窗口。窗口 key、occlusion 与 deminiaturize 通知以及可见性快照从不可见翻回可见时都会立即刷新状态并唤醒渲染帧，避免恢复首帧停留在旧失焦画面。
+
 圆角由透明窗口、缓存 shader 和 macOS layer clipping 实现；仅真正全屏使用方角，最大化/铺满仍保留配置圆角。UI 尺寸、标题栏和 tabs 按配置及字体度量计算，布局和弹窗原则见 [界面布局与交互](ui-design.md)。
 
 macOS 标题栏与侧栏空白区域共用同一命中：单击拖动窗口，双击铺满当前屏幕的可见区域或恢复。侧栏上的连接、workspace、Agent 等控件仍优先于这层空白表面。铺满后仍可拖动；`isZoomed` 只表示当前帧等于屏幕的 zoom 帧，不再拦截系统拖动。窗口换到更矮的屏幕且高度超出该屏幕时，高度收到该屏幕 `visibleFrame` 内，宽度和水平位置不变；高度本可放下时不强制把上下边弹回可视区。全屏和最小化不做这次收缩。

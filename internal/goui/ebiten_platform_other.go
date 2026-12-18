@@ -14,7 +14,7 @@ type otherNativePlatform struct {
 	canQuitServer bool
 }
 
-func newNativePlatform(emit func(string), canQuitServer bool) (nativePlatform, error) {
+func newNativePlatform(emit func(string), _ func(), canQuitServer bool) (nativePlatform, error) {
 	return &otherNativePlatform{emit: emit, canQuitServer: canQuitServer}, nil
 }
 func (p *otherNativePlatform) Update(goconfig.AppConfig) {}

@@ -700,6 +700,13 @@ func (w *EbitengineWindow) Update() error {
 				w.Invalidate()
 			default:
 			}
+		}, func() {
+			select {
+			case <-w.done:
+				return
+			default:
+			}
+			w.invalidateOutput()
 		}, w.quitServer != nil)
 		if err != nil {
 			return err
