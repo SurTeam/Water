@@ -59,7 +59,7 @@ ANSI parser 的普通 ASCII run 批量写入 cells，保留前景/背景、宽�
 | CSI 20 t / 21 t | OSC icon label / window title replies; title stacks use CSI 22/23 t |
 | CSI ?996 n / ?2031 h/l | Light/dark query and configured-theme change notifications |
 | DCS $q ... ST | Current SGR attributes, cursor style, protection and scroll margins |
-| DCS +q ... ST | Hex-encoded terminal-name, 256-color and direct-RGB capability queries |
+| DCS +q ... ST | Hex-encoded terminal-name, 256-color and direct-RGB (`RGB`/`Tc`) capability queries; batched queries continue past unknown items |
 | OSC 7 ; file URI ST | Current directory metadata, exposed per grid by `water ctl ui snapshot` |
 | OSC 52 ; c ; base64 ST | Copy UTF-8 text to the system clipboard; empty data clears it |
 
@@ -78,8 +78,10 @@ temporary GUI/server are closed.
 
 Water displays static Kitty RGB/RGBA/PNG streams (including compressed chunks,
 default `f=32` raw RGBA when `f` is omitted with `s`/`v`, negative `z`-index
-underlays drawn behind terminal text, `d=z`/`d=Z` z-index deletion, and Unicode
-placeholders), iTerm2 inline images and Sixel. Images follow their buffer's
+underlays drawn behind terminal text, `d=a/A`/`i/I`/`r/R`/`z/Z`/`c/C`/`p/P`/`x/X`/`y/Y`
+deletion, and Unicode placeholders), iTerm2 inline images (including
+`doNotMoveCursor=1` and wrapped/unpadded base64) and Sixel (up to 1024 color
+registers). Images follow their buffer's
 history, retain their cell height when partially visible, and disappear when their
 last covered row expires. Overlapping placements render in deterministic `(z, ID)`
 order, and a new full-coverage placement at the same buffer and `z`-index evicts

@@ -140,4 +140,12 @@ func TestCursorStyleAndCapabilityReports(t *testing.T) {
 	if got := string(bytes.Join(e.TakeResponses(), nil)); got != "\x1bP1$r5 q\x1b\\" {
 		t.Fatal("cursor style not current", got)
 	}
+	// Batched XTGETTCAP with an unknown capability first must continue answering
+	// subsequent known capabilities (including boolean Tc).
+	e.Write([]byte("\x1bP+q5375;5463;524742\x1b\\"))
+	got = string(bytes.Join(e.TakeResponses(), nil))
+	want := "\x1bP0+r\x1b\\\x1bP1+r5463\x1b\\\x1bP1+r524742=38\x1b\\"
+	if got != want {
+		t.Fatalf("batched XTGETTCAP = %q, want %q", got, want)
+	}
 }

@@ -699,7 +699,7 @@ func (g *graphicsState) handleIterm(term *xterm.Terminal, payload []byte) int {
 	if string(options["inline"]) != "1" {
 		return 0
 	}
-	raw, err := base64.StdEncoding.DecodeString(string(rest[colon+1:]))
+	raw, err := decodeGraphicsBase64(stripBase64Whitespace(rest[colon+1:]))
 	if err != nil {
 		return 0
 	}
@@ -723,7 +723,23 @@ func (g *graphicsState) handleIterm(term *xterm.Terminal, payload []byte) int {
 	}
 	id := g.allocateProtocolID()
 	g.store(id, decoded, placement, false, [2]int{})
+	if string(options["doNotMoveCursor"]) == "1" {
+		return 0
+	}
 	return placement.height
+}
+
+func stripBase64Whitespace(data []byte) []byte {
+	if bytes.IndexAny(data, " \t\r\n") < 0 {
+		return data
+	}
+	out := make([]byte, 0, len(data))
+	for _, b := range data {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func parseSemicolonOptions(raw []byte) map[string][]byte {
@@ -780,7 +796,7 @@ func decodeSixel(payload []byte) *decodedImage {
 	}
 	data := payload[q+1:]
 	canvas := newSixelCanvas()
-	var colors [256][4]byte
+	var colors [1024][4]byte
 	for i := range colors {
 		colors[i] = [4]byte{255, 255, 255, 255}
 	}
@@ -797,8 +813,8 @@ func decodeSixel(payload []byte) *decodedImage {
 		case '#':
 			number, used := sixelNumber(data[i+1:])
 			if number >= 0 {
-				if number > 255 {
-					number = 255
+				if number >= len(colors) {
+					number = len(colors) - 1
 				}
 				colorIndex = number
 			}
@@ -1165,21 +1181,51 @@ func (g *graphicsState) deleteKitty(term *xterm.Terminal, params []byte) {
 		}
 	case 'z', 'Z':
 		targetZ := signedIntParam(params, 'z', 0)
+		g.deleteMatchingPlacements(term, mode == 'Z', func(p *imagePlacement) bool {
+			return p.zIndex == targetZ
+		})
+	case 'c', 'C':
 		buf := term.Buffer()
-		for id, record := range g.images {
-			kept := record.placements[:0]
-			for _, p := range record.placements {
-				if p.buffer == buf && p.zIndex == targetZ {
-					p.dispose()
-				} else {
-					kept = append(kept, p)
-				}
+		col, row := term.CursorX(), buf.YBase+term.CursorY()
+		g.deleteMatchingPlacements(term, mode == 'C', func(p *imagePlacement) bool {
+			return col >= p.column && col < p.column+p.width && row >= p.row() && row < p.row()+p.height
+		})
+	case 'p', 'P':
+		buf := term.Buffer()
+		col := maxInt(intParam(params, 'x', 1)-1, 0)
+		row := buf.YBase + maxInt(intParam(params, 'y', 1)-1, 0)
+		g.deleteMatchingPlacements(term, mode == 'P', func(p *imagePlacement) bool {
+			return col >= p.column && col < p.column+p.width && row >= p.row() && row < p.row()+p.height
+		})
+	case 'x', 'X':
+		col := maxInt(intParam(params, 'x', 1)-1, 0)
+		g.deleteMatchingPlacements(term, mode == 'X', func(p *imagePlacement) bool {
+			return col >= p.column && col < p.column+p.width
+		})
+	case 'y', 'Y':
+		buf := term.Buffer()
+		row := buf.YBase + maxInt(intParam(params, 'y', 1)-1, 0)
+		g.deleteMatchingPlacements(term, mode == 'Y', func(p *imagePlacement) bool {
+			return row >= p.row() && row < p.row()+p.height
+		})
+	}
+}
+
+func (g *graphicsState) deleteMatchingPlacements(term *xterm.Terminal, freeData bool, match func(*imagePlacement) bool) {
+	buf := term.Buffer()
+	for id, record := range g.images {
+		kept := record.placements[:0]
+		for _, p := range record.placements {
+			if p != nil && p.buffer == buf && p.marker != nil && !p.marker.IsDisposed && match(p) {
+				p.dispose()
+			} else {
+				kept = append(kept, p)
 			}
-			record.placements = kept
-			if mode == 'Z' && len(kept) == 0 && !record.unicodePlaceholder {
-				g.storedBytes -= len(record.rgba)
-				delete(g.images, id)
-			}
+		}
+		record.placements = kept
+		if freeData && len(kept) == 0 && !record.unicodePlaceholder {
+			g.storedBytes -= len(record.rgba)
+			delete(g.images, id)
 		}
 	}
 }

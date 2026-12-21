@@ -113,17 +113,29 @@ func (h *InputHandler) requestTermcap(data string, _ *Params) bool {
 	if len(data) > 4096 {
 		return true
 	}
+	caps := map[string]string{
+		"TN":     h.optionsService.Options.TermName,
+		"name":   h.optionsService.Options.TermName,
+		"Co":     "256",
+		"colors": "256",
+		"RGB":    "8",
+		"Tc":     "",
+	}
 	for i, nameHex := range strings.Split(data, ";") {
 		if i >= 64 {
 			break
 		}
 		name, err := hex.DecodeString(nameHex)
-		value, ok := map[string]string{"TN": h.optionsService.Options.TermName, "name": h.optionsService.Options.TermName, "Co": "256", "colors": "256", "RGB": "8"}[string(name)]
+		value, ok := caps[string(name)]
 		if err != nil || !ok {
 			h.coreService.TriggerDataEvent("\x1bP0+r\x1b\\", false, false)
-			break
+			continue
 		}
-		h.coreService.TriggerDataEvent("\x1bP1+r"+nameHex+"="+hex.EncodeToString([]byte(value))+"\x1b\\", false, false)
+		if value == "" {
+			h.coreService.TriggerDataEvent("\x1bP1+r"+nameHex+"\x1b\\", false, false)
+		} else {
+			h.coreService.TriggerDataEvent("\x1bP1+r"+nameHex+"="+hex.EncodeToString([]byte(value))+"\x1b\\", false, false)
+		}
 	}
 	return true
 }

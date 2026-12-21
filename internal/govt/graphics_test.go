@@ -378,3 +378,50 @@ func TestKittyDefaultsToRGBA32WhenFormatOmittedWithDimensions(t *testing.T) {
 		t.Fatalf("unexpected default-RGBA32 image: %+v", s.Images)
 	}
 }
+
+func TestKittyDeleteByCursorCellColumnAndRow(t *testing.T) {
+	e := New(20, 6, 100)
+	defer e.Close()
+	e.SetCellSize(8, 16)
+
+	// Place three 2x1 images at (row=1,col=1), (row=2,col=5), (row=4,col=9).
+	e.Write([]byte("\x1b[1;1H\x1b_Ga=T,i=1,f=100,c=2,r=1,C=1;" + tinyPNG(t) + "\x1b\\"))
+	e.Write([]byte("\x1b[2;5H\x1b_Ga=T,i=2,f=100,c=2,r=1,C=1;" + tinyPNG(t) + "\x1b\\"))
+	e.Write([]byte("\x1b[4;9H\x1b_Ga=T,i=3,f=100,c=2,r=1,C=1;" + tinyPNG(t) + "\x1b\\"))
+	if got := len(e.Snapshot().Images); got != 3 {
+		t.Fatalf("initial images = %d, want 3", got)
+	}
+
+	// d=C deletes the image under the cursor (row=1, col=2).
+	e.Write([]byte("\x1b[1;2H\x1b_Ga=d,d=C\x1b\\"))
+	if got := len(e.Snapshot().Images); got != 2 {
+		t.Fatalf("after d=C: images = %d, want 2", got)
+	}
+
+	// d=P at (x=5, y=2) deletes the second image.
+	e.Write([]byte("\x1b_Ga=d,d=P,x=5,y=2\x1b\\"))
+	if got := len(e.Snapshot().Images); got != 1 {
+		t.Fatalf("after d=P: images = %d, want 1", got)
+	}
+
+	// d=Y at y=4 deletes the third image.
+	e.Write([]byte("\x1b_Ga=d,d=Y,y=4\x1b\\"))
+	if got := len(e.Snapshot().Images); got != 0 || e.ImageBytes() != 0 {
+		t.Fatalf("after d=Y: images = %d bytes = %d", len(e.Snapshot().Images), e.ImageBytes())
+	}
+}
+
+func TestItermDoNotMoveCursorAndWrappedBase64(t *testing.T) {
+	e := New(20, 6, 100)
+	defer e.Close()
+	b64 := tinyPNG(t)
+	wrapped := b64[:4] + "\n" + b64[4:]
+	e.Write([]byte("\x1b[2;3H\x1b]1337;File=inline=1;width=2;height=2;doNotMoveCursor=1:" + wrapped + "\x07"))
+	s := e.Snapshot()
+	if len(s.Images) != 1 {
+		t.Fatalf("images = %d, want 1", len(s.Images))
+	}
+	if s.CursorY != 1 || s.CursorX != 2 {
+		t.Fatalf("doNotMoveCursor moved cursor to (%d,%d), want (2,1)", s.CursorX, s.CursorY)
+	}
+}
