@@ -333,3 +333,48 @@ func TestAltScreenEnterAndErasePreservesFollowingImageInSameChunk(t *testing.T) 
 		t.Fatalf("images after alt-screen enter+erase+image = %d, want 1", got)
 	}
 }
+
+func TestKittyNegativeZIndexOrderingOcclusionAndDelete(t *testing.T) {
+	e := New(20, 6, 100)
+	defer e.Close()
+	e.SetCellSize(8, 16)
+
+	// Place a foreground (z=0) image first, then a background (z=-1) image at the
+	// same cell. Different z-indices must not evict each other, and snapshots
+	// must sort by ZIndex ascending (underlay first).
+	e.Write([]byte("\x1b[1;1H\x1b_Ga=T,i=1,f=100,c=2,r=2,C=1;" + tinyPNG(t) + "\x1b\\"))
+	e.Write([]byte("\x1b[1;1H\x1b_Ga=T,i=2,z=-1,f=100,c=2,r=2,C=1;" + tinyPNG(t) + "\x1b\\"))
+	s := e.Snapshot()
+	if len(s.Images) != 2 {
+		t.Fatalf("images = %d, want 2", len(s.Images))
+	}
+	if s.Images[0].ZIndex != -1 || s.Images[1].ZIndex != 0 {
+		t.Fatalf("unexpected z-order: %+v", []int32{s.Images[0].ZIndex, s.Images[1].ZIndex})
+	}
+
+	// Overwriting at the same z=-1 must evict the older z=-1 frame while keeping z=0.
+	e.Write([]byte("\x1b[1;1H\x1b_Ga=T,i=3,z=-1,f=100,c=2,r=2,C=1;" + tinyPNG(t) + "\x1b\\"))
+	s = e.Snapshot()
+	if len(s.Images) != 2 || s.Images[0].ZIndex != -1 || s.Images[1].ZIndex != 0 {
+		t.Fatalf("after z=-1 overwrite: images = %d z = %v", len(s.Images), s.Images)
+	}
+
+	// d=Z,z=-1 deletes only z=-1 placements and frees their image data.
+	e.Write([]byte("\x1b_Ga=d,d=Z,z=-1\x1b\\"))
+	s = e.Snapshot()
+	if len(s.Images) != 1 || s.Images[0].ZIndex != 0 {
+		t.Fatalf("after d=Z,z=-1: images = %+v", s.Images)
+	}
+}
+
+func TestKittyDefaultsToRGBA32WhenFormatOmittedWithDimensions(t *testing.T) {
+	e := New(20, 6, 100)
+	defer e.Close()
+	e.SetCellSize(8, 16)
+	raw := []byte{10, 20, 30, 255}
+	e.Write([]byte("\x1b_Ga=T,z=-1,s=1,v=1,C=1;" + base64.StdEncoding.EncodeToString(raw) + "\x1b\\"))
+	s := e.Snapshot()
+	if len(s.Images) != 1 || s.Images[0].ZIndex != -1 || !bytes.Equal(s.Images[0].RGBA, raw) {
+		t.Fatalf("unexpected default-RGBA32 image: %+v", s.Images)
+	}
+}

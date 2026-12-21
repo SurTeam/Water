@@ -76,16 +76,19 @@ temporary GUI/server are closed.
 
 ## 图像与粘贴
 
-Water displays static Kitty RGB/RGBA/PNG streams (including compressed chunks and
-Unicode placeholders), iTerm2 inline images and Sixel. Images follow their buffer's
+Water displays static Kitty RGB/RGBA/PNG streams (including compressed chunks,
+default `f=32` raw RGBA when `f` is omitted with `s`/`v`, negative `z`-index
+underlays drawn behind terminal text, `d=z`/`d=Z` z-index deletion, and Unicode
+placeholders), iTerm2 inline images and Sixel. Images follow their buffer's
 history, retain their cell height when partially visible, and disappear when their
-last covered row expires. Overlapping placements render in deterministic creation
-order, and a new full-coverage placement on the same buffer evicts occluded older
-placements so animated image frames stay bounded. Scaled terminal images use linear
-filtering while 1:1 placements remain pixel-exact. Kitty screen deletion preserves
-history; `kitten icat --clear-all` also removes historical images. `kitten icat`
-negotiates stream transfer; shared-memory and temporary-file transfer are not
-advertised. Advanced Kitty animation and relative placements are not implemented.
+last covered row expires. Overlapping placements render in deterministic `(z, ID)`
+order, and a new full-coverage placement at the same buffer and `z`-index evicts
+occluded older placements so animated image frames stay bounded. Scaled terminal
+images use linear filtering while 1:1 placements remain pixel-exact. Kitty screen
+deletion preserves history; `kitten icat --clear-all` also removes historical
+images. `kitten icat` negotiates stream transfer; shared-memory and temporary-file
+transfer are not advertised. Advanced Kitty animation and relative placements are
+not implemented.
 
 During GUI rendering, in-place row updates preserve their previous row texture slot
 so hitting the per-frame rasterization deadline displays the previous frame instead

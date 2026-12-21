@@ -46,6 +46,7 @@ type TerminalImage struct {
 	ClipColumn   int
 	ClipWidth    int
 	ClipHeight   int
+	ZIndex       int32
 }
 
 type decodedImage struct {
@@ -65,6 +66,7 @@ type imagePlacement struct {
 	sourceY      int
 	sourceWidth  int
 	sourceHeight int
+	zIndex       int32
 }
 
 func (p *imagePlacement) dispose() {
@@ -607,6 +609,16 @@ func decodeKittyImage(raw, params []byte) *decodedImage {
 			return nil
 		}
 		return decodeRawImage(raw, int(width), int(height), 4)
+	case 0:
+		// Kitty defaults f=32 (raw RGBA) when f is omitted and s/v are supplied.
+		if width, okw := paramUint(params, 's'); okw {
+			if height, okh := paramUint(params, 'v'); okh {
+				if decoded := decodeRawImage(raw, int(width), int(height), 4); decoded != nil {
+					return decoded
+				}
+			}
+		}
+		return decodeEncodedImage(raw)
 	default:
 		return decodeEncodedImage(raw)
 	}
@@ -995,7 +1007,7 @@ func (g *graphicsState) evictOccluded(incoming *imagePlacement) {
 		if existing == nil || existing.marker == nil || existing.marker.IsDisposed {
 			return false
 		}
-		if existing.buffer != incoming.buffer {
+		if existing.buffer != incoming.buffer || existing.zIndex != incoming.zIndex {
 			return true
 		}
 		oldRow, oldCol := existing.row(), existing.column
@@ -1050,6 +1062,7 @@ func (g *graphicsState) newPlacement(term *xterm.Terminal, imageWidth, imageHeig
 	placement.sourceY = sourceY
 	placement.sourceWidth = sourceWidth
 	placement.sourceHeight = sourceHeight
+	placement.zIndex = signedIntParam(params, 'z', 0)
 	if id, ok := paramUint(params, 'p'); ok {
 		placement.placementID = id
 	}
@@ -1149,6 +1162,24 @@ func (g *graphicsState) deleteKitty(term *xterm.Terminal, params []byte) {
 		if mode == 'I' {
 			g.storedBytes -= len(record.rgba)
 			delete(g.images, id)
+		}
+	case 'z', 'Z':
+		targetZ := signedIntParam(params, 'z', 0)
+		buf := term.Buffer()
+		for id, record := range g.images {
+			kept := record.placements[:0]
+			for _, p := range record.placements {
+				if p.buffer == buf && p.zIndex == targetZ {
+					p.dispose()
+				} else {
+					kept = append(kept, p)
+				}
+			}
+			record.placements = kept
+			if mode == 'Z' && len(kept) == 0 && !record.unicodePlaceholder {
+				g.storedBytes -= len(record.rgba)
+				delete(g.images, id)
+			}
 		}
 	}
 }
@@ -1270,6 +1301,10 @@ func (g *graphicsState) snapshot(term *xterm.Terminal, rows []Row) []TerminalIma
 	}
 	slices.SortStableFunc(out, func(a, b TerminalImage) int {
 		switch {
+		case a.ZIndex < b.ZIndex:
+			return -1
+		case a.ZIndex > b.ZIndex:
+			return 1
 		case a.ID < b.ID:
 			return -1
 		case a.ID > b.ID:
@@ -1284,9 +1319,11 @@ func (g *graphicsState) snapshot(term *xterm.Terminal, rows []Row) []TerminalIma
 func terminalImageFromRecord(record *imageRecord, row, column, width, height int, placement *imagePlacement) TerminalImage {
 	sourceX, sourceY := 0, 0
 	sourceWidth, sourceHeight := record.width, record.height
+	var zIndex int32
 	if placement != nil {
 		sourceX, sourceY = placement.sourceX, placement.sourceY
 		sourceWidth, sourceHeight = placement.sourceWidth, placement.sourceHeight
+		zIndex = placement.zIndex
 	}
 	return TerminalImage{
 		ID:           record.renderID,
@@ -1301,6 +1338,7 @@ func terminalImageFromRecord(record *imageRecord, row, column, width, height int
 		SourceWidth:  maxInt(sourceWidth, 1),
 		SourceHeight: maxInt(sourceHeight, 1),
 		RGBA:         record.rgba,
+		ZIndex:       zIndex,
 	}
 }
 
@@ -1348,6 +1386,18 @@ func intParam(params []byte, key byte, fallback int) int {
 		return fallback
 	}
 	return int(value)
+}
+
+func signedIntParam(params []byte, key byte, fallback int32) int32 {
+	raw := paramValue(params, key)
+	if len(raw) == 0 {
+		return fallback
+	}
+	value, err := strconv.ParseInt(string(raw), 10, 32)
+	if err != nil {
+		return fallback
+	}
+	return int32(value)
 }
 
 func firstParamByte(params []byte, key, fallback byte) byte {

@@ -2,6 +2,7 @@ package goui
 
 import (
 	"image"
+	"image/color"
 	"image/draw"
 	"math"
 	"sort"
@@ -85,12 +86,13 @@ type nativeTerminalStyle struct {
 }
 
 type nativeTerminalTexture struct {
-	rows        map[int]nativeRowTexture
-	images      map[uint64]*ebiten.Image
-	style       nativeTerminalStyle
-	surface     *ebiten.Image
-	nextRow     int
-	asciiGlyphs [4]asciiGlyphTable
+	rows          map[int]nativeRowTexture
+	images        map[uint64]*ebiten.Image
+	style         nativeTerminalStyle
+	surface       *ebiten.Image
+	nextRow       int
+	asciiGlyphs   [4]asciiGlyphTable
+	transparentBg bool
 }
 
 // Match content before recycling any texture: scrolling moves unchanged rows
@@ -307,6 +309,13 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 	}
 	rowCount := min(snap.Rows, len(snap.RowsData), (r.Dy()+lh-1)/lh)
 	width, height := max(1, snap.Cols*cw), max(1, rowCount*lh)
+	hasUnderlayImage := false
+	for _, graphic := range snap.Images {
+		if graphic.ZIndex < 0 {
+			hasUnderlayImage = true
+			break
+		}
+	}
 	if style != cache.style || cache.surface == nil || cache.surface.Bounds().Size() != image.Pt(width, height) {
 		if cache.surface != nil {
 			cache.surface.Deallocate()
@@ -325,9 +334,17 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		cache.asciiGlyphs = [4]asciiGlyphTable{}
 		v.cache = map[int]preparedRow{}
 		cache.style = style
+		cache.transparentBg = hasUnderlayImage
 	}
 	endMatch := traceNativeWork("terminal.row_match")
 	recycleNativeRows(cache, v, snap.RowsData[:rowCount])
+	if cache.transparentBg != hasUnderlayImage {
+		cache.transparentBg = hasUnderlayImage
+		for y, row := range cache.rows {
+			row.dirty = true
+			cache.rows[y] = row
+		}
+	}
 	if endMatch != nil {
 		endMatch()
 	}
@@ -358,7 +375,11 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			rasterRows++
 			target := rendered.image
 			top := target.Bounds().Min.Y
-			target.Fill(v.Theme.Background)
+			if hasUnderlayImage {
+				target.Fill(color.RGBA{})
+			} else {
+				target.Fill(v.Theme.Background)
+			}
 			for _, bg := range prepared.backgrounds {
 				nativeRect(target, image.Rect(bg.startColumn*cw, top, (bg.startColumn+bg.spanColumns)*cw, top+lh), bg.color)
 			}
@@ -417,22 +438,8 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		defer endComposite()
 	}
 	nativeRect(dst, r, v.Theme.Background)
-	for y := 0; y < rowCount; y++ {
-		rendered := cache.rows[y]
-		if rendered.image == nil || (rendered.dirty && !rendered.painted) {
-			continue
-		}
-		op := &ebiten.DrawImageOptions{}
-		op.GeoM.Translate(float64(r.Min.X), float64(r.Min.Y+y*lh))
-		dst.DrawImage(rendered.image, op)
-		if left, right, ok := selectionColumnsForSnapshot(snap, selection, y); ok {
-			clr := v.Theme.Selection
-			clr.A = 100
-			nativeRect(dst, image.Rect(r.Min.X+left*cw, r.Min.Y+y*lh, r.Min.X+(right+1)*cw, r.Min.Y+(y+1)*lh), clr)
-		}
-	}
 	visibleImages := map[uint64]bool{}
-	for _, graphic := range snap.Images {
+	drawGraphic := func(graphic govt.TerminalImage) {
 		visibleImages[graphic.ID] = true
 		tex := cache.images[graphic.ID]
 		if tex == nil && graphic.PixelWidth > 0 && graphic.PixelHeight > 0 && len(graphic.RGBA) == graphic.PixelWidth*graphic.PixelHeight*4 {
@@ -441,7 +448,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			cache.images[graphic.ID] = tex
 		}
 		if tex == nil {
-			continue
+			return
 		}
 		source := image.Rect(graphic.SourceX, graphic.SourceY, graphic.SourceX+graphic.SourceWidth, graphic.SourceY+graphic.SourceHeight).Intersect(tex.Bounds())
 		if source.Empty() {
@@ -459,11 +466,37 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		if graphic.ClipWidth > 0 && graphic.ClipHeight > 0 {
 			clip := image.Rect(r.Min.X+graphic.ClipColumn*cw, r.Min.Y+graphic.ClipRow*lh, r.Min.X+(graphic.ClipColumn+graphic.ClipWidth)*cw, r.Min.Y+(graphic.ClipRow+graphic.ClipHeight)*lh).Intersect(dst.Bounds())
 			if clip.Empty() {
-				continue
+				return
 			}
 			imageDst = dst.SubImage(clip).(*ebiten.Image)
 		}
 		imageDst.DrawImage(tex.SubImage(source).(*ebiten.Image), op)
+	}
+	if hasUnderlayImage {
+		for _, graphic := range snap.Images {
+			if graphic.ZIndex < 0 {
+				drawGraphic(graphic)
+			}
+		}
+	}
+	for y := 0; y < rowCount; y++ {
+		rendered := cache.rows[y]
+		if rendered.image == nil || (rendered.dirty && !rendered.painted) {
+			continue
+		}
+		op := &ebiten.DrawImageOptions{}
+		op.GeoM.Translate(float64(r.Min.X), float64(r.Min.Y+y*lh))
+		dst.DrawImage(rendered.image, op)
+		if left, right, ok := selectionColumnsForSnapshot(snap, selection, y); ok {
+			clr := v.Theme.Selection
+			clr.A = 100
+			nativeRect(dst, image.Rect(r.Min.X+left*cw, r.Min.Y+y*lh, r.Min.X+(right+1)*cw, r.Min.Y+(y+1)*lh), clr)
+		}
+	}
+	for _, graphic := range snap.Images {
+		if graphic.ZIndex >= 0 {
+			drawGraphic(graphic)
+		}
 	}
 	for id, tex := range cache.images {
 		if !visibleImages[id] {
