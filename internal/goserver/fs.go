@@ -36,6 +36,7 @@ func (s *Server) fsList(ss *session, msg goprotocol.WireMessage) error {
 	var p struct {
 		Path       string `json:"path"`
 		MaxEntries int    `json:"max_entries"`
+		ShowHidden bool   `json:"show_hidden"`
 	}
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
 		return err
@@ -60,19 +61,27 @@ func (s *Server) fsList(ss *session, msg goprotocol.WireMessage) error {
 	var digestParts []string
 	for _, e := range dirEntries {
 		name := e.Name()
-		if name == ".git" || name == ".DS_Store" {
+		if !p.ShowHidden && strings.HasPrefix(name, ".") {
 			continue
 		}
 		var sz int64
 		var modNano int64
-		if info, err := e.Info(); err == nil {
+		entryPath := filepath.Join(dir, name)
+		isDir := e.IsDir()
+		if e.Type()&os.ModeSymlink != 0 {
+			if info, err := os.Stat(entryPath); err == nil {
+				isDir = info.IsDir()
+				sz = info.Size()
+				modNano = info.ModTime().UnixNano()
+			}
+		} else if info, err := e.Info(); err == nil {
 			sz = info.Size()
 			modNano = info.ModTime().UnixNano()
 		}
 		entry := fsListEntry{
 			Name:            name,
-			Path:            filepath.Join(dir, name),
-			IsDir:           e.IsDir(),
+			Path:            entryPath,
+			IsDir:           isDir,
 			Size:            sz,
 			ModTimeUnixNano: modNano,
 		}

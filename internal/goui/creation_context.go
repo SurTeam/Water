@@ -14,7 +14,7 @@ func (c *WorkspaceClient) SetWorkspaceDefaultCWD(wsID uuid.UUID, dir string) {
 	}
 	dir = strings.TrimSpace(dir)
 	if dir != "" {
-		dir = filepath.Clean(dir)
+		dir = cleanBrowserPath(dir)
 	}
 	c.mu.Lock()
 	if c.workspaceDefaultCWD == nil {

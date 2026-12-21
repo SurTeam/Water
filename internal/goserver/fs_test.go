@@ -37,6 +37,9 @@ func TestFSRPCListStatRead(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, ".git"), 0755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("SECRET=1"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	helloPath := filepath.Join(root, "hello.md")
 	content := []byte("# Hello Remote\n0123456789")
 	if err := os.WriteFile(helloPath, content, 0644); err != nil {
@@ -51,10 +54,20 @@ func TestFSRPCListStatRead(t *testing.T) {
 		t.Fatalf("fs.list failed: %v", err)
 	}
 	if len(listResp.Entries) != 2 || listResp.Entries[0].Name != "sub" || !listResp.Entries[0].IsDir || listResp.Entries[1].Name != "hello.md" || listResp.Entries[1].IsDir {
-		t.Fatalf("unexpected fs.list entries: %+v", listResp.Entries)
+		t.Fatalf("unexpected fs.list entries (hidden should be excluded by default): %+v", listResp.Entries)
 	}
 	if listResp.Digest == "" {
 		t.Fatal("expected non-empty fs.list digest")
+	}
+
+	var hiddenResp struct {
+		Entries []fsListEntry `json:"entries"`
+	}
+	if err := client.CallTimeout("fs.list", map[string]any{"path": root, "show_hidden": true}, &hiddenResp, 3*time.Second); err != nil {
+		t.Fatalf("fs.list show_hidden=true failed: %v", err)
+	}
+	if len(hiddenResp.Entries) != 4 {
+		t.Fatalf("expected 4 entries with show_hidden=true (.git, sub, .env, hello.md), got %+v", hiddenResp.Entries)
 	}
 
 	var statResp struct {
@@ -101,5 +114,26 @@ func TestFSRPCListStatRead(t *testing.T) {
 
 	if err := client.CallTimeout("fs.list", map[string]any{"path": "relative/path"}, &listResp, 3*time.Second); err == nil {
 		t.Fatal("expected relative path rejected by fs.list")
+	}
+
+	// Symlinked directories should be reported with is_dir=true so the file browser can navigate into them.
+	targetDir := t.TempDir()
+	linkDir := filepath.Join(root, "linked-dir")
+	if err := os.Symlink(targetDir, linkDir); err == nil {
+		if err := client.CallTimeout("fs.list", map[string]any{"path": root}, &listResp, 3*time.Second); err != nil {
+			t.Fatalf("fs.list with symlink failed: %v", err)
+		}
+		foundLink := false
+		for _, ent := range listResp.Entries {
+			if ent.Name == "linked-dir" {
+				foundLink = true
+				if !ent.IsDir {
+					t.Fatalf("expected symlinked directory linked-dir to report is_dir=true, got %+v", ent)
+				}
+			}
+		}
+		if !foundLink {
+			t.Fatalf("expected linked-dir in fs.list entries: %+v", listResp.Entries)
+		}
 	}
 }

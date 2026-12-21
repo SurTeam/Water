@@ -49,6 +49,9 @@ func TestRightFilesAndPreviewOverSessionRPC(t *testing.T) {
 	if err := os.WriteFile(mdPath, []byte("# Remote Readme\nhello"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(rootDir, ".env"), []byte("TOKEN=1"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	imgPath := filepath.Join(subDir, "shot.png")
 	{
 		img := image.NewRGBA(image.Rect(0, 0, 12, 8))
@@ -82,7 +85,7 @@ func TestRightFilesAndPreviewOverSessionRPC(t *testing.T) {
 
 	st := w.ensureRightFilesForClient(view, rootDir)
 
-	// Wait for async fs.list to populate entries over session RPC.
+	// Wait for async fs.list to populate entries over session RPC (hidden .env excluded by default).
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		st.mu.Lock()
@@ -98,6 +101,44 @@ func TestRightFilesAndPreviewOverSessionRPC(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for remote fs.list entries (loading=%v, count=%d)", loading, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Toggling hidden files reveals .env over remote fs.list, and toggling again hides it.
+	w.handleFileEntryClick(view, "__toggle_hidden__")
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		st.mu.Lock()
+		n := len(st.entries)
+		loading := st.dirLoading
+		hasEnv := false
+		for _, ent := range st.entries {
+			if ent.name == ".env" {
+				hasEnv = true
+			}
+		}
+		st.mu.Unlock()
+		if !loading && n == 3 && hasEnv {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for hidden .env after toggle (loading=%v, count=%d, hasEnv=%v)", loading, n, hasEnv)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	w.handleFileEntryClick(view, "__toggle_hidden__")
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		st.mu.Lock()
+		n := len(st.entries)
+		loading := st.dirLoading
+		st.mu.Unlock()
+		if !loading && n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for hidden .env to be hidden again (loading=%v, count=%d)", loading, n)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -183,5 +224,25 @@ func TestRightFilesAndPreviewOverSessionRPC(t *testing.T) {
 			t.Fatalf("timed out waiting for remote image preview (loading=%v, kind=%v, pages=%d)", loading, kind, pages)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Transient directory error on an empty remote directory should clear on next checkForUpdates.
+	emptyDir := t.TempDir()
+	st.mu.Lock()
+	st.rootDir = emptyDir
+	st.currentDir = emptyDir
+	st.dirDigest = ""
+	st.dirError = "temporary rpc timeout"
+	st.dirLoading = false
+	st.entries = nil
+	st.mu.Unlock()
+	if !st.checkForUpdates(nil) {
+		t.Fatal("expected checkForUpdates to clear transient dirError on empty remote directory")
+	}
+	st.mu.Lock()
+	gotErr := st.dirError
+	st.mu.Unlock()
+	if gotErr != "" {
+		t.Fatalf("expected dirError cleared, got %q", gotErr)
 	}
 }

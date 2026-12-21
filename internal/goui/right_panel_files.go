@@ -87,6 +87,7 @@ type rightFilesState struct {
 	dirGen               uint64
 	dirLoading           bool
 	dirError             string
+	showHidden           bool
 	entries              []rightFileEntry
 	scroll               int
 	contentHeight        int
@@ -267,7 +268,7 @@ func (w *EbitengineWindow) watchRightFilesLoop(ctx context.Context) {
 	}
 }
 
-func readDirSnapshot(dir string) ([]rightFileEntry, string) {
+func readDirSnapshot(dir string, showHidden bool) ([]rightFileEntry, string) {
 	if dir == "" {
 		return nil, ""
 	}
@@ -279,19 +280,27 @@ func readDirSnapshot(dir string) ([]rightFileEntry, string) {
 	var digestParts []string
 	for _, e := range dirEntries {
 		name := e.Name()
-		if name == ".git" || name == ".DS_Store" {
+		if !showHidden && strings.HasPrefix(name, ".") {
 			continue
 		}
 		var sz int64
 		var modNano int64
-		if info, err := e.Info(); err == nil {
+		entryPath := filepath.Join(dir, name)
+		isDir := e.IsDir()
+		if e.Type()&os.ModeSymlink != 0 {
+			if info, err := os.Stat(entryPath); err == nil {
+				isDir = info.IsDir()
+				sz = info.Size()
+				modNano = info.ModTime().UnixNano()
+			}
+		} else if info, err := e.Info(); err == nil {
 			sz = info.Size()
 			modNano = info.ModTime().UnixNano()
 		}
 		entry := rightFileEntry{
 			name:  name,
-			path:  filepath.Join(dir, name),
-			isDir: e.IsDir(),
+			path:  entryPath,
+			isDir: isDir,
 			size:  sz,
 		}
 		if entry.isDir {
@@ -319,7 +328,7 @@ type remoteFSStat struct {
 	HasHash bool
 }
 
-func readDirSnapshotFromSession(sess *goclient.Session, dir string) ([]rightFileEntry, string, error) {
+func readDirSnapshotFromSession(sess *goclient.Session, dir string, showHidden bool) ([]rightFileEntry, string, error) {
 	if sess == nil || dir == "" {
 		return nil, "", fmt.Errorf("missing session or directory")
 	}
@@ -336,11 +345,15 @@ func readDirSnapshotFromSession(sess *goclient.Session, dir string) ([]rightFile
 	if err := sess.CallTimeout("fs.list", map[string]any{
 		"path":        dir,
 		"max_entries": maxFileBrowserEntries,
+		"show_hidden": showHidden,
 	}, &resp, 5*time.Second); err != nil {
 		return nil, "", err
 	}
 	entries := make([]rightFileEntry, 0, len(resp.Entries))
 	for _, e := range resp.Entries {
+		if !showHidden && strings.HasPrefix(e.Name, ".") {
+			continue
+		}
 		entries = append(entries, rightFileEntry{
 			name:  e.Name,
 			path:  e.Path,
@@ -437,13 +450,14 @@ func (st *rightFilesState) triggerReload(onUpdate func()) {
 	st.mu.Lock()
 	sess := st.session
 	dir := st.currentDir
+	showHidden := st.showHidden
 	st.dirGen++
 	gen := st.dirGen
 	if sess == nil {
 		st.dirLoading = false
 		st.dirError = ""
 		st.mu.Unlock()
-		all, digest := readDirSnapshot(dir)
+		all, digest := readDirSnapshot(dir, showHidden)
 		st.mu.Lock()
 		if st.dirGen == gen {
 			st.entries = all
@@ -459,7 +473,7 @@ func (st *rightFilesState) triggerReload(onUpdate func()) {
 		onUpdate()
 	}
 	go func() {
-		all, digest, err := readDirSnapshotFromSession(sess, dir)
+		all, digest, err := readDirSnapshotFromSession(sess, dir, showHidden)
 		st.mu.Lock()
 		if st.dirGen == gen {
 			st.dirLoading = false
@@ -484,11 +498,12 @@ func (st *rightFilesState) reloadEntries() {
 	st.mu.Lock()
 	sess := st.session
 	dir := st.currentDir
+	showHidden := st.showHidden
 	st.dirGen++
 	gen := st.dirGen
 	st.mu.Unlock()
 	if sess != nil {
-		all, digest, err := readDirSnapshotFromSession(sess, dir)
+		all, digest, err := readDirSnapshotFromSession(sess, dir, showHidden)
 		st.mu.Lock()
 		if st.dirGen == gen {
 			st.dirLoading = false
@@ -505,7 +520,7 @@ func (st *rightFilesState) reloadEntries() {
 		st.mu.Unlock()
 		return
 	}
-	all, digest := readDirSnapshot(dir)
+	all, digest := readDirSnapshot(dir, showHidden)
 	st.mu.Lock()
 	if st.dirGen == gen {
 		st.entries = all
@@ -1008,7 +1023,9 @@ func (st *rightFilesState) checkForUpdates(onReload func()) bool {
 	st.mu.Lock()
 	sess := st.session
 	curDir := st.currentDir
+	showHidden := st.showHidden
 	prevDigest := st.dirDigest
+	prevError := st.dirError
 	dirLoading := st.dirLoading
 	prevPath := st.previewPath
 	prevMod := st.previewModTime
@@ -1021,9 +1038,9 @@ func (st *rightFilesState) checkForUpdates(onReload func()) bool {
 	changed := false
 	if curDir != "" && !dirLoading {
 		if sess != nil {
-			if entries, digest, err := readDirSnapshotFromSession(sess, curDir); err == nil && digest != prevDigest {
+			if entries, digest, err := readDirSnapshotFromSession(sess, curDir, showHidden); err == nil && (digest != prevDigest || prevError != "") {
 				st.mu.Lock()
-				if st.session == sess && st.currentDir == curDir {
+				if st.session == sess && st.currentDir == curDir && st.showHidden == showHidden {
 					st.entries = entries
 					st.dirDigest = digest
 					st.dirError = ""
@@ -1032,12 +1049,13 @@ func (st *rightFilesState) checkForUpdates(onReload func()) bool {
 				st.mu.Unlock()
 			}
 		} else {
-			entries, digest := readDirSnapshot(curDir)
-			if digest != prevDigest {
+			entries, digest := readDirSnapshot(curDir, showHidden)
+			if digest != prevDigest || prevError != "" {
 				st.mu.Lock()
-				if st.session == nil && st.currentDir == curDir {
+				if st.session == nil && st.currentDir == curDir && st.showHidden == showHidden {
 					st.entries = entries
 					st.dirDigest = digest
+					st.dirError = ""
 					changed = true
 				}
 				st.mu.Unlock()
@@ -1209,6 +1227,15 @@ func (w *EbitengineWindow) handleFileEntryClick(c *WorkspaceClient, target strin
 		st.triggerReload(w.invalidateOutput)
 		return
 	}
+	if target == "__toggle_hidden__" {
+		st.mu.Lock()
+		st.showHidden = !st.showHidden
+		st.scroll = 0
+		st.mu.Unlock()
+		st.triggerReload(w.invalidateOutput)
+		w.invalidateOutput()
+		return
+	}
 	var found bool
 	var isDir bool
 	st.mu.Lock()
@@ -1284,12 +1311,12 @@ func workspaceNameForDir(dir string) string {
 	if dir == "" {
 		return ""
 	}
-	cleaned := filepath.Clean(dir)
+	cleaned := cleanBrowserPath(dir)
 	if isHomeDir(cleaned) {
 		return "~"
 	}
-	base := filepath.Base(cleaned)
-	if base == "" || base == "." || base == string(filepath.Separator) {
+	base := baseBrowserPath(cleaned)
+	if base == "" || base == "." || base == "/" || base == string(filepath.Separator) {
 		return ""
 	}
 	return base
@@ -1303,8 +1330,8 @@ func (w *EbitengineWindow) resolveLivePaneOSC7(c *WorkspaceClient, paneID uuid.U
 		pane.term.mu.RLock()
 		uri := pane.term.snapshot.WorkingDirectoryURI
 		pane.term.mu.RUnlock()
-		if u, err := url.Parse(uri); err == nil && u.Scheme == "file" && filepath.IsAbs(u.Path) {
-			return filepath.Clean(u.Path)
+		if u, err := url.Parse(uri); err == nil && u.Scheme == "file" && (isPOSIXStylePath(u.Path) || filepath.IsAbs(u.Path)) {
+			return cleanBrowserPath(u.Path)
 		}
 	}
 	return ""
@@ -1324,7 +1351,7 @@ func (w *EbitengineWindow) resolvePaneCWD(c *WorkspaceClient, paneID uuid.UUID) 
 	if ws := activeWorkspace(state); ws != nil {
 		if tab := activeTab(*ws); tab != nil {
 			if cwd := findPaneCWDInPaneTree(c.cachedTabTree(state, *tab), paneID); cwd != "" {
-				return filepath.Clean(cwd)
+				return cleanBrowserPath(cwd)
 			}
 		}
 	}
@@ -1411,7 +1438,7 @@ func (w *EbitengineWindow) applyWorkspaceDefaultFromPane(c *WorkspaceClient, wsI
 		if dir == "" {
 			return
 		}
-		dir = filepath.Clean(dir)
+		dir = cleanBrowserPath(dir)
 		c.SetWorkspaceDefaultCWD(wsID, dir)
 		if title := workspaceNameForDir(dir); title != "" && c.session != nil {
 			_ = c.session.DispatchAsync(map[string]any{
@@ -1448,8 +1475,12 @@ func (w *EbitengineWindow) applyWorkspaceDefaultFromPane(c *WorkspaceClient, wsI
 			// If the server only saw the outer shell's home directory while live
 			// OSC 7 already reported a specific subdirectory (e.g. ~/tmp/computer_use),
 			// prefer the live OSC 7 directory.
-			if liveOSC7 != "" && isHomeDir(chosen) && !isHomeDir(liveOSC7) {
-				chosen = liveOSC7
+			if liveOSC7 != "" {
+				if isHomeDir(chosen) && !isHomeDir(liveOSC7) {
+					chosen = liveOSC7
+				} else if rel, ok := relBrowserPath(chosen, liveOSC7); ok && rel != "." {
+					chosen = liveOSC7
+				}
 			}
 			applyDir(chosen)
 			return
@@ -1640,9 +1671,10 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	curPreviewPath := st.previewPath
 	dirLoading := st.dirLoading
 	dirError := st.dirError
+	showHidden := st.showHidden
 	st.mu.Unlock()
 
-	// Sub-header: [..] [dir path] [Refresh]
+	// Sub-header: [..] [dir path] [Hidden] [Refresh]
 	subH := w.dp(30)
 	subBar := image.Rect(body.Min.X, body.Min.Y, body.Max.X, body.Min.Y+subH)
 	nativeRect(dst, image.Rect(subBar.Min.X, subBar.Max.Y-1, subBar.Max.X, subBar.Max.Y), borderClr)
@@ -1664,18 +1696,37 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 		w.hit(c, upBtn, hitFileUp, uuid.Nil, "up")
 	}
 
-	refBtn := image.Rect(subBar.Max.X-pad-w.dp(46), btnY, subBar.Max.X-pad, btnY+btnH)
+	refLabel := c.tr("Refresh")
+	refW := max(w.dp(38), w.measureUIText(c.currentConfig().UI.UIFontFamily, 10, false, refLabel)+w.dp(10))
+	refBtn := image.Rect(subBar.Max.X-pad-refW, btnY, subBar.Max.X-pad, btnY+btnH)
 	if w.mouse.In(refBtn) {
 		w.round(dst, refBtn, w.dp(5), mixColor(panelBg, fg, .08))
 	}
-	w.centeredLabel(dst, c, refBtn, c.tr("Refresh"), 10, muted, false)
+	w.centeredLabel(dst, c, refBtn, refLabel, 10, muted, false)
 	w.hit(c, refBtn, hitFileEntry, uuid.Nil, "__refresh__")
+
+	hiddenLabel := c.tr("Hidden")
+	hiddenW := max(w.dp(38), w.measureUIText(c.currentConfig().UI.UIFontFamily, 10, showHidden, hiddenLabel)+w.dp(12))
+	hiddenBtn := image.Rect(refBtn.Min.X-w.dp(4)-hiddenW, btnY, refBtn.Min.X-w.dp(4), btnY+btnH)
+	hiddenClr := muted
+	if showHidden {
+		bgClr := mixColor(panelBg, accent, .18)
+		if w.mouse.In(hiddenBtn) {
+			bgClr = mixColor(panelBg, accent, .28)
+		}
+		w.round(dst, hiddenBtn, w.dp(5), bgClr)
+		hiddenClr = accent
+	} else if w.mouse.In(hiddenBtn) {
+		w.round(dst, hiddenBtn, w.dp(5), mixColor(panelBg, fg, .08))
+	}
+	w.centeredLabel(dst, c, hiddenBtn, hiddenLabel, 10, hiddenClr, showHidden)
+	w.hit(c, hiddenBtn, hitFileEntry, uuid.Nil, "__toggle_hidden__")
 
 	dirDisplay := baseBrowserPath(curDir)
 	if rel, ok := relBrowserPath(rootDir, curDir); ok && rel != "." {
 		dirDisplay = baseBrowserPath(rootDir) + "/" + rel
 	}
-	w.sidebarLabel(dst, c, image.Rect(upBtn.Max.X+w.dp(6), subBar.Min.Y, max(upBtn.Max.X+w.dp(6), refBtn.Min.X-w.dp(6)), subBar.Max.Y), dirDisplay, 10.5, fg, false, "left")
+	w.sidebarLabel(dst, c, image.Rect(upBtn.Max.X+w.dp(6), subBar.Min.Y, max(upBtn.Max.X+w.dp(6), hiddenBtn.Min.X-w.dp(6)), subBar.Max.Y), dirDisplay, 10.5, fg, false, "left")
 
 	listRect := image.Rect(body.Min.X, subBar.Max.Y, body.Max.X, body.Max.Y)
 	st.listRect = listRect
@@ -1726,7 +1777,11 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 				w.sidebarLabel(listImg, c, image.Rect(row.Max.X-w.dp(6)-szW, row.Min.Y, row.Max.X-w.dp(6), row.Max.Y), formatCompactSize(ent.size), 9.5, subtle, false, "right")
 				nameMaxX = row.Max.X - w.dp(10) - szW
 			}
-			w.sidebarLabel(listImg, c, image.Rect(row.Min.X+w.dp(20), row.Min.Y, max(row.Min.X+w.dp(20), nameMaxX), row.Max.Y), label, 11, fg, ent.isDir, "left")
+			nameClr := fg
+			if strings.HasPrefix(ent.name, ".") {
+				nameClr = mixColor(panelBg, fg, .72)
+			}
+			w.sidebarLabel(listImg, c, image.Rect(row.Min.X+w.dp(20), row.Min.Y, max(row.Min.X+w.dp(20), nameMaxX), row.Max.Y), label, 11, nameClr, ent.isDir, "left")
 			w.hit(c, row, hitFileEntry, uuid.Nil, ent.path)
 		}
 		y += rowH

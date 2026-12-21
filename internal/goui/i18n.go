@@ -178,7 +178,7 @@ var chineseText = map[string]string{
 	"Agent": "Agent", "Files": "文件", "Preview": "预览",
 	"+ New": "+ 新建", "Resume": "恢复会话", "No saved sessions in this directory": "当前目录没有可恢复的会话",
 	"Select a file in Files to preview it here.": "在「文件」标签页点击任意文件即可在此预览。",
-	"Empty directory": "空目录", "Binary file cannot be previewed": "二进制文件暂不支持文本预览",
+	"Empty directory": "空目录", "Loading…": "加载中…", "Hidden": "隐藏", "Binary file cannot be previewed": "二进制文件暂不支持文本预览",
 	"Default": "默认", "Compact": "压缩上下文",
 	"Click + New or Resume to start…": "请先点击「+ 新建」或「恢复会话」…",
 	"New session": "新建会话",
