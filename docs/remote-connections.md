@@ -15,9 +15,9 @@
 
 ## 当前命令与连接逻辑
 
-客户端按对象 connection 建立 session，session.open 双向判断协议、API signature 和能力，不兼容则只开放诊断。普通变更通过 dispatcher 更新模型，再用 operation/revision 与客户端投影同步；`pane.execute` 是直接返回结果的有界终端 RPC，解析目标时短暂持有命令锁，执行等待不持有全局锁，且不创建 operation；GUI 的本地导航、选择和 preview 不代替共享模型变更。
+客户端按对象 connection 建立 session，session.open 双向判断协议、API signature 和能力，不兼容则只开放诊断。普通变更通过 dispatcher 更新模型，再用 operation/revision 与客户端投影同步；`pane.execute` 是直接返回结果的有界终端 RPC，解析目标时短暂持有命令锁，执行等待不持有全局锁，且不创建 operation；`fs.list`、`fs.stat`、`fs.read` 为面向桌面客户端的只读文件系统 RPC（要求绝对路径、分块读取有界，不持全局命令锁、不写入 operation 历史、不广播快照，且不对受限浏览器 session 开放）；GUI 的本地导航、选择和 preview 不代替共享模型变更。
 
-新 tab 和 split 继承来源 pane 的实时目录，优先查询前台进程，再查询 shell；查询失败时依次使用客户端报告目录和 pane 元数据，空窗格再按 workspace 与默认目录补齐。macOS 的 `lsof` 子进程固定使用 UTF-8 locale，避免 C locale 把中文路径转成显示转义；仅接受存在的绝对目录。外部查询预算为 250ms，并避免 `lsof` 的阻塞式文件系统探测；该预算不包含前置 ioctl、后续目录校验及 shell 启动，不能视为整个创建命令的延迟上限。
+`tab.new` 和 `tab.new_in_workspace` 在所属 workspace 已设置且存在 `DefaultCWD` 时优先使用该默认目录，否则回退继承来源 pane 的实时目录；`pane.split` 始终继承来源 pane 的实时目录。来源 pane 实时目录优先查询前台进程，再查询 shell；查询失败时依次使用客户端报告目录和 pane 元数据，空窗格再按 workspace 与默认目录补齐。macOS 的 `lsof` 子进程固定使用 UTF-8 locale，避免 C locale 把中文路径转成显示转义；仅接受存在的绝对目录。外部查询预算为 250ms，并避免 `lsof` 的阻塞式文件系统探测；该预算不包含前置 ioctl、后续目录校验及 shell 启动，不能视为整个创建命令的延迟上限。
 
 `tab.new`、`tab.new_in_workspace` 和 `pane.split` 创建模型对象后若 shell 启动失败，必须撤销新 tab/pane 并恢复原 workspace/tab/pane 选择，不能遗留空窗格。回滚只恢复选择，不导入整份旧模型，以保留启动等待期间积累的终端元数据。
 

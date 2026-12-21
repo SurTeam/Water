@@ -163,3 +163,62 @@ func TestPaneDirectoryFallsBackWhenProcessUnavailable(t *testing.T) {
 		t.Fatalf("reported fallback = %q, want %q", got, reported)
 	}
 }
+
+func TestTabNewUsesWorkspaceDefaultCWDWhileSplitUsesCurrentPane(t *testing.T) {
+	cfg := goconfig.Default()
+	cfg.Shell.Program, cfg.Shell.Args = "/bin/sh", []string{"-i"}
+	s := NewWithConfig(filepath.Join(t.TempDir(), "server.sock"), cfg)
+	t.Cleanup(func() { _ = s.Close() })
+
+	defaultDir, _ := filepath.EvalSymlinks(t.TempDir())
+	paneDir, _ := filepath.EvalSymlinks(t.TempDir())
+
+	wid := s.model.CreateWorkspace("proj")
+	_, source, _ := s.model.CreateTab(wid, "source", false)
+	if _, err := s.spawnInPane(source, "", nil, s.defaultTerminalSize(), paneDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.model.SetWorkspaceDefaultCWD(wid, defaultDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// tab.new with pane_id still inherits workspace DefaultCWD, not source pane CWD.
+	rawTab, _ := json.Marshal(map[string]any{"workspace_id": wid, "pane_id": source})
+	if _, err := s.executeCommand("tab.new", rawTab); err != nil {
+		t.Fatal(err)
+	}
+	newTabPane, ok := s.model.WorkspaceActivePane(wid)
+	if !ok {
+		t.Fatal("missing active pane after tab.new")
+	}
+	if got := s.model.PaneCWD(newTabPane); got != defaultDir {
+		t.Fatalf("tab.new cwd = %q, want workspace default %q", got, defaultDir)
+	}
+
+	// pane.split still inherits the current pane's directory, not workspace DefaultCWD.
+	rawSplit, _ := json.Marshal(map[string]any{"pane_id": source, "direction": "right"})
+	res, err := s.executeCommand("pane.split", rawSplit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	splitPane := res.(map[string]any)["pane_id"].(uuid.UUID)
+	if got := s.model.PaneCWD(splitPane); got != paneDir {
+		t.Fatalf("pane.split cwd = %q, want current pane %q", got, paneDir)
+	}
+
+	// Clearing DefaultCWD restores fallback to the current pane's directory on tab.new.
+	if err := s.model.SetWorkspaceDefaultCWD(wid, ""); err != nil {
+		t.Fatal(err)
+	}
+	rawTabFallback, _ := json.Marshal(map[string]any{"workspace_id": wid, "pane_id": source})
+	if _, err := s.executeCommand("tab.new", rawTabFallback); err != nil {
+		t.Fatal(err)
+	}
+	fallbackPane, ok := s.model.WorkspaceActivePane(wid)
+	if !ok {
+		t.Fatal("missing active pane after fallback tab.new")
+	}
+	if got := s.model.PaneCWD(fallbackPane); got != paneDir {
+		t.Fatalf("fallback tab.new cwd = %q, want current pane %q", got, paneDir)
+	}
+}

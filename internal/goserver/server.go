@@ -550,6 +550,12 @@ func (s *Server) dispatch(ss *session, msg goprotocol.WireMessage) error {
 		return s.forwardUI(ss, msg)
 	case "pane.execute":
 		return s.paneExecute(ss, msg)
+	case "fs.list":
+		return s.fsList(ss, msg)
+	case "fs.stat":
+		return s.fsStat(ss, msg)
+	case "fs.read":
+		return s.fsRead(ss, msg)
 	case "terminal.replay", "terminal.snapshot":
 		var p struct {
 			TerminalID uuid.UUID `json:"terminal_id"`

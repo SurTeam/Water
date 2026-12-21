@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/color"
@@ -14,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	posixpath "path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -21,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SurTeam/Water/internal/goclient"
 	"github.com/google/uuid"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/text/v2"
@@ -76,9 +80,13 @@ type rightFileEntry struct {
 
 type rightFilesState struct {
 	mu                   sync.Mutex
+	session              *goclient.Session
 	rootDir              string
 	currentDir           string
 	dirDigest            string
+	dirGen               uint64
+	dirLoading           bool
+	dirError             string
 	entries              []rightFileEntry
 	scroll               int
 	contentHeight        int
@@ -109,7 +117,63 @@ type rightFilesState struct {
 	pdfRenderer          func(ctx context.Context, path string, maxPages int) ([]image.Image, error)
 }
 
+func isPOSIXStylePath(p string) bool {
+	return strings.HasPrefix(p, "/")
+}
+
+func cleanBrowserPath(p string) string {
+	if isPOSIXStylePath(p) {
+		return posixpath.Clean(p)
+	}
+	return filepath.Clean(p)
+}
+
+func dirBrowserPath(p string) string {
+	if isPOSIXStylePath(p) {
+		return posixpath.Dir(p)
+	}
+	return filepath.Dir(p)
+}
+
+func baseBrowserPath(p string) string {
+	if isPOSIXStylePath(p) {
+		return posixpath.Base(p)
+	}
+	return filepath.Base(p)
+}
+
+func relBrowserPath(root, target string) (string, bool) {
+	if isPOSIXStylePath(root) && isPOSIXStylePath(target) {
+		r := posixpath.Clean(root)
+		t := posixpath.Clean(target)
+		if r == t {
+			return ".", true
+		}
+		prefix := r
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if strings.HasPrefix(t, prefix) {
+			return strings.TrimPrefix(t, prefix), true
+		}
+		return "", false
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return "", false
+	}
+	return rel, true
+}
+
 func (w *EbitengineWindow) ensureRightFiles(cwd string) *rightFilesState {
+	return w.ensureRightFilesForClient(nil, cwd)
+}
+
+func (w *EbitengineWindow) ensureRightFilesForClient(c *WorkspaceClient, cwd string) *rightFilesState {
+	var sess *goclient.Session
+	if c != nil {
+		sess = c.session
+	}
 	w.chatMu.Lock()
 	if w.rightFiles == nil {
 		w.rightFiles = &rightFilesState{}
@@ -129,21 +193,51 @@ func (w *EbitengineWindow) ensureRightFiles(cwd string) *rightFilesState {
 	}
 
 	st.mu.Lock()
+	sessionChanged := st.session != sess
 	rootDir := st.rootDir
 	curDir := st.currentDir
-	st.mu.Unlock()
+	needReload := false
+	if sessionChanged {
+		st.session = sess
+		st.rootDir = ""
+		st.currentDir = ""
+		st.entries = nil
+		st.dirDigest = ""
+		st.dirError = ""
+		st.dirLoading = false
+		st.scroll = 0
+		st.previewPath = ""
+		st.previewName = ""
+		st.previewKind = previewKindNone
+		st.previewContent = ""
+		st.previewMeta = ""
+		st.previewError = ""
+		st.previewLoading = false
+		st.previewPages = nil
+		st.previewTexturesDirty = true
+		st.previewGen++
+		rootDir = ""
+		curDir = ""
+	}
 	if cwd != "" && rootDir != cwd {
-		st.mu.Lock()
 		st.rootDir = cwd
 		st.currentDir = cwd
+		st.entries = nil
+		st.dirDigest = ""
+		st.dirError = ""
 		st.scroll = 0
-		st.mu.Unlock()
-		st.reloadEntries()
+		needReload = true
 	} else if curDir == "" && cwd != "" {
-		st.mu.Lock()
 		st.currentDir = cwd
-		st.mu.Unlock()
-		st.reloadEntries()
+		st.entries = nil
+		st.dirDigest = ""
+		st.dirError = ""
+		needReload = true
+	}
+	st.mu.Unlock()
+
+	if needReload {
+		st.triggerReload(w.invalidateOutput)
 	}
 	return st
 }
@@ -217,14 +311,207 @@ func readDirSnapshot(dir string) ([]rightFileEntry, string) {
 	return all, strings.Join(digestParts, "|")
 }
 
+type remoteFSStat struct {
+	IsDir   bool
+	Size    int64
+	ModTime time.Time
+	Hash    [32]byte
+	HasHash bool
+}
+
+func readDirSnapshotFromSession(sess *goclient.Session, dir string) ([]rightFileEntry, string, error) {
+	if sess == nil || dir == "" {
+		return nil, "", fmt.Errorf("missing session or directory")
+	}
+	var resp struct {
+		Path    string `json:"path"`
+		Digest  string `json:"digest"`
+		Entries []struct {
+			Name  string `json:"name"`
+			Path  string `json:"path"`
+			IsDir bool   `json:"is_dir"`
+			Size  int64  `json:"size"`
+		} `json:"entries"`
+	}
+	if err := sess.CallTimeout("fs.list", map[string]any{
+		"path":        dir,
+		"max_entries": maxFileBrowserEntries,
+	}, &resp, 5*time.Second); err != nil {
+		return nil, "", err
+	}
+	entries := make([]rightFileEntry, 0, len(resp.Entries))
+	for _, e := range resp.Entries {
+		entries = append(entries, rightFileEntry{
+			name:  e.Name,
+			path:  e.Path,
+			isDir: e.IsDir,
+			size:  e.Size,
+		})
+	}
+	return entries, resp.Digest, nil
+}
+
+func statFileFromSession(sess *goclient.Session, target string, includeHash bool) (remoteFSStat, error) {
+	var out remoteFSStat
+	if sess == nil || target == "" {
+		return out, fmt.Errorf("missing session or path")
+	}
+	var resp struct {
+		IsDir           bool   `json:"is_dir"`
+		Size            int64  `json:"size"`
+		ModTimeUnixNano int64  `json:"mod_time_unix_nano"`
+		SHA256          string `json:"sha256"`
+	}
+	if err := sess.CallTimeout("fs.stat", map[string]any{
+		"path":           target,
+		"include_hash":   includeHash,
+		"max_hash_bytes": maxHashCheckBytes,
+	}, &resp, 5*time.Second); err != nil {
+		return out, err
+	}
+	out.IsDir = resp.IsDir
+	out.Size = resp.Size
+	if resp.ModTimeUnixNano != 0 {
+		out.ModTime = time.Unix(0, resp.ModTimeUnixNano)
+	}
+	if resp.SHA256 != "" {
+		if raw, err := hex.DecodeString(resp.SHA256); err == nil && len(raw) == sha256.Size {
+			copy(out.Hash[:], raw)
+			out.HasHash = true
+		}
+	}
+	return out, nil
+}
+
+func readFileBytesFromSession(sess *goclient.Session, target string, maxTotal int64) ([]byte, int64, time.Time, bool, error) {
+	if sess == nil || target == "" {
+		return nil, 0, time.Time{}, false, fmt.Errorf("missing session or path")
+	}
+	const chunkSize int64 = 4 * 1024 * 1024
+	var out []byte
+	var offset int64
+	var fileSize int64
+	var modTime time.Time
+	var truncated bool
+	for {
+		remaining := maxTotal - int64(len(out))
+		if remaining <= 0 {
+			break
+		}
+		want := remaining
+		if want > chunkSize {
+			want = chunkSize
+		}
+		var resp struct {
+			Size            int64  `json:"size"`
+			ModTimeUnixNano int64  `json:"mod_time_unix_nano"`
+			DataBase64      string `json:"data_base64"`
+			Truncated       bool   `json:"truncated"`
+		}
+		if err := sess.CallTimeout("fs.read", map[string]any{
+			"path":      target,
+			"offset":    offset,
+			"max_bytes": want,
+		}, &resp, 10*time.Second); err != nil {
+			return nil, 0, time.Time{}, false, err
+		}
+		fileSize = resp.Size
+		if resp.ModTimeUnixNano != 0 {
+			modTime = time.Unix(0, resp.ModTimeUnixNano)
+		}
+		chunk, err := base64.StdEncoding.DecodeString(resp.DataBase64)
+		if err != nil {
+			return nil, 0, time.Time{}, false, err
+		}
+		out = append(out, chunk...)
+		offset += int64(len(chunk))
+		truncated = resp.Truncated
+		if !resp.Truncated || len(chunk) == 0 {
+			break
+		}
+	}
+	return out, fileSize, modTime, truncated, nil
+}
+
+func (st *rightFilesState) triggerReload(onUpdate func()) {
+	st.mu.Lock()
+	sess := st.session
+	dir := st.currentDir
+	st.dirGen++
+	gen := st.dirGen
+	if sess == nil {
+		st.dirLoading = false
+		st.dirError = ""
+		st.mu.Unlock()
+		all, digest := readDirSnapshot(dir)
+		st.mu.Lock()
+		if st.dirGen == gen {
+			st.entries = all
+			st.dirDigest = digest
+		}
+		st.mu.Unlock()
+		return
+	}
+	st.dirLoading = true
+	st.dirError = ""
+	st.mu.Unlock()
+	if onUpdate != nil {
+		onUpdate()
+	}
+	go func() {
+		all, digest, err := readDirSnapshotFromSession(sess, dir)
+		st.mu.Lock()
+		if st.dirGen == gen {
+			st.dirLoading = false
+			if err != nil {
+				st.entries = nil
+				st.dirDigest = ""
+				st.dirError = err.Error()
+			} else {
+				st.entries = all
+				st.dirDigest = digest
+				st.dirError = ""
+			}
+		}
+		st.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate()
+		}
+	}()
+}
+
 func (st *rightFilesState) reloadEntries() {
 	st.mu.Lock()
+	sess := st.session
 	dir := st.currentDir
+	st.dirGen++
+	gen := st.dirGen
 	st.mu.Unlock()
+	if sess != nil {
+		all, digest, err := readDirSnapshotFromSession(sess, dir)
+		st.mu.Lock()
+		if st.dirGen == gen {
+			st.dirLoading = false
+			if err != nil {
+				st.entries = nil
+				st.dirDigest = ""
+				st.dirError = err.Error()
+			} else {
+				st.entries = all
+				st.dirDigest = digest
+				st.dirError = ""
+			}
+		}
+		st.mu.Unlock()
+		return
+	}
 	all, digest := readDirSnapshot(dir)
 	st.mu.Lock()
-	st.entries = all
-	st.dirDigest = digest
+	if st.dirGen == gen {
+		st.entries = all
+		st.dirDigest = digest
+		st.dirError = ""
+	}
 	st.mu.Unlock()
 }
 
@@ -258,6 +545,13 @@ func (st *rightFilesState) openPreviewWithNotify(path string, onUpdate func()) {
 }
 
 func (st *rightFilesState) loadPreview(path string, preserveScroll bool, onUpdate func()) {
+	st.mu.Lock()
+	sess := st.session
+	st.mu.Unlock()
+	if sess != nil {
+		st.loadRemotePreview(sess, path, preserveScroll, onUpdate)
+		return
+	}
 	info, statErr := os.Stat(path)
 	var modTime time.Time
 	var fileSize int64
@@ -496,46 +790,286 @@ func (st *rightFilesState) loadPreview(path string, preserveScroll bool, onUpdat
 	}
 }
 
-// checkForUpdates polls the current directory and open preview file on disk,
-// reloading automatically when artifacts are created or modified (e.g. from a
-// terminal build) while preserving preview scroll position.
+func (st *rightFilesState) loadRemotePreview(sess *goclient.Session, targetPath string, preserveScroll bool, onUpdate func()) {
+	ext := strings.ToLower(posixpath.Ext(targetPath))
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(targetPath))
+	}
+
+	st.mu.Lock()
+	samePath := st.previewPath == targetPath
+	st.previewPath = targetPath
+	st.previewName = baseBrowserPath(targetPath)
+	if !preserveScroll || !samePath {
+		st.previewZoom = 1.0
+		st.previewScroll = 0
+		st.previewScrollX = 0
+		st.previewPages = nil
+		st.previewContent = ""
+		st.previewError = ""
+		st.previewMeta = ""
+		st.previewTexturesDirty = true
+	} else if st.previewZoom <= 0 {
+		st.previewZoom = 1.0
+	}
+	st.previewLoading = true
+	st.previewGen++
+	gen := st.previewGen
+	renderer := st.pdfRenderer
+	if renderer == nil {
+		renderer = defaultRenderPDFPages
+	}
+	st.mu.Unlock()
+	if onUpdate != nil {
+		onUpdate()
+	}
+
+	go func() {
+		setErr := func(msg, meta string) {
+			st.mu.Lock()
+			if st.previewGen == gen {
+				st.previewKind = previewKindError
+				st.previewError = msg
+				st.previewContent = msg
+				st.previewMeta = meta
+				st.previewLoading = false
+				st.previewBinary = false
+				st.previewMarkdown = false
+				st.previewPages = nil
+				st.previewTexturesDirty = true
+			}
+			st.mu.Unlock()
+			if onUpdate != nil {
+				onUpdate()
+			}
+		}
+
+		info, statErr := statFileFromSession(sess, targetPath, true)
+		if statErr != nil {
+			setErr(statErr.Error(), "")
+			return
+		}
+		st.mu.Lock()
+		if st.previewGen != gen {
+			st.mu.Unlock()
+			return
+		}
+		st.previewModTime = info.ModTime
+		st.previewSize = info.Size
+		st.previewHash = info.Hash
+		st.previewHasHash = info.HasHash
+		st.mu.Unlock()
+
+		// 1. Image files.
+		if isPreviewImageExt(ext) {
+			if info.Size > maxImagePreviewBytes {
+				setErr(fmt.Sprintf("Image too large to preview (%s)", formatCompactSize(info.Size)), formatCompactSize(info.Size))
+				return
+			}
+			data, fileSize, _, _, err := readFileBytesFromSession(sess, targetPath, maxImagePreviewBytes)
+			if err != nil {
+				setErr(err.Error(), formatCompactSize(info.Size))
+				return
+			}
+			img, _, decErr := image.Decode(bytes.NewReader(data))
+			st.mu.Lock()
+			if st.previewGen == gen {
+				st.previewBinary = false
+				st.previewMarkdown = false
+				st.previewLoading = false
+				st.previewContent = ""
+				if decErr != nil {
+					st.previewKind = previewKindError
+					st.previewError = decErr.Error()
+					st.previewMeta = formatCompactSize(fileSize)
+					st.previewPages = nil
+				} else {
+					b := img.Bounds()
+					st.previewKind = previewKindImage
+					st.previewError = ""
+					st.previewMeta = fmt.Sprintf("%d×%d · %s", b.Dx(), b.Dy(), formatCompactSize(fileSize))
+					st.previewPages = []image.Image{img}
+				}
+				st.previewTexturesDirty = true
+			}
+			st.mu.Unlock()
+			if onUpdate != nil {
+				onUpdate()
+			}
+			return
+		}
+
+		// 2. PDF files: fetch bytes to a temporary local file and render pages.
+		if ext == ".pdf" {
+			if info.Size > maxImagePreviewBytes {
+				setErr(fmt.Sprintf("PDF too large to preview (%s)", formatCompactSize(info.Size)), formatCompactSize(info.Size))
+				return
+			}
+			data, fileSize, _, _, err := readFileBytesFromSession(sess, targetPath, maxImagePreviewBytes)
+			if err != nil {
+				setErr(err.Error(), formatCompactSize(info.Size))
+				return
+			}
+			tmpFile, err := os.CreateTemp("", "water-remote-pdf-*.pdf")
+			if err != nil {
+				setErr(err.Error(), formatCompactSize(fileSize))
+				return
+			}
+			tmpPath := tmpFile.Name()
+			_, writeErr := tmpFile.Write(data)
+			closeErr := tmpFile.Close()
+			defer os.Remove(tmpPath)
+			if writeErr != nil {
+				setErr(writeErr.Error(), formatCompactSize(fileSize))
+				return
+			}
+			if closeErr != nil {
+				setErr(closeErr.Error(), formatCompactSize(fileSize))
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			pages, err := renderer(ctx, tmpPath, maxPDFPreviewPages)
+			cancel()
+			st.mu.Lock()
+			if st.previewGen != gen {
+				st.mu.Unlock()
+				return
+			}
+			st.previewLoading = false
+			if err != nil || len(pages) == 0 {
+				st.previewKind = previewKindError
+				if err != nil {
+					st.previewError = err.Error()
+				} else {
+					st.previewError = "PDF has no renderable pages"
+				}
+				st.previewPages = nil
+				st.previewMeta = formatCompactSize(fileSize)
+				st.previewTexturesDirty = true
+			} else {
+				st.previewKind = previewKindPDF
+				st.previewError = ""
+				st.previewPages = pages
+				st.previewMeta = fmt.Sprintf("%dp · %s", len(pages), formatCompactSize(fileSize))
+				st.previewTexturesDirty = true
+			}
+			st.mu.Unlock()
+			if onUpdate != nil {
+				onUpdate()
+			}
+			return
+		}
+
+		// 3. Text / Markdown / binary files.
+		data, fileSize, _, truncated, err := readFileBytesFromSession(sess, targetPath, maxPreviewBytes)
+		if err != nil {
+			setErr(err.Error(), "")
+			return
+		}
+		st.mu.Lock()
+		if st.previewGen == gen {
+			st.previewLoading = false
+			st.previewError = ""
+			st.previewPages = nil
+			st.previewTexturesDirty = true
+			st.previewMeta = formatCompactSize(fileSize)
+			if bytes.IndexByte(data, 0) >= 0 {
+				st.previewKind = previewKindBinary
+				st.previewBinary = true
+				st.previewMarkdown = false
+				st.previewContent = ""
+			} else {
+				textVal := string(data)
+				if truncated {
+					textVal += "\n\n… (truncated)"
+				}
+				st.previewBinary = false
+				st.previewMarkdown = ext == ".md" || ext == ".markdown"
+				if st.previewMarkdown {
+					st.previewKind = previewKindMarkdown
+				} else {
+					st.previewKind = previewKindText
+				}
+				st.previewContent = textVal
+			}
+		}
+		st.mu.Unlock()
+		if onUpdate != nil {
+			onUpdate()
+		}
+	}()
+}
+
+// checkForUpdates polls the current directory and open preview file on disk
+// (or via the owning server session for remote workspaces), reloading
+// automatically when artifacts are created or modified while preserving
+// preview scroll position.
 func (st *rightFilesState) checkForUpdates(onReload func()) bool {
 	st.mu.Lock()
+	sess := st.session
 	curDir := st.currentDir
 	prevDigest := st.dirDigest
+	dirLoading := st.dirLoading
 	prevPath := st.previewPath
 	prevMod := st.previewModTime
 	prevSize := st.previewSize
 	prevHash := st.previewHash
 	prevHasHash := st.previewHasHash
+	previewLoading := st.previewLoading
 	st.mu.Unlock()
 
 	changed := false
-	if curDir != "" {
-		entries, digest := readDirSnapshot(curDir)
-		if digest != prevDigest {
-			st.mu.Lock()
-			if st.currentDir == curDir {
-				st.entries = entries
-				st.dirDigest = digest
-				changed = true
+	if curDir != "" && !dirLoading {
+		if sess != nil {
+			if entries, digest, err := readDirSnapshotFromSession(sess, curDir); err == nil && digest != prevDigest {
+				st.mu.Lock()
+				if st.session == sess && st.currentDir == curDir {
+					st.entries = entries
+					st.dirDigest = digest
+					st.dirError = ""
+					changed = true
+				}
+				st.mu.Unlock()
 			}
-			st.mu.Unlock()
+		} else {
+			entries, digest := readDirSnapshot(curDir)
+			if digest != prevDigest {
+				st.mu.Lock()
+				if st.session == nil && st.currentDir == curDir {
+					st.entries = entries
+					st.dirDigest = digest
+					changed = true
+				}
+				st.mu.Unlock()
+			}
 		}
 	}
 
-	if prevPath != "" {
-		info, err := os.Stat(prevPath)
-		if err == nil {
-			fileChanged := !info.ModTime().Equal(prevMod) || info.Size() != prevSize
-			if !fileChanged && prevHasHash && info.Size() <= maxHashCheckBytes {
-				if h, ok := fileSHA256IfSmall(prevPath, info.Size()); ok && h != prevHash {
+	if prevPath != "" && !previewLoading {
+		if sess != nil {
+			if info, err := statFileFromSession(sess, prevPath, true); err == nil {
+				fileChanged := !info.ModTime.Equal(prevMod) || info.Size != prevSize
+				if !fileChanged && prevHasHash && info.HasHash && info.Hash != prevHash {
 					fileChanged = true
 				}
+				if fileChanged {
+					st.loadPreview(prevPath, true, onReload)
+					changed = true
+				}
 			}
-			if fileChanged {
-				st.loadPreview(prevPath, true, onReload)
-				changed = true
+		} else {
+			info, err := os.Stat(prevPath)
+			if err == nil {
+				fileChanged := !info.ModTime().Equal(prevMod) || info.Size() != prevSize
+				if !fileChanged && prevHasHash && info.Size() <= maxHashCheckBytes {
+					if h, ok := fileSHA256IfSmall(prevPath, info.Size()); ok && h != prevHash {
+						fileChanged = true
+					}
+				}
+				if fileChanged {
+					st.loadPreview(prevPath, true, onReload)
+					changed = true
+				}
 			}
 		}
 	}
@@ -670,21 +1204,40 @@ func (w *EbitengineWindow) handleFileEntryClick(c *WorkspaceClient, target strin
 		return
 	}
 	ctx := w.chatContextFor(c)
-	st := w.ensureRightFiles(ctx.cwd)
+	st := w.ensureRightFilesForClient(c, ctx.cwd)
 	if target == "__refresh__" {
-		st.reloadEntries()
+		st.triggerReload(w.invalidateOutput)
 		return
 	}
-	info, err := os.Stat(target)
-	if err != nil {
+	var found bool
+	var isDir bool
+	st.mu.Lock()
+	sess := st.session
+	for _, ent := range st.entries {
+		if ent.path == target {
+			found = true
+			isDir = ent.isDir
+			break
+		}
+	}
+	st.mu.Unlock()
+	if !found && sess == nil {
+		info, err := os.Stat(target)
+		if err != nil {
+			return
+		}
+		isDir = info.IsDir()
+		found = true
+	}
+	if !found {
 		return
 	}
-	if info.IsDir() {
+	if isDir {
 		st.mu.Lock()
 		st.currentDir = target
 		st.scroll = 0
 		st.mu.Unlock()
-		st.reloadEntries()
+		st.triggerReload(w.invalidateOutput)
 		return
 	}
 	st.openPreviewWithNotify(target, w.invalidateOutput)
@@ -693,7 +1246,7 @@ func (w *EbitengineWindow) handleFileEntryClick(c *WorkspaceClient, target strin
 
 func (w *EbitengineWindow) handleFileUpClick(c *WorkspaceClient) {
 	ctx := w.chatContextFor(c)
-	st := w.ensureRightFiles(ctx.cwd)
+	st := w.ensureRightFilesForClient(c, ctx.cwd)
 	st.mu.Lock()
 	curDir := st.currentDir
 	rootDir := st.rootDir
@@ -702,20 +1255,19 @@ func (w *EbitengineWindow) handleFileUpClick(c *WorkspaceClient) {
 		return
 	}
 	// Never allow navigating above the fixed workspace root directory.
-	if filepath.Clean(curDir) == filepath.Clean(rootDir) {
+	if cleanBrowserPath(curDir) == cleanBrowserPath(rootDir) {
 		return
 	}
-	parent := filepath.Dir(curDir)
+	parent := dirBrowserPath(curDir)
 	if parent != "" && parent != curDir {
-		rel, err := filepath.Rel(rootDir, parent)
-		if err != nil || strings.HasPrefix(rel, "..") {
+		if _, ok := relBrowserPath(rootDir, parent); !ok {
 			parent = rootDir
 		}
 		st.mu.Lock()
 		st.currentDir = parent
 		st.scroll = 0
 		st.mu.Unlock()
-		st.reloadEntries()
+		st.triggerReload(w.invalidateOutput)
 	}
 }
 
@@ -816,7 +1368,7 @@ func (w *EbitengineWindow) tryOpenContextMenu(c *WorkspaceClient, p image.Point)
 				pane.term.mu.RLock()
 				mt := pane.term.snapshot.MouseTracking
 				pane.term.mu.RUnlock()
-				if mt != "" && mt != "none" && c.currentConfig().Features.MouseReporting && !ebiten.IsKeyPressed(ebiten.KeyShift) {
+				if mt != "" && !strings.EqualFold(mt, "none") && c.currentConfig().Features.MouseReporting && !ebiten.IsKeyPressed(ebiten.KeyShift) {
 					return false
 				}
 			}
@@ -946,6 +1498,12 @@ func (w *EbitengineWindow) handleContextMenuAction(c *WorkspaceClient, action st
 			_ = view.session.DispatchAsync(map[string]any{"type": "workspace.activate", "workspace_id": menu.workspaceID})
 			cmd := view.creationCommand("tab.new")
 			cmd["workspace_id"] = menu.workspaceID
+			delete(cmd, "pane_id")
+			if defDir := view.WorkspaceDefaultCWD(menu.workspaceID); defDir != "" {
+				cmd["cwd"] = defDir
+			} else {
+				delete(cmd, "cwd")
+			}
 			_ = view.session.DispatchAsync(cmd)
 		}
 		w.invalidateOutput()
@@ -1074,12 +1632,14 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 		return
 	}
 
-	st := w.ensureRightFiles(wsDefaultDir)
+	st := w.ensureRightFilesForClient(c, wsDefaultDir)
 	st.mu.Lock()
 	rootDir := st.rootDir
 	curDir := st.currentDir
 	entries := append([]rightFileEntry(nil), st.entries...)
 	curPreviewPath := st.previewPath
+	dirLoading := st.dirLoading
+	dirError := st.dirError
 	st.mu.Unlock()
 
 	// Sub-header: [..] [dir path] [Refresh]
@@ -1090,7 +1650,7 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	btnH := w.dp(20)
 	btnY := subBar.Min.Y + (subH-btnH)/2
 
-	atRoot := rootDir != "" && filepath.Clean(curDir) == filepath.Clean(rootDir)
+	atRoot := rootDir != "" && cleanBrowserPath(curDir) == cleanBrowserPath(rootDir)
 	upBtn := image.Rect(subBar.Min.X+pad, btnY, subBar.Min.X+pad+w.dp(26), btnY+btnH)
 	if !atRoot && w.mouse.In(upBtn) {
 		w.round(dst, upBtn, w.dp(5), mixColor(panelBg, fg, .08))
@@ -1111,9 +1671,9 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 	w.centeredLabel(dst, c, refBtn, c.tr("Refresh"), 10, muted, false)
 	w.hit(c, refBtn, hitFileEntry, uuid.Nil, "__refresh__")
 
-	dirDisplay := filepath.Base(curDir)
-	if rel, err := filepath.Rel(rootDir, curDir); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		dirDisplay = filepath.Base(rootDir) + "/" + rel
+	dirDisplay := baseBrowserPath(curDir)
+	if rel, ok := relBrowserPath(rootDir, curDir); ok && rel != "." {
+		dirDisplay = baseBrowserPath(rootDir) + "/" + rel
 	}
 	w.sidebarLabel(dst, c, image.Rect(upBtn.Max.X+w.dp(6), subBar.Min.Y, max(upBtn.Max.X+w.dp(6), refBtn.Min.X-w.dp(6)), subBar.Max.Y), dirDisplay, 10.5, fg, false, "left")
 
@@ -1128,7 +1688,13 @@ func (w *EbitengineWindow) drawRightFilesTab(c *WorkspaceClient, dst *ebiten.Ima
 		listImg = dst.SubImage(listRect.Intersect(dst.Bounds())).(*ebiten.Image)
 	}
 	if len(entries) == 0 {
-		w.centeredLabel(listImg, c, listRect, c.tr("Empty directory"), 11, subtle, false)
+		msg := c.tr("Empty directory")
+		if dirLoading {
+			msg = c.tr("Loading…")
+		} else if dirError != "" {
+			msg = dirError
+		}
+		w.centeredLabel(listImg, c, listRect, msg, 11, subtle, false)
 		return
 	}
 	rowH := w.dp(26)
@@ -1274,7 +1840,7 @@ func (w *EbitengineWindow) resetPreviewZoom() {
 
 func (w *EbitengineWindow) drawRightPreviewTab(c *WorkspaceClient, dst *ebiten.Image, body image.Rectangle, panelBg, fg, muted, subtle, borderClr, accent color.NRGBA) {
 	ctx := w.chatContextFor(c)
-	st := w.ensureRightFiles(ctx.cwd)
+	st := w.ensureRightFilesForClient(c, ctx.cwd)
 
 	st.mu.Lock()
 	previewPath := st.previewPath

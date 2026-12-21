@@ -1429,3 +1429,51 @@ func TestToggleRightSidebarShortcutAndSettings(t *testing.T) {
 		t.Fatal("expected second cmd-r to hide right sidebar")
 	}
 }
+
+func TestPaneContextMenuIgnoresUppercaseNoneMouseTracking(t *testing.T) {
+	model := gomodel.New()
+	wsID := model.CreateWorkspace("ws-1")
+	_, paneID, err := model.CreateTab(wsID, "shell", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	termID := uuid.New()
+	if err := model.InstallTerminal(paneID, gomodel.TerminalMeta{TerminalID: termID, ProcessName: "zsh", CWD: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := goconfig.Default()
+	cfg.Features.MouseReporting = true
+	view := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	view.state = model.Dump()
+
+	w := &EbitengineWindow{scale: 1, views: map[*WorkspaceClient]*nativeView{}}
+	paneRect := image.Rect(10, 40, 500, 600)
+	term := &terminalClient{}
+	w.view(view).panes[paneID] = nativePane{rect: paneRect, term: term, id: paneID}
+	view.hitRegions = []automationHit{{Rect: paneRect, Kind: hitPane, ID: paneID}}
+
+	// After a TUI app enables and disables mouse tracking, xterm sets
+	// MouseTrackingMode to uppercase "NONE". Right-clicking must still open the
+	// pane context menu.
+	term.snapshot.MouseTracking = "NONE"
+	if !w.tryOpenContextMenu(view, image.Pt(100, 100)) || w.contextMenu == nil || w.contextMenu.paneID != paneID {
+		t.Fatalf("expected context menu when MouseTracking=NONE, got %#v", w.contextMenu)
+	}
+
+	// Active mouse tracking still defers right-click to the terminal app.
+	w.contextMenu = nil
+	term.snapshot.MouseTracking = "VT200"
+	if w.tryOpenContextMenu(view, image.Pt(100, 100)) || w.contextMenu != nil {
+		t.Fatalf("expected context menu suppressed when MouseTracking=VT200, got %#v", w.contextMenu)
+	}
+
+	// Lowercase "none" and empty string also open the menu.
+	for _, mt := range []string{"", "none"} {
+		w.contextMenu = nil
+		term.snapshot.MouseTracking = mt
+		if !w.tryOpenContextMenu(view, image.Pt(100, 100)) || w.contextMenu == nil || w.contextMenu.paneID != paneID {
+			t.Fatalf("expected context menu when MouseTracking=%q, got %#v", mt, w.contextMenu)
+		}
+	}
+}

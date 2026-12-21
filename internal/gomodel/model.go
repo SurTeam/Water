@@ -310,6 +310,16 @@ func (m *Model) SetWorkspaceDefaultCWD(id uuid.UUID, dir string) error {
 	return nil
 }
 
+func (m *Model) WorkspaceDefaultCWD(id uuid.UUID) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	w, ok := m.workspaces[id]
+	if !ok {
+		return ""
+	}
+	return w.DefaultCWD
+}
+
 func (m *Model) RenameWorkspace(id uuid.UUID, title string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -444,6 +444,10 @@ func (s *Server) executeCommandUnlocked(kind string, raw json.RawMessage) (any, 
 			if _, _, err := s.model.ResolvePane(c.PaneID); err != nil {
 				return fail("PANE_NOT_FOUND", err)
 			}
+		}
+		if defCWD := existingAbsoluteDir(s.model.WorkspaceDefaultCWD(wid)); defCWD != "" {
+			cwd = defCWD
+		} else if c.PaneID != nil {
 			cwd = s.currentPaneDirectory(*c.PaneID, cwd)
 		} else if source, ok := s.model.WorkspaceActivePane(wid); ok {
 			cwd = s.currentPaneDirectory(source, cwd)
@@ -869,6 +873,18 @@ func (s *Server) restoreCreationSelection(before gomodel.StateDump) {
 	if before.ActiveWorkspace != nil {
 		_ = s.model.ActivateWorkspace(*before.ActiveWorkspace)
 	}
+}
+
+func existingAbsoluteDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || !filepath.IsAbs(dir) {
+		return ""
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return filepath.Clean(dir)
 }
 
 func (s *Server) currentPaneDirectory(paneID uuid.UUID, reported string) string {
