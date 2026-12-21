@@ -51,6 +51,7 @@ ANSI parser 的普通 ASCII run 批量写入 cells，保留前景/背景、宽�
 | Sequence | Behavior |
 | --- | --- |
 | CSI 18 t | Current terminal rows and columns, including after a split/resize |
+| CSI c / 0 c | Primary Device Attributes (`\x1b[?62;4c`, advertising Sixel capability) |
 | CSI 14 t / 14;2 t | Text grid / complete native window size in physical pixels |
 | CSI 15 t / 16 t / 19 t | Monitor pixels / character-cell pixels / monitor capacity in cells |
 | CSI 11 t / 13 t / 13;2 t | Window state / window position / text grid position |
@@ -78,10 +79,19 @@ temporary GUI/server are closed.
 Water displays static Kitty RGB/RGBA/PNG streams (including compressed chunks and
 Unicode placeholders), iTerm2 inline images and Sixel. Images follow their buffer's
 history, retain their cell height when partially visible, and disappear when their
-last covered row expires. Kitty screen deletion preserves history; `kitten icat
---clear-all` also removes historical images. `kitten icat` negotiates stream transfer;
-shared-memory and temporary-file transfer are not advertised. Advanced Kitty
-animation and relative placements are not implemented.
+last covered row expires. Overlapping placements render in deterministic creation
+order, and a new full-coverage placement on the same buffer evicts occluded older
+placements so animated image frames stay bounded. Scaled terminal images use linear
+filtering while 1:1 placements remain pixel-exact. Kitty screen deletion preserves
+history; `kitten icat --clear-all` also removes historical images. `kitten icat`
+negotiates stream transfer; shared-memory and temporary-file transfer are not
+advertised. Advanced Kitty animation and relative placements are not implemented.
+
+During GUI rendering, in-place row updates preserve their previous row texture slot
+so hitting the per-frame rasterization deadline displays the previous frame instead
+of blank background rows. Active DEC synchronized output (`CSI ? 2026 h` ... `l`)
+defers snapshot publication until the frame closes or a bounded 150 ms safety
+timeout expires.
 
 On macOS, the configured paste shortcut recognizes native PNG, TIFF and other image
 clipboard types and sends Ctrl+V to the foreground agent, preserving the clipboard

@@ -231,6 +231,33 @@ type terminalClient struct {
 	pendingInput   []byte
 	inputPumping   bool
 	lastForeground foregroundIdentity
+	// syncHoldUntil is owned by WorkspaceClient.Run and defers snapshot
+	// publication while DEC synchronized output (mode 2026) is active, up to
+	// synchronizedOutputTimeout.
+	syncHoldUntil time.Time
+}
+
+const synchronizedOutputTimeout = 150 * time.Millisecond
+
+func (t *terminalClient) synchronizedOutputActive() bool {
+	t.mu.RLock()
+	emu := t.emu
+	t.mu.RUnlock()
+	return emu != nil && emu.SynchronizedOutput()
+}
+
+func (t *terminalClient) syncHoldDelay(now time.Time) time.Duration {
+	if !t.synchronizedOutputActive() {
+		t.syncHoldUntil = time.Time{}
+		return 0
+	}
+	if t.syncHoldUntil.IsZero() {
+		t.syncHoldUntil = now.Add(synchronizedOutputTimeout)
+	}
+	if now.Before(t.syncHoldUntil) {
+		return t.syncHoldUntil.Sub(now)
+	}
+	return 0
 }
 
 // Grace window when transitioning from a non-Agent foreground process to an
@@ -611,13 +638,33 @@ func (c *WorkspaceClient) Run() {
 	}()
 	outstanding := false
 	var published time.Time
-	// Reused across bypass publishes so the input echo path does not allocate.
+	// Reused across publishes so the output pump does not allocate per tick.
 	echoPending := make(map[*terminalClient]bool, 1)
+	readyPending := make(map[*terminalClient]bool, 4)
 	var echoTokens tokenBucket
 	publication := time.NewTimer(time.Hour)
 	publication.Stop()
 	defer publication.Stop()
 	var publicationDue <-chan time.Time
+	var publicationAt time.Time
+	armPublication := func(now time.Time, delay time.Duration) {
+		if delay <= 0 {
+			delay = time.Millisecond
+		}
+		target := now.Add(delay)
+		if publicationDue != nil && !target.Before(publicationAt) {
+			return
+		}
+		if !publication.Stop() {
+			select {
+			case <-publication.C:
+			default:
+			}
+		}
+		publication.Reset(delay)
+		publicationDue = publication.C
+		publicationAt = target
+	}
 	publish := func() {
 		now := time.Now()
 		for term := range pending {
@@ -640,6 +687,10 @@ func (c *WorkspaceClient) Run() {
 					if term.echoCredits.Load() > 0 && term.echoQuietBytes.Load() > echoQuietByteLimit {
 						countNativeWork("count.echo_stream_suppressed", 1)
 					}
+					continue
+				}
+				if d := term.syncHoldDelay(now); d > 0 {
+					armPublication(now, d)
 					continue
 				}
 				if deadline := term.echoDeadline.Load(); echoTerm == nil || deadline < echoDeadline {
@@ -681,22 +732,38 @@ func (c *WorkspaceClient) Run() {
 		if outstanding && native != nil {
 			return
 		}
-		if len(pending) > 0 && native != nil {
-			period := time.Duration(0)
-			if native != nil {
-				period = native.frameInterval()
-			}
-			if delay := outputPublicationDelay(published, now, period); delay > 0 {
-				if publicationDue == nil {
-					publication.Reset(delay)
-					publicationDue = publication.C
+		clear(readyPending)
+		var syncDelay time.Duration
+		for term := range pending {
+			if d := term.syncHoldDelay(now); d > 0 {
+				if syncDelay == 0 || d < syncDelay {
+					syncDelay = d
 				}
+				continue
+			}
+			readyPending[term] = true
+		}
+		if len(readyPending) > 0 && native != nil {
+			period := native.frameInterval()
+			if delay := outputPublicationDelay(published, now, period); delay > 0 {
+				armPublication(now, delay)
 				return
 			}
 		}
-		outstanding = c.publishTerminalSnapshots(pending)
-		if outstanding {
-			published = now
+		if len(readyPending) > 0 || len(pending) == 0 {
+			for term := range readyPending {
+				delete(pending, term)
+			}
+			outstanding = c.publishTerminalSnapshots(readyPending)
+			for term := range readyPending {
+				pending[term] = true
+			}
+			if outstanding {
+				published = now
+			}
+		}
+		if syncDelay > 0 {
+			armPublication(now, syncDelay)
 		}
 	}
 	for pushes != nil || events != nil {
@@ -712,6 +779,7 @@ func (c *WorkspaceClient) Run() {
 			publish()
 		case <-publicationDue:
 			publicationDue = nil
+			publicationAt = time.Time{}
 			publish()
 		case <-c.snapshotWake:
 			outstanding = false

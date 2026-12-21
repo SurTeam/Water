@@ -11,6 +11,7 @@ import (
 	_ "image/png"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 
 	xterm "github.com/SurTeam/Water/internal/xterm"
@@ -975,10 +976,33 @@ func (g *graphicsState) store(id uint32, decoded *decodedImage, placement *image
 		placeholderSize:    placeholderSize,
 	}
 	if placement != nil {
+		if !unicodePlaceholder {
+			g.evictOccluded(placement)
+		}
 		record.placements = []*imagePlacement{placement}
 	}
 	g.images[id] = record
 	g.storedBytes += len(decoded.rgba)
+}
+
+func (g *graphicsState) evictOccluded(incoming *imagePlacement) {
+	if incoming == nil || incoming.marker == nil || incoming.marker.IsDisposed {
+		return
+	}
+	inRow, inCol := incoming.row(), incoming.column
+	inEndRow, inEndCol := inRow+incoming.height, inCol+incoming.width
+	g.retainPlacements(func(existing *imagePlacement) bool {
+		if existing == nil || existing.marker == nil || existing.marker.IsDisposed {
+			return false
+		}
+		if existing.buffer != incoming.buffer {
+			return true
+		}
+		oldRow, oldCol := existing.row(), existing.column
+		oldEndRow, oldEndCol := oldRow+existing.height, oldCol+existing.width
+		occluded := inRow <= oldRow && inCol <= oldCol && inEndRow >= oldEndRow && inEndCol >= oldEndCol
+		return !occluded
+	})
 }
 
 func (g *graphicsState) place(term *xterm.Terminal, id uint32, params []byte) *imagePlacement {
@@ -1244,6 +1268,16 @@ func (g *graphicsState) snapshot(term *xterm.Terminal, rows []Row) []TerminalIma
 			out = append(out, terminalImageFromRecord(record, row, placement.column, placement.width, placement.height, placement))
 		}
 	}
+	slices.SortStableFunc(out, func(a, b TerminalImage) int {
+		switch {
+		case a.ID < b.ID:
+			return -1
+		case a.ID > b.ID:
+			return 1
+		default:
+			return 0
+		}
+	})
 	return out
 }
 

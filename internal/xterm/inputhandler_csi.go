@@ -515,7 +515,11 @@ func (h *InputHandler) sendDeviceAttributesPrimary(params *Params) bool {
 	tn := h.optionsService.Options.TermName
 	switch {
 	case strings.HasPrefix(tn, "xterm"), strings.HasPrefix(tn, "rxvt-unicode"), strings.HasPrefix(tn, "screen"):
-		h.coreService.TriggerDataEvent("\x1b[?1;2c", false, false)
+		if h.optionsService.Options.VtExtensions.Sixel {
+			h.coreService.TriggerDataEvent("\x1b[?62;4c", false, false)
+		} else {
+			h.coreService.TriggerDataEvent("\x1b[?1;2c", false, false)
+		}
 	case strings.HasPrefix(tn, "linux"):
 		h.coreService.TriggerDataEvent("\x1b[?6c", false, false)
 	}

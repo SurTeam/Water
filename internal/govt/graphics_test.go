@@ -275,3 +275,61 @@ func TestGraphicsParserSupportsSplitRawC1Kitty(t *testing.T) {
 		t.Fatalf("raw C1 Kitty event = %#v",events)
 	}
 }
+
+func TestDA1AdvertisesSixelLiveOnly(t *testing.T) {
+	e := New(80, 24, 100)
+	defer e.Close()
+
+	e.WriteReplay([]byte("\x1b[c"))
+	if got := e.TakeResponses(); len(got) != 0 {
+		t.Fatalf("replay DA1 produced response %q", bytes.Join(got, nil))
+	}
+	e.Write([]byte("\x1b[c"))
+	if got := string(bytes.Join(e.TakeResponses(), nil)); got != "\x1b[?62;4c" {
+		t.Fatalf("DA1 response = %q, want %q", got, "\x1b[?62;4c")
+	}
+}
+
+func TestOverwritingSixelFrameEvictsOccludedAndOrdersSnapshots(t *testing.T) {
+	e := New(20, 6, 100)
+	defer e.Close()
+	e.SetCellSize(8, 16)
+
+	// Two full-frame sixel updates at (1,1): second completely occludes first.
+	e.Write([]byte("\x1b[1;1H\x1bPq#1;2;100;0;0~\x1b\\"))
+	firstBytes := e.ImageBytes()
+	e.Write([]byte("\x1b[1;1H\x1bPq#1;2;0;100;0~\x1b\\"))
+	s := e.Snapshot()
+	if len(s.Images) != 1 {
+		t.Fatalf("expected occluded sixel frame to be evicted, got %d images", len(s.Images))
+	}
+	if e.ImageBytes() != firstBytes {
+		t.Fatalf("stored bytes grew across overwritten frames: got %d want %d", e.ImageBytes(), firstBytes)
+	}
+	if s.Images[0].RGBA[0] != 0 || s.Images[0].RGBA[1] != 255 {
+		t.Fatalf("expected latest green pixel, got %v", s.Images[0].RGBA[:4])
+	}
+
+	// Non-occluded placements must be returned in ascending render ID order.
+	e.Write([]byte("\x1b[2;1H\x1bPq#1;2;0;0;100~\x1b\\"))
+	e.Write([]byte("\x1b[3;1H\x1bPq#1;2;100;100;0~\x1b\\"))
+	s = e.Snapshot()
+	if len(s.Images) != 3 {
+		t.Fatalf("images = %d, want 3", len(s.Images))
+	}
+	for i := 1; i < len(s.Images); i++ {
+		if s.Images[i].ID <= s.Images[i-1].ID {
+			t.Fatalf("images not in ascending ID order: %+v", s.Images)
+		}
+	}
+}
+
+func TestAltScreenEnterAndErasePreservesFollowingImageInSameChunk(t *testing.T) {
+	e := New(20, 6, 100)
+	defer e.Close()
+	e.SetCellSize(8, 16)
+	e.Write([]byte("\x1b[?1049h\x1b[2J\x1b_Ga=T,i=15,f=100;" + tinyPNG(t) + "\x1b\\"))
+	if got := len(e.Snapshot().Images); got != 1 {
+		t.Fatalf("images after alt-screen enter+erase+image = %d, want 1", got)
+	}
+}

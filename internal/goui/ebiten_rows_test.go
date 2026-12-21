@@ -116,3 +116,38 @@ func BenchmarkRecycleNativeRows(b *testing.B) {
 		})
 	}
 }
+
+func TestRecycleNativeRowsPreservesInPlacePaintedSlots(t *testing.T) {
+	// In-place updates (such as full-screen animations) must keep their own
+	// previously painted slot so hitting rasterDeadline displays the previous
+	// frame rather than flashing blank rows.
+	cache := nativeTerminalTexture{rows: map[int]nativeRowTexture{
+		0: {hash: 10, painted: true},
+		1: {hash: 20, painted: true},
+		2: {hash: 30, painted: true},
+	}}
+	v := &TerminalView{cache: map[int]preparedRow{0: {hash: 10}, 1: {hash: 20}, 2: {hash: 30}}}
+	recycleNativeRows(&cache, v, []govt.Row{{Hash: 11}, {Hash: 21}, {Hash: 31}})
+	for y := 0; y < 3; y++ {
+		slot := cache.rows[y]
+		if !slot.dirty || !slot.painted {
+			t.Fatalf("in-place row %d = %+v, want dirty=true painted=true", y, slot)
+		}
+	}
+
+	// When row 2 scrolls into row 1 and row 2 receives row 0's recycled slot,
+	// row 2 must NOT be marked painted (its texture belongs to a different row).
+	cache = nativeTerminalTexture{rows: map[int]nativeRowTexture{
+		0: {hash: 10, painted: true},
+		1: {hash: 20, painted: true},
+		2: {hash: 30, painted: true},
+	}}
+	v = &TerminalView{cache: map[int]preparedRow{0: {hash: 10}, 1: {hash: 20}, 2: {hash: 30}}}
+	recycleNativeRows(&cache, v, []govt.Row{{Hash: 20}, {Hash: 30}, {Hash: 40}})
+	if cache.rows[0].dirty || !cache.rows[0].painted || cache.rows[1].dirty || !cache.rows[1].painted {
+		t.Fatalf("scrolled matched rows lost painted state: %+v", cache.rows)
+	}
+	if !cache.rows[2].dirty || cache.rows[2].painted {
+		t.Fatalf("reassigned slot for row 2 = %+v, want dirty=true painted=false", cache.rows[2])
+	}
+}

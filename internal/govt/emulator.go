@@ -127,6 +127,7 @@ type Emulator struct {
 	clipboardWrite       []byte
 	clipboardMu          sync.Mutex
 	colorSchemeUpdates   atomic.Bool
+	synchronizedOutput   atomic.Bool
 	backgroundOverridden atomic.Bool
 }
 
@@ -147,7 +148,7 @@ func New(cols, rows, scrollback int) *Emulator {
 			xterm.WithCols(cols),
 			xterm.WithRows(rows),
 			xterm.WithScrollback(scrollback),
-			xterm.WithVtExtensions(xterm.VtExtensions{KittyKeyboard: true}),
+			xterm.WithVtExtensions(xterm.VtExtensions{KittyKeyboard: true, Sixel: true}),
 		),
 	}
 	e.term.SetPreserveScrollbackOnErase(true)
@@ -221,11 +222,11 @@ func (e *Emulator) write(p []byte, replay bool) {
 		_, _ = e.term.Write(p)
 		e.suppressResponses = previous
 		e.colorSchemeUpdates.Store(e.term.DecPrivateModes().ColorSchemeUpdates)
+		e.synchronizedOutput.Store(e.term.DecPrivateModes().SynchronizedOutput)
 		e.mu.Unlock()
 		return
 	}
 
-	e.applyGraphicsEraseLocked(p)
 	e.linkParser.feed(p)
 
 	events := e.graphics.parser.feed(p)
@@ -239,7 +240,9 @@ func (e *Emulator) write(p []byte, replay bool) {
 			end = len(p)
 		}
 		if end > consumed {
-			_, _ = e.term.Write(p[consumed:end])
+			chunk := p[consumed:end]
+			_, _ = e.term.Write(chunk)
+			e.applyGraphicsEraseLocked(chunk)
 		}
 		rows, response := e.graphics.handle(e.term, event)
 		if len(response) > 0 {
@@ -256,11 +259,18 @@ func (e *Emulator) write(p []byte, replay bool) {
 		consumed = end
 	}
 	if consumed < len(p) {
-		_, _ = e.term.Write(p[consumed:])
+		tail := p[consumed:]
+		_, _ = e.term.Write(tail)
+		e.applyGraphicsEraseLocked(tail)
 	}
 	e.suppressResponses = previous
 	e.colorSchemeUpdates.Store(e.term.DecPrivateModes().ColorSchemeUpdates)
+	e.synchronizedOutput.Store(e.term.DecPrivateModes().SynchronizedOutput)
 	e.mu.Unlock()
+}
+
+func (e *Emulator) SynchronizedOutput() bool {
+	return e.synchronizedOutput.Load()
 }
 
 func (e *Emulator) canFastWriteOrdinary(p []byte) bool {

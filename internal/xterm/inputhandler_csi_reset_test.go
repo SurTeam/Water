@@ -96,6 +96,21 @@ func TestCSIPrimaryDeviceAttributes(t *testing.T) {
 	}
 }
 
+func TestCSIPrimaryDeviceAttributesSixel(t *testing.T) {
+	for _, seq := range []string{"\x1b[c", "\x1b[0c"} {
+		term := New(WithCols(20), WithRows(3), WithVtExtensions(VtExtensions{Sixel: true}))
+		defer term.Dispose()
+
+		var data []string
+		term.OnData(func(s string) { data = append(data, s) })
+
+		term.WriteString(seq)
+		if len(data) != 1 || data[0] != "\x1b[?62;4c" {
+			t.Fatalf("%q: DA1 response = %q, want %q", seq, data, "\x1b[?62;4c")
+		}
+	}
+}
+
 // TestCSISecondaryDeviceAttributes covers CSI > Ps c (DA2).
 func TestCSISecondaryDeviceAttributes(t *testing.T) {
 	term := New(WithCols(20), WithRows(3))

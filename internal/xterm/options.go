@@ -136,6 +136,7 @@ type VtExtensions struct {
 	ColorSchemeQuery         *bool `json:"colorSchemeQuery,omitempty"` // default true
 	Win32InputMode           bool  `json:"win32InputMode"`
 	KittySgrBoldFaintControl *bool `json:"kittySgrBoldFaintControl,omitempty"` // default true
+	Sixel                    bool  `json:"sixel,omitempty"`
 }
 
 // colorSchemeQueryEnabled returns whether the color scheme query extension is enabled.

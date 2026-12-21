@@ -68,9 +68,10 @@ func (w *EbitengineWindow) terminalFaces(c *WorkspaceClient) []text.Face {
 }
 
 type nativeRowTexture struct {
-	hash  uint64
-	image *ebiten.Image
-	dirty bool
+	hash    uint64
+	image   *ebiten.Image
+	dirty   bool
+	painted bool
 }
 type nativeTerminalStyle struct {
 	fontFamily     string
@@ -138,6 +139,10 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 		}
 	}
 	matches, unused := matchNativeRows(rows, cache.rows)
+	unusedSlot := make(map[int]bool, len(unused))
+	for _, index := range unused {
+		unusedSlot[index] = true
+	}
 	next := make(map[int]nativeRowTexture, len(rows))
 	prepared := make(map[int]preparedRow, len(rows))
 	for y, index := range matches {
@@ -146,13 +151,42 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 			if row, ok := v.cache[index]; ok {
 				prepared[y] = row
 			}
-		} else if len(unused) > 0 {
-			index, unused = unused[len(unused)-1], unused[:len(unused)-1]
-			// The image can be overwritten, but its old content cannot be used.
-			texture := cache.rows[index]
+		} else if unusedSlot[y] {
+			// Keep row y's own previous texture slot when updating in place so
+			// a rasterDeadline break displays the previous frame instead of
+			// flashing blank background rows.
+			delete(unusedSlot, y)
+			texture := cache.rows[y]
 			texture.dirty = true
 			next[y] = texture
-			if row, ok := v.cache[index]; ok {
+			if row, ok := v.cache[y]; ok {
+				row.hash = ^rows[y].Hash
+				prepared[y] = row
+			}
+		}
+	}
+	remaining := unused[:0]
+	for _, index := range unused {
+		if unusedSlot[index] {
+			remaining = append(remaining, index)
+		}
+	}
+	for y, index := range matches {
+		if index >= 0 {
+			continue
+		}
+		if _, ok := next[y]; ok {
+			continue
+		}
+		if len(remaining) > 0 {
+			slot := remaining[len(remaining)-1]
+			remaining = remaining[:len(remaining)-1]
+			// Reassigned from another row: its old content must not be drawn.
+			texture := cache.rows[slot]
+			texture.dirty = true
+			texture.painted = false
+			next[y] = texture
+			if row, ok := v.cache[slot]; ok {
 				row.hash = ^rows[y].Hash
 				prepared[y] = row
 			}
@@ -368,7 +402,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 					nativeRect(target, image.Rect(bounds.Min.X, top+lh/2, bounds.Max.X, top+lh/2+1), fg)
 				}
 			}
-			cache.rows[y] = nativeRowTexture{hash: row.Hash, image: target}
+			cache.rows[y] = nativeRowTexture{hash: row.Hash, image: target, painted: true}
 		}
 	}
 	if endRaster != nil {
@@ -385,7 +419,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 	nativeRect(dst, r, v.Theme.Background)
 	for y := 0; y < rowCount; y++ {
 		rendered := cache.rows[y]
-		if rendered.dirty || rendered.image == nil {
+		if rendered.image == nil || (rendered.dirty && !rendered.painted) {
 			continue
 		}
 		op := &ebiten.DrawImageOptions{}
@@ -414,8 +448,12 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			source = tex.Bounds()
 		}
 		op := &ebiten.DrawImageOptions{}
+		destW, destH := graphic.Width*cw, graphic.Height*lh
+		if source.Dx() != destW || source.Dy() != destH {
+			op.Filter = ebiten.FilterLinear
+		}
 		op.GeoM.Translate(float64(-source.Min.X), float64(-source.Min.Y))
-		op.GeoM.Scale(float64(graphic.Width*cw)/float64(source.Dx()), float64(graphic.Height*lh)/float64(source.Dy()))
+		op.GeoM.Scale(float64(destW)/float64(source.Dx()), float64(destH)/float64(source.Dy()))
 		op.GeoM.Translate(float64(r.Min.X+graphic.Column*cw), float64(r.Min.Y+graphic.Row*lh))
 		imageDst := dst
 		if graphic.ClipWidth > 0 && graphic.ClipHeight > 0 {

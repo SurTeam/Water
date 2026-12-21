@@ -314,3 +314,37 @@ func TestSnapshotPublicationSerializesWithClose(t *testing.T) {
 		t.Fatal("snapshot publication deadlocked closing terminal")
 	}
 }
+
+func TestSynchronizedOutputHoldsPublicationUntilEndOrTimeout(t *testing.T) {
+	emu := govt.New(20, 4, 100)
+	defer emu.Close()
+	term := &terminalClient{emu: emu}
+
+	now := time.Now()
+	if d := term.syncHoldDelay(now); d != 0 {
+		t.Fatalf("unsynchronized terminal returned hold delay %v", d)
+	}
+
+	emu.Write([]byte("\x1b[?2026h\x1b[2J\x1b[Hpartial"))
+	if !emu.SynchronizedOutput() {
+		t.Fatal("emulator did not report synchronized output active")
+	}
+	d := term.syncHoldDelay(now)
+	if d <= 0 || d > synchronizedOutputTimeout {
+		t.Fatalf("active sync hold delay = %v, want (0, %v]", d, synchronizedOutputTimeout)
+	}
+	if d2 := term.syncHoldDelay(now.Add(synchronizedOutputTimeout)); d2 != 0 {
+		t.Fatalf("expired sync hold delay = %v, want 0", d2)
+	}
+
+	// Resetting mode 2026 releases the hold immediately.
+	term.syncHoldUntil = time.Time{}
+	_ = term.syncHoldDelay(now)
+	emu.Write([]byte("\x1b[?2026l"))
+	if emu.SynchronizedOutput() {
+		t.Fatal("emulator still reported synchronized output active after CSI ? 2026 l")
+	}
+	if d := term.syncHoldDelay(now.Add(time.Millisecond)); d != 0 || !term.syncHoldUntil.IsZero() {
+		t.Fatalf("completed sync frame retained hold: delay=%v until=%v", d, term.syncHoldUntil)
+	}
+}
