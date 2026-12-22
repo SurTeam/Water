@@ -19,6 +19,8 @@ func (t *Terminal) storeLocked(ev goprotocol.TerminalEvent) {
 	default:
 		t.flushScanHoldLocked(ev.Size, ev.Seq)
 		t.replay = append(t.replay, ev)
+		t.primarySegmentBytes = 0
+		t.primarySegmentEscape = false
 	}
 }
 
@@ -224,7 +226,7 @@ func (t *Terminal) resetPrimarySegmentLocked() {
 	for i := len(t.replay) - 1; i >= 0; i-- {
 		ev := t.replay[i]
 		if ev.Kind != goprotocol.OutputEvent {
-			continue
+			break
 		}
 		data := ev.Data
 		newline := bytes.LastIndexByte(data, '\n')
@@ -247,57 +249,69 @@ func (t *Terminal) shrinkPrimaryRedrawsLocked(limit int) {
 	t.primaryRedrawCheck = false
 	defer t.resetPrimarySegmentLocked()
 
-	total := 0
-	var lastSeq uint64
-	var lastSize goprotocol.TerminalSize
-	hasEscape := false
-	for _, ev := range t.replay {
-		if ev.Kind != goprotocol.OutputEvent {
+	// Compact each contiguous run of OutputEvents independently so non-Output
+	// event barriers (ResizeEvent, ExitEvent) stay in strictly monotonic Seq
+	// order and geometry boundaries are never crossed.
+	var next []goprotocol.TerminalEvent
+	for i := 0; i < len(t.replay); {
+		if t.replay[i].Kind != goprotocol.OutputEvent {
+			if next != nil {
+				next = append(next, t.replay[i])
+			}
+			i++
 			continue
 		}
-		total += len(ev.Data)
-		lastSeq = ev.Seq
-		lastSize = ev.Size
-		if !hasEscape && bytes.Contains(ev.Data, []byte{0x1b}) {
-			hasEscape = true
+		start := i
+		total := 0
+		hasEscape := false
+		var lastSeq uint64
+		var lastSize goprotocol.TerminalSize
+		for i < len(t.replay) && t.replay[i].Kind == goprotocol.OutputEvent {
+			ev := t.replay[i]
+			total += len(ev.Data)
+			lastSeq = ev.Seq
+			lastSize = ev.Size
+			if !hasEscape && bytes.Contains(ev.Data, []byte{0x1b}) {
+				hasEscape = true
+			}
+			i++
 		}
-	}
-	// Plain scrollback lines are kept whole. Once escaped redraws push the
-	// primary buffer past one screen, compact each oversized escape segment
-	// without dropping the newline-delimited lines around it.
-	if !hasEscape || total <= limit || lastSeq == 0 {
-		return
-	}
-	var buf bytes.Buffer
-	buf.Grow(min(total, limit*2))
-	for _, ev := range t.replay {
-		if ev.Kind == goprotocol.OutputEvent {
+		// Plain scrollback lines are kept whole. Once escaped redraws push the
+		// run past one screen, compact each oversized escape segment without
+		// dropping the newline-delimited lines around it.
+		if !hasEscape || total <= limit || lastSeq == 0 {
+			if next != nil {
+				next = append(next, t.replay[start:i]...)
+			}
+			continue
+		}
+		var buf bytes.Buffer
+		buf.Grow(min(total, limit*2))
+		for _, ev := range t.replay[start:i] {
 			buf.Write(ev.Data)
 		}
-	}
-	compacted := compactRedrawSegments(buf.Bytes(), limit)
-	if len(compacted) == total {
-		return
-	}
-	replaced := false
-	next := make([]goprotocol.TerminalEvent, 0, len(t.replay))
-	for _, ev := range t.replay {
-		if ev.Kind != goprotocol.OutputEvent {
-			next = append(next, ev)
+		compacted := compactRedrawSegments(buf.Bytes(), limit)
+		if len(compacted) == total {
+			if next != nil {
+				next = append(next, t.replay[start:i]...)
+			}
 			continue
 		}
-		if replaced {
-			continue
+		if next == nil {
+			next = make([]goprotocol.TerminalEvent, start, len(t.replay))
+			copy(next, t.replay[:start])
 		}
+		ev := t.replay[start]
 		ev.Data = compacted
 		ev.Seq = lastSeq
 		if lastSize.Columns > 0 {
 			ev.Size = lastSize
 		}
 		next = append(next, ev)
-		replaced = true
 	}
-	t.replay = next
+	if next != nil {
+		t.replay = next
+	}
 }
 
 func (t *Terminal) accountLocked() {

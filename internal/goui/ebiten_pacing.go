@@ -33,23 +33,17 @@ const echoBypassRate = 60
 // tokenBucket is a bounded-rate gate with capacity one. It is owned by the
 // pump goroutine, so it needs no locking.
 type tokenBucket struct {
-	tokens float64
-	last   time.Time
+	last time.Time
+	used bool
 }
 
 func (b *tokenBucket) take(now time.Time) bool {
-	if b.last.IsZero() {
-		// Capacity one, starting full: a single burst is allowed, then the
-		// sustained rate is echoBypassRate.
-		b.tokens = 1
-	} else {
-		b.tokens = min(1, b.tokens+now.Sub(b.last).Seconds()*echoBypassRate)
-	}
-	b.last = now
-	if b.tokens < 1 {
+	// Round up to whole nanoseconds. Denials never move the refill time.
+	const interval = (time.Second + echoBypassRate - 1) / echoBypassRate
+	if b.used && now.Sub(b.last) < interval {
 		return false
 	}
-	b.tokens--
+	b.last, b.used = now, true
 	return true
 }
 

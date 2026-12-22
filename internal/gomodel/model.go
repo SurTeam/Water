@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -177,6 +178,9 @@ func (n *Node) ResizeAtPath(path []bool, ratio float32) bool {
 }
 
 func clampRatio(v float32) float32 {
+	if math.IsNaN(float64(v)) {
+		return 0.5
+	}
 	if v < 0.05 {
 		return 0.05
 	}
@@ -760,11 +764,14 @@ func (m *Model) AdjustSplit(tabID uuid.UUID, path []bool, delta float32) error {
 	if node == nil || node.Leaf != nil {
 		return errors.New("split not found")
 	}
+	if math.IsNaN(float64(delta)) {
+		return errors.New("invalid split delta")
+	}
 	ratio := node.Ratio
-	if ratio < .05 || ratio > .95 {
+	if math.IsNaN(float64(ratio)) || ratio < .05 || ratio > .95 {
 		ratio = .5
 	}
-	node.Ratio = min(float32(.95), max(float32(.05), ratio+delta))
+	node.Ratio = clampRatio(ratio + delta)
 	m.bump()
 	return nil
 }

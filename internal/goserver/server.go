@@ -33,7 +33,7 @@ type Server struct {
 	Revision                string
 	InstanceID              uuid.UUID
 	commandMu               sync.Mutex
-	recovery                *recoveryLease
+	recovery                atomic.Pointer[recoveryLease]
 	lastRecovery            uuid.UUID
 	Config                  goconfig.AppConfig
 	agentRevision           uint64
@@ -373,6 +373,9 @@ func (s *Server) handleBinaryInput(ss *session, frame *goprotocol.TerminalInputF
 	}
 	// Browser sessions are authenticated before opened. WT5 input is the binary
 	// equivalent of the already permitted terminal.send_bytes command.
+	if s.recoveryActive() {
+		return errors.New("server recovery is in progress")
+	}
 	if frame.TerminalID == uuid.Nil {
 		return errors.New("terminal input requires a terminal id")
 	}
@@ -427,7 +430,7 @@ func (s *Server) dispatch(ss *session, msg goprotocol.WireMessage) error {
 			return errors.New("diagnostic session requires a GUI descriptor")
 		}
 		s.commandMu.Lock()
-		busy := s.recovery != nil && time.Now().Before(s.recovery.expires)
+		busy := s.recoveryActiveLocked()
 		if busy {
 			s.commandMu.Unlock()
 			return errors.New("server recovery is in progress")

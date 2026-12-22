@@ -43,3 +43,20 @@ func TestWriteFrameStopsOnWriterFailure(t *testing.T) {
 		t.Fatal("writeFrame ignored a short writer failure")
 	}
 }
+
+type negativeWriter struct{ writes int }
+
+func (w *negativeWriter) Write([]byte) (int, error) {
+	w.writes++
+	return -1, nil
+}
+
+func TestWriteFrameRejectsNegativeShortWrite(t *testing.T) {
+	writer := &negativeWriter{}
+	if err := writeFrame(writer, kindWriteBinary, []byte("x")); err == nil {
+		t.Fatal("writeFrame accepted negative short write")
+	}
+	if writer.writes != 1 {
+		t.Fatalf("expected immediate failure on negative write, got %d writes", writer.writes)
+	}
+}

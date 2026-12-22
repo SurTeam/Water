@@ -59,86 +59,68 @@ func collectLeafBounds(n *Node, bounds paneBounds, out *[]leafBounds) {
 	}
 }
 
-const geometryEpsilon float32 = 0.0001
-
-func intervalGap(a0,a1,b0,b1 float32) float32 {
-	if a1 < b0 {
-		return b0-a1
-	}
-	if b1 < a0 {
-		return a0-b1
-	}
-	return 0
-}
-
-type directionScore struct {
-	primary float32
-	cross float32
-	center float32
-}
-
-func scoreLess(a,b directionScore) bool {
-	if math.Abs(float64(a.primary-b.primary)) > 1e-7 {
-		return a.primary < b.primary
-	}
-	if math.Abs(float64(a.cross-b.cross)) > 1e-7 {
-		return a.cross < b.cross
-	}
-	return a.center < b.center
-}
-
-func directionalScore(candidate,current paneBounds,direction string)(directionScore,bool){
-	var primary,cross float32
+// Both children inherit the same split coordinate from collectLeafBounds.
+// An exact shared edge excludes diagonal panes that touch only at a corner.
+func directionalScore(candidate, current paneBounds, direction string) (float32, bool) {
+	overlapX := max(current.left, candidate.left) < min(current.right, candidate.right)
+	overlapY := max(current.top, candidate.top) < min(current.bottom, candidate.bottom)
+	var adjacent bool
 	switch direction {
 	case "left":
-		if candidate.right > current.left+geometryEpsilon { return directionScore{},false }
-		primary=(current.left-candidate.right)
-		cross=intervalGap(candidate.top,candidate.bottom,current.top,current.bottom)
+		adjacent = candidate.right == current.left && overlapY
 	case "right":
-		if candidate.left < current.right-geometryEpsilon { return directionScore{},false }
-		primary=(candidate.left-current.right)
-		cross=intervalGap(candidate.top,candidate.bottom,current.top,current.bottom)
+		adjacent = candidate.left == current.right && overlapY
 	case "up":
-		if candidate.bottom > current.top+geometryEpsilon { return directionScore{},false }
-		primary=(current.top-candidate.bottom)
-		cross=intervalGap(candidate.left,candidate.right,current.left,current.right)
+		adjacent = candidate.bottom == current.top && overlapX
 	case "down":
-		if candidate.top < current.bottom-geometryEpsilon { return directionScore{},false }
-		primary=(candidate.top-current.bottom)
-		cross=intervalGap(candidate.left,candidate.right,current.left,current.right)
-	default:
-		return directionScore{},false
+		adjacent = candidate.top == current.bottom && overlapX
 	}
-	center:=float32(math.Abs(float64(current.centerX()-candidate.centerX()))+
-		math.Abs(float64(current.centerY()-candidate.centerY())))
-	return directionScore{primary:primary,cross:cross,center:center},true
+	if !adjacent {
+		return 0, false
+	}
+	return float32(math.Abs(float64(current.centerX()-candidate.centerX())) +
+		math.Abs(float64(current.centerY()-candidate.centerY()))), true
 }
 
-func (m *Model) DirectionalPane(tabID,paneID uuid.UUID,direction string)(uuid.UUID,bool){
+func (m *Model) DirectionalPane(tabID, paneID uuid.UUID, direction string) (uuid.UUID, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	tab:=m.tabs[tabID]
-	if tab==nil || !tab.Root.Contains(paneID) { return uuid.Nil,false }
-	var leaves []leafBounds
-	collectLeafBounds(tab.Root,paneBounds{right:1,bottom:1},&leaves)
-	var current paneBounds
-	found:=false
-	for _,leaf:=range leaves{
-		if leaf.id==paneID{current=leaf.bounds;found=true;break}
+	tab := m.tabs[tabID]
+	if tab == nil || !tab.Root.Contains(paneID) {
+		return uuid.Nil, false
 	}
-	if !found{return uuid.Nil,false}
-	var best uuid.UUID
-	var bestScore directionScore
-	have:=false
-	for _,leaf:=range leaves{
-		if leaf.id==paneID{continue}
-		score,ok:=directionalScore(leaf.bounds,current,direction)
-		if !ok{continue}
-		if !have || scoreLess(score,bestScore){
-			best=leaf.id;bestScore=score;have=true
+	var leaves []leafBounds
+	collectLeafBounds(tab.Root, paneBounds{right: 1, bottom: 1}, &leaves)
+	var current paneBounds
+	found := false
+	for _, leaf := range leaves {
+		if leaf.id == paneID {
+			current = leaf.bounds
+			found = true
+			break
 		}
 	}
-	return best,have
+	if !found {
+		return uuid.Nil, false
+	}
+	var best uuid.UUID
+	var bestScore float32
+	have := false
+	for _, leaf := range leaves {
+		if leaf.id == paneID {
+			continue
+		}
+		score, ok := directionalScore(leaf.bounds, current, direction)
+		if !ok {
+			continue
+		}
+		if !have || score < bestScore {
+			best = leaf.id
+			bestScore = score
+			have = true
+		}
+	}
+	return best, have
 }
 
 func (m *Model) MovePaneToWorkspace(paneID,targetWorkspaceID uuid.UUID)(PaneMove,bool,error){

@@ -659,7 +659,7 @@ func (w *EbitengineWindow) layoutNativePane(c *WorkspaceClient, dst *ebiten.Imag
 		}
 		gap := min(span, w.dp(float64(cfg.UI.PaneMargin)))
 		ratio := node.Ratio
-		if ratio < .05 || ratio > .95 {
+		if !(ratio >= .05 && ratio <= .95) {
 			ratio = .5
 		}
 		name := fmt.Sprintf("%s:%v", tab.ID, path)

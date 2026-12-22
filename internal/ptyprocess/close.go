@@ -114,12 +114,17 @@ func (s *Session) Kill() error {
 		// Recheck ancestry as well: a process may have exited or been reparented.
 		if current, e := snapshot(ctx); e == nil && s.ownsRoot() {
 			for _, p := range current {
-				if ctx.Err() != nil || !s.ownsRoot() {
+				if ctx.Err() != nil {
 					break
 				}
 				original, ok := selected[p.pid]
 				if !ok || original != p || p.pid <= 1 || p.pid == os.Getpid() || p.pid == pid {
 					continue
+				}
+				// Only candidates need the native root identity lookup. Spending
+				// the deadline on unrelated processes can strand detached jobs.
+				if !s.ownsRoot() {
+					break
 				}
 				token, e := identity(p.pid)
 				if originalToken, exists := identities[p.pid]; e == nil && exists && token == originalToken {

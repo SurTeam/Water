@@ -71,8 +71,18 @@ func (a *app) layout(n *tree, r rect, path []bool) {
 		a.panes = append(a.panes, paneForLeaf(n, r))
 		return
 	}
+	// A split requires at least 2 cells per child plus 1 cell for the divider.
+	// When the rect is too small to split along its axis, show the selected
+	// leaf in-place rather than placing a divider out of bounds or leaving a
+	// negative/degenerate child rect.
+	if (n.Axis == "horizontal" && r.w < 5) || (n.Axis != "horizontal" && r.h < 5) {
+		if leaf := selectedLeaf(n, a.focus, uuid.Nil); leaf != nil {
+			a.panes = append(a.panes, paneForLeaf(leaf, r))
+		}
+		return
+	}
 	ratio := n.Ratio
-	if ratio <= 0 || ratio >= 1 {
+	if !(ratio > 0 && ratio < 1) {
 		ratio = .5
 	}
 	first, second, split := r, r, r

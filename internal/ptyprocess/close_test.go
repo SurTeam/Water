@@ -34,14 +34,18 @@ func TestChildProcess(t *testing.T) {
 			if detached {
 				suffix = "session"
 			}
-			if err := os.WriteFile(filepath.Join(os.Getenv("WATER_KILL_DIR"), suffix), []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
+			// Publish only complete PIDs. The reader uses them for cleanup.
+			path := filepath.Join(os.Getenv("WATER_KILL_DIR"), suffix)
+			if err := os.WriteFile(path+".tmp", []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
+				os.Exit(3)
+			}
+			if err := os.Rename(path+".tmp", path); err != nil {
 				os.Exit(3)
 			}
 		}
 	}
-	for {
-		time.Sleep(time.Hour)
-	}
+	// Bound the helper lifetime even if PID publication or identity lookup fails.
+	time.Sleep(30 * time.Second)
 }
 
 func TestKillSessionAndDetachedDescendants(t *testing.T) {
@@ -70,7 +74,19 @@ func TestKillSessionAndDetachedDescendants(t *testing.T) {
 		for {
 			data, e := os.ReadFile(filepath.Join(dir, name))
 			if e == nil {
-				pid, _ := strconv.Atoi(string(data))
+				pid, err := strconv.Atoi(string(data))
+				if err != nil || pid <= 1 {
+					t.Fatalf("invalid child PID %q", data)
+				}
+				token, err := identity(pid)
+				if err != nil || token == "" {
+					t.Fatalf("child %d identity unavailable: %v", pid, err)
+				}
+				defer func() {
+					if current, err := identity(pid); err == nil && current == token {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}()
 				pids = append(pids, pid)
 				break
 			}
@@ -79,9 +95,6 @@ func TestKillSessionAndDetachedDescendants(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-	}
-	for _, pid := range pids {
-		defer syscall.Kill(pid, syscall.SIGKILL)
 	}
 	start := time.Now()
 	if err := session.Kill(); err != nil {

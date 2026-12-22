@@ -202,29 +202,15 @@ type terminalClient struct {
 	cursorBlink             bool
 	inputPending            atomic.Bool
 	viewStale               atomic.Bool
-	// echoCredits/echoDeadline bound the post-input publication bypass. Only
-	// the terminal that just received input may publish its first output ahead
-	// of the shared 60Hz window, and only once per input (capped). The pump is
-	// the single consumer: it clears expired state and decrements credits after
-	// publishing. No queue and no per-input allocation is involved.
-	echoCredits  atomic.Int32
-	echoDeadline atomic.Int64
-	echoSignal   chan struct{}
-	// Smoothed write-to-publish latency for this terminal, used to size the
-	// bounded echo wait. Zero means "not measured yet".
-	echoLatency    atomic.Int64
-	lastInputBytes int64
-	// Output volume since the previous input. A terminal that was already
-	// streaming keeps the shared window: its echo is coalesced with the
-	// stream, and bypassing there would only split batches. A self-echo is a
-	// few bytes, so ordinary typing stays eligible.
-	echoQuietBytes atomic.Int64
-	outputBytes    atomic.Int64
-	lastInputAt    atomic.Int64
-	inputAt        atomic.Int64
-	publishedAt    atomic.Int64
-	outputError    string
-	inputError     string
+	echo                    echoWindow
+	echoSignal              chan struct{}
+	// Smoothed write-to-publish latency; zero means not measured yet.
+	echoLatency atomic.Int64
+	outputBytes atomic.Int64
+	inputAt     atomic.Int64
+	publishedAt atomic.Int64
+	outputError string
+	inputError  string
 	// pendingInput holds paste/backpressure bytes that must leave the frame
 	// thread. Ordinary large pastes are paced here so cooked PTY programs do
 	// not lose input past MAX_CANON/MAX_INPUT.
@@ -275,78 +261,6 @@ func terminalForegroundIdentity(summary terminalSummary) foregroundIdentity {
 		return foregroundIdentity{}
 	}
 	return foregroundIdentity{name: name, pid: summary.ProcessPID, started: summary.ProcessStarted}
-}
-
-// Input after which the first output event may bypass the publication window.
-const echoBypassWindow = 120 * time.Millisecond
-
-// Input into a terminal that produced more than this many bytes since the
-// previous input keeps the shared coalescing window instead of taking the echo
-// bypass. A keystroke echo is a handful of bytes; a streaming pane is not.
-const echoQuietByteLimit = 512
-
-// Upper bound on queued echo credits per terminal. Typing faster than the
-// shell can echo keeps at most this many bypasses pending; older inputs
-// coalesce into the same snapshot anyway.
-const maxEchoCredits = 4
-
-func (t *terminalClient) noteInputEcho(now time.Time) {
-	t.inputAt.Store(now.UnixNano())
-	total := t.outputBytes.Load()
-	previous := t.lastInputAt.Swap(now.UnixNano())
-	if previous == 0 {
-		// First input: do not treat replay/startup output as a stream.
-		t.echoQuietBytes.Store(0)
-	} else {
-		t.echoQuietBytes.Store(max(0, total-t.lastInputBytes))
-	}
-	t.lastInputBytes = total
-	t.echoDeadline.Store(now.Add(echoBypassWindow).UnixNano())
-	for {
-		credits := t.echoCredits.Load()
-		if credits >= maxEchoCredits || t.echoCredits.CompareAndSwap(credits, credits+1) {
-			return
-		}
-	}
-}
-
-// echoBypass reports whether this terminal may publish its first output ahead
-// of the shared window. Expired state is cleared so a late background event
-// cannot consume a stale bypass.
-func (t *terminalClient) echoBypass(now time.Time) bool {
-	deadline := t.echoDeadline.Load()
-	if deadline == 0 {
-		return false
-	}
-	if now.UnixNano() >= deadline {
-		t.clearEcho()
-		return false
-	}
-	if t.echoQuietBytes.Load() > echoQuietByteLimit {
-		return false
-	}
-	return t.echoCredits.Load() > 0
-}
-
-func (t *terminalClient) clearEcho() {
-	t.echoCredits.Store(0)
-	t.echoDeadline.Store(0)
-}
-
-// consumeEchoCredit records that the pump published one bypassed snapshot.
-func (t *terminalClient) consumeEchoCredit() {
-	for {
-		credits := t.echoCredits.Load()
-		if credits <= 0 {
-			return
-		}
-		if t.echoCredits.CompareAndSwap(credits, credits-1) {
-			if credits == 1 {
-				t.echoDeadline.Store(0)
-			}
-			return
-		}
-	}
 }
 
 func (t *terminalClient) close() {
@@ -681,20 +595,18 @@ func (c *WorkspaceClient) Run() {
 			// Pick the input that has been waiting longest so no terminal can be
 			// starved when several panes receive input at once.
 			var echoTerm *terminalClient
-			var echoDeadline int64
+			var selected echoCredit
 			for term := range pending {
-				if !term.echoBypass(now) {
-					if term.echoCredits.Load() > 0 && term.echoQuietBytes.Load() > echoQuietByteLimit {
-						countNativeWork("count.echo_stream_suppressed", 1)
-					}
+				credit, ok := term.nextEcho(now)
+				if !ok {
 					continue
 				}
 				if d := term.syncHoldDelay(now); d > 0 {
 					armPublication(now, d)
 					continue
 				}
-				if deadline := term.echoDeadline.Load(); echoTerm == nil || deadline < echoDeadline {
-					echoTerm, echoDeadline = term, deadline
+				if echoTerm == nil || credit.at.Before(selected.at) {
+					echoTerm, selected = term, credit
 				}
 			}
 			if echoTerm != nil && echoTokens.take(now) {
@@ -707,16 +619,14 @@ func (c *WorkspaceClient) Run() {
 				if end != nil {
 					end()
 				}
-				if deadline := term.echoDeadline.Load(); deadline != 0 {
-					latency := now.Sub(time.Unix(0, deadline-echoBypassWindow.Nanoseconds()))
-					sampleNativeLatency("input.echo_latency", latency)
-					if previous := term.echoLatency.Load(); previous <= 0 {
-						term.echoLatency.Store(int64(latency))
-					} else {
-						term.echoLatency.Store((previous*3 + int64(latency)) / 4)
-					}
+				latency := now.Sub(selected.at)
+				sampleNativeLatency("input.echo_latency", latency)
+				if previous := term.echoLatency.Load(); previous <= 0 {
+					term.echoLatency.Store(int64(latency))
+				} else {
+					term.echoLatency.Store((previous*3 + int64(latency)) / 4)
 				}
-				term.consumeEchoCredit()
+				term.consumeEchoCredit(selected)
 				countNativeWork("count.echo_bypass", 1)
 				select {
 				case term.echoSignal <- struct{}{}:

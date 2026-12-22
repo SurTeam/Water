@@ -13,7 +13,6 @@ import (
 	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/SurTeam/Water/internal/goterminal"
 	"github.com/google/uuid"
-	"time"
 )
 
 func (s *Server) command(ss *session, msg goprotocol.WireMessage) error {
@@ -102,7 +101,7 @@ func (s *Server) executeCommand(kind string, raw json.RawMessage) (any, *goproto
 		return s.executeTerminalIOCommand(kind, raw)
 	}
 	s.commandMu.Lock()
-	if s.recovery != nil && time.Now().Before(s.recovery.expires) {
+	if s.recoveryActiveLocked() {
 		s.commandMu.Unlock()
 		return nil, &goprotocol.RPCError{Code: "RECOVERY_IN_PROGRESS", Message: "server restart is being prepared; retry after completion"}
 	}
@@ -222,7 +221,7 @@ func (s *Server) executeTerminalIOCommand(kind string, raw json.RawMessage) (any
 	}
 
 	s.commandMu.Lock()
-	if s.recovery != nil && time.Now().Before(s.recovery.expires) {
+	if s.recoveryActiveLocked() {
 		s.commandMu.Unlock()
 		return nil, &goprotocol.RPCError{Code: "RECOVERY_IN_PROGRESS", Message: "server restart is being prepared; retry after completion"}
 	}

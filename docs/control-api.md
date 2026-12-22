@@ -60,7 +60,7 @@ target/go-ui-smoke/water ctl --socket /tmp/water-dev.sock scenario run \
   tests/scenarios/agent_detection.json
 ```
 
-Scenarios are expected to use bounded operation/output/exit waits. Run them against a dedicated socket and temporary config, then shut down only the server created for that run.
+Scenarios are expected to use bounded operation/output/exit waits. `process_exit` waits for both exit replay (`terminal.wait_exit`) and model removal (`state.dump`) within the shared `timeout_ms` budget so subsequent assertions do not race async pane auto-close. Run them against a dedicated socket and temporary config, then shut down only the server created for that run.
 
 ## 在指定 pane 执行命令
 

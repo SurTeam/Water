@@ -75,4 +75,4 @@ The reusable GUI fixture sets a unique socket/config and `WATER_TEST_INSTANCE`; 
 
 Use the unit regression profile for transport/model/race coverage and the owned native server smoke for GUI behavior. Test evidence includes commands, PIDs, exit codes, screenshots, state/content, recovery documents and cleanup results. Never target a user's existing Water socket to exercise restart.
 
-普通关闭界面和服务器会结束终端及独占 PTY supervisor；仅通过经过 token 和布局校验的 `recovery.shutdown` 保留 PTY。恢复保留状态与普通关闭在同一个生命周期锁下决定，成功确认不得早于保留状态生效。旧版共享 supervisor 允许兼容接回，关闭时不得影响其他 server 的 pane。
+普通关闭界面和服务器会结束终端及独占 PTY supervisor；仅通过经过 token 和布局校验的 `recovery.shutdown` 保留 PTY。恢复保留状态与普通关闭在同一个生命周期锁下决定，成功确认不得早于保留状态生效；一旦确认提交，即使准备租约随后过期，服务端冻结（包括模型命令、`pane.execute`、WT5 二进制输入和新 session 接入）仍持续到进程退出，后续重复 `recovery.*` 请求直接拒绝且不得回滚已提交的保留状态。旧版共享 supervisor 允许兼容接回，关闭时不得影响其他 server 的 pane。

@@ -117,42 +117,80 @@ func (cl *CircularList[T]) Pop() T {
 func (cl *CircularList[T]) Splice(start, deleteCount int, items ...T) {
 	// Delete
 	if deleteCount > 0 {
-		for i := start; i < cl.length-deleteCount; i++ {
-			cl.array[cl.getCyclicIndex(i)] = cl.array[cl.getCyclicIndex(i+deleteCount)]
+		if deleteCount > cl.length-start {
+			deleteCount = cl.length - start
 		}
-		cl.length -= deleteCount
-		cl.OnDeleteEmitter.Fire(DeleteEvent{Index: start, Amount: deleteCount})
+		if deleteCount > 0 {
+			for i := start; i < cl.length-deleteCount; i++ {
+				cl.array[cl.getCyclicIndex(i)] = cl.array[cl.getCyclicIndex(i+deleteCount)]
+			}
+			cl.length -= deleteCount
+			cl.OnDeleteEmitter.Fire(DeleteEvent{Index: start, Amount: deleteCount})
+		}
 	}
 
 	// Insert
 	if len(items) > 0 {
-		// Shift existing elements right to make room
-		for i := cl.length - 1; i >= start; i-- {
-			cl.array[cl.getCyclicIndex(i+len(items))] = cl.array[cl.getCyclicIndex(i)]
+		total := cl.length + len(items)
+		if total <= cl.maxLen {
+			// Shift existing elements right to make room
+			for i := cl.length - 1; i >= start; i-- {
+				cl.array[cl.getCyclicIndex(i+len(items))] = cl.array[cl.getCyclicIndex(i)]
+			}
+			for i, item := range items {
+				cl.array[cl.getCyclicIndex(start+i)] = item
+			}
+			cl.length = total
+			cl.OnInsertEmitter.Fire(InsertEvent{Index: start, Amount: len(items)})
+			return
 		}
-		for i, item := range items {
-			cl.array[cl.getCyclicIndex(start+i)] = item
+		countToTrim := total - cl.maxLen
+		if countToTrim <= start {
+			// Wrapped writes only touch [0, countToTrim), which is trimmed away.
+			for i := cl.length - 1; i >= start; i-- {
+				cl.array[cl.getCyclicIndex(i+len(items))] = cl.array[cl.getCyclicIndex(i)]
+			}
+			for i, item := range items {
+				cl.array[cl.getCyclicIndex(start+i)] = item
+			}
+			if cl.maxLen > 0 {
+				cl.startIdx = (cl.startIdx + countToTrim) % cl.maxLen
+			}
+		} else {
+			// Over-capacity insert near the front would overwrite unread elements
+			// in-place; materialize the surviving tail of length maxLen.
+			next := make([]T, cl.maxLen)
+			for dst := 0; dst < cl.maxLen; dst++ {
+				pos := countToTrim + dst
+				switch {
+				case pos < start:
+					next[dst] = cl.Get(pos)
+				case pos < start+len(items):
+					next[dst] = items[pos-start]
+				default:
+					next[dst] = cl.Get(pos - len(items))
+				}
+			}
+			cl.array = next
+			cl.startIdx = 0
 		}
-		cl.OnInsertEmitter.Fire(InsertEvent{Index: start, Amount: len(items)})
-	}
-
-	// Adjust length, trimming if over capacity
-	if cl.length+len(items) > cl.maxLen {
-		countToTrim := (cl.length + len(items)) - cl.maxLen
-		cl.startIdx += countToTrim
 		cl.length = cl.maxLen
+		cl.OnInsertEmitter.Fire(InsertEvent{Index: start, Amount: len(items)})
 		cl.OnTrimEmitter.Fire(countToTrim)
-	} else {
-		cl.length += len(items)
 	}
 }
 
 // TrimStart removes count elements from the beginning of the list.
 func (cl *CircularList[T]) TrimStart(count int) {
+	if count <= 0 {
+		return
+	}
 	if count > cl.length {
 		count = cl.length
 	}
-	cl.startIdx += count
+	if cl.maxLen > 0 {
+		cl.startIdx = (cl.startIdx + count) % cl.maxLen
+	}
 	cl.length -= count
 	cl.OnTrimEmitter.Fire(count)
 }
@@ -170,19 +208,52 @@ func (cl *CircularList[T]) ShiftElements(start, count, offset int) {
 	}
 
 	if offset > 0 {
-		for i := count - 1; i >= 0; i-- {
-			cl.Set(start+i+offset, cl.Get(start+i))
-		}
-		expandBy := (start + count + offset) - cl.length
-		if expandBy > 0 {
-			cl.length += expandBy
-			for cl.length > cl.maxLen {
-				cl.length--
-				cl.startIdx++
+		newLen := max(cl.length, start+count+offset)
+		if newLen <= cl.maxLen {
+			for i := count - 1; i >= 0; i-- {
+				cl.Set(start+i+offset, cl.Get(start+i))
+			}
+			if start+offset > cl.length {
+				var zero T
+				for i := cl.length; i < start+offset; i++ {
+					cl.Set(i, zero)
+				}
+			}
+			cl.length = newLen
+		} else {
+			trim := newLen - cl.maxLen
+			if trim <= start {
+				for i := count - 1; i >= 0; i-- {
+					cl.Set(start+i+offset, cl.Get(start+i))
+				}
+				if start+offset > cl.length {
+					var zero T
+					for i := cl.length; i < start+offset; i++ {
+						cl.Set(i, zero)
+					}
+				}
+				if cl.maxLen > 0 {
+					cl.startIdx = (cl.startIdx + trim) % cl.maxLen
+				}
+			} else {
+				next := make([]T, cl.maxLen)
+				for dst := 0; dst < cl.maxLen; dst++ {
+					pos := trim + dst
+					if pos >= start+offset && pos < start+offset+count {
+						next[dst] = cl.Get(pos - offset)
+					} else if pos < cl.length {
+						next[dst] = cl.Get(pos)
+					}
+				}
+				cl.array = next
+				cl.startIdx = 0
+			}
+			cl.length = cl.maxLen
+			for range trim {
 				cl.OnTrimEmitter.Fire(1)
 			}
 		}
-	} else {
+	} else if offset < 0 {
 		for i := range count {
 			cl.Set(start+i+offset, cl.Get(start+i))
 		}

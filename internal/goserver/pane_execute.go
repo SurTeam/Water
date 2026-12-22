@@ -31,7 +31,7 @@ func (s *Server) paneExecute(ss *session, msg goprotocol.WireMessage) error {
 		return errors.New("timeout_ms must be between 1 and 600000 (or 0 for default)")
 	}
 	s.commandMu.Lock()
-	if s.recovery != nil && time.Now().Before(s.recovery.expires) {
+	if s.recoveryActiveLocked() {
 		s.commandMu.Unlock()
 		return errors.New("server recovery is in progress")
 	}

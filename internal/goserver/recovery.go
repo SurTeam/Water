@@ -40,9 +40,29 @@ func (s *Server) serverInfo() map[string]any {
 	return out
 }
 
+// Lock-free recovery freeze check. A committed shutdown keeps the server
+// frozen even if the preparation lease expires before Close runs.
+func (s *Server) recoveryActive() bool {
+	if s.preserveSupervisor.Load() {
+		return true
+	}
+	lease := s.recovery.Load()
+	return lease != nil && time.Now().Before(lease.expires)
+}
+
+// Caller holds commandMu.
+func (s *Server) recoveryActiveLocked() bool {
+	return s.recoveryActive()
+}
+
 func (s *Server) recoveryRequest(ss *session, msg goprotocol.WireMessage) error {
 	s.commandMu.Lock()
 	defer s.commandMu.Unlock()
+	// Once acknowledged, a second shutdown must not roll back the first
+	// decision if its reply fails before the asynchronous Close runs.
+	if s.preserveSupervisor.Load() {
+		return errors.New("recovery shutdown already committed")
+	}
 	var p struct {
 		Token            uuid.UUID `json:"token"`
 		ExpectedInstance string    `json:"expected_instance"`
@@ -56,7 +76,7 @@ func (s *Server) recoveryRequest(ss *session, msg goprotocol.WireMessage) error 
 		if p.ExpectedInstance != "" && p.ExpectedInstance != s.InstanceID.String() {
 			return errors.New("server instance changed; inspect it before preparing recovery")
 		}
-		if s.recovery != nil && time.Now().Before(s.recovery.expires) {
+		if lease := s.recovery.Load(); lease != nil && time.Now().Before(lease.expires) {
 			return errors.New("another recovery operation is in progress")
 		}
 		if s.uiSessionCount() > 1 {
@@ -106,23 +126,23 @@ func (s *Server) recoveryRequest(ss *session, msg goprotocol.WireMessage) error 
 			return errors.New("layout changed during recovery export; retry")
 		}
 		token := uuid.New()
-		s.recovery = &recoveryLease{token: token, owner: ss.id, revision: d.Revision, expires: time.Now().Add(30 * time.Second)}
+		s.recovery.Store(&recoveryLease{token: token, owner: ss.id, revision: d.Revision, expires: time.Now().Add(30 * time.Second)})
 		return ss.write(goprotocol.Success(msg.RequestID, RecoveryPrepared{Token: token, Layout: d}))
 	}
-	lease := s.recovery
+	lease := s.recovery.Load()
 	if lease == nil || lease.token != p.Token || lease.owner != ss.id {
 		return errors.New("invalid recovery token")
 	}
 	if msg.Method == "recovery.cancel" {
-		s.recovery = nil
+		s.recovery.Store(nil)
 		return ss.write(goprotocol.Success(msg.RequestID, map[string]bool{"cancelled": true}))
 	}
 	if time.Now().After(lease.expires) {
-		s.recovery = nil
+		s.recovery.Store(nil)
 		return errors.New("recovery token expired; export again")
 	}
 	if s.uiSessionCount() > 1 || s.model.Revision() != lease.revision {
-		s.recovery = nil
+		s.recovery.Store(nil)
 		return errors.New("server layout or windows changed; server was not stopped")
 	}
 	s.lifecycleMu.Lock()

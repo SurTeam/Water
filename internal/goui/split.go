@@ -33,7 +33,7 @@ func (c *WorkspaceClient) layoutSplit(gtx layout.Context, th *material.Theme, no
 	}
 	divider.frame = c.layoutFrame
 	ratio := node.Ratio
-	if ratio < .05 || ratio > .95 {
+	if !(ratio >= .05 && ratio <= .95) {
 		ratio = .5
 	}
 	if divider.dragging {

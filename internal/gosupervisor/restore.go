@@ -8,10 +8,11 @@ import (
 // historyRestore records only finite input modes and parser state at the raw
 // history boundary. It is not a screen snapshot and never changes byte offsets.
 type historyRestore struct {
-	state   byte
-	osc     bool
-	pending string
-	modes   [8]int
+	state    byte
+	osc      bool
+	overflow bool
+	pending  string
+	modes    [8]int
 }
 
 func (r *historyRestore) observe(data []byte) {
@@ -27,7 +28,7 @@ func (r *historyRestore) observe(data []byte) {
 			}
 			switch b {
 			case '[':
-				r.state, r.pending = 'c', "\x1b["
+				r.state, r.pending, r.overflow = 'c', "\x1b[", false
 			case ']':
 				r.state = 's'
 				r.osc = true
@@ -51,21 +52,29 @@ func (r *historyRestore) observe(data []byte) {
 				continue
 			}
 			if b == 0x1b {
-				r.state, r.pending = 'e', ""
+				r.state, r.pending, r.overflow = 'e', "", false
 				continue
 			}
 			if b == 0x18 || b == 0x1a {
-				r.state, r.pending = 0, ""
+				r.state, r.pending, r.overflow = 0, "", false
 				continue
 			}
-			if len(r.pending) < 128 {
-				r.pending += string(b)
-			} else {
-				r.pending = ""
+			if !r.overflow {
+				if len(r.pending) < 128 {
+					r.pending += string(b)
+				} else {
+					// Preserve a valid CSI introducer so truncating mid-sequence
+					// keeps the restored emulator in CSI state instead of
+					// leaking raw parameter bytes as visible terminal text.
+					r.overflow = true
+					r.pending = "\x1b["
+				}
 			}
 			if b >= 0x40 && b <= 0x7e {
-				r.command(r.pending)
-				r.state, r.pending = 0, ""
+				if !r.overflow {
+					r.command(r.pending)
+				}
+				r.state, r.pending, r.overflow = 0, "", false
 			}
 		case 's':
 			if (b == 0x07 && r.osc) || b == 0x18 || b == 0x1a {

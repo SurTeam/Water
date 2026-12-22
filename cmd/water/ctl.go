@@ -1516,8 +1516,7 @@ func runScenarioWait(ctx cliContext, w scenarioWait, lastOperation, lastTerminal
 		if id == nil {
 			return errors.New("process_exit requires terminal_id or prior terminal.spawn")
 		}
-		var out any
-		return ctx.client.Call("terminal.wait_exit", map[string]any{"terminal_id": *id, "timeout_ms": timeout}, &out)
+		return waitScenarioExit(ctx.client.CallTimeout, *id, timeout)
 	case "event":
 		var events []struct {
 			Sequence uint64         `json:"sequence"`
@@ -1543,6 +1542,55 @@ func runScenarioWait(ctx cliContext, w scenarioWait, lastOperation, lastTerminal
 	default:
 		return fmt.Errorf("unsupported wait %q", w.Type)
 	}
+}
+
+// Exit replay and model removal are published independently. A subsequent
+// scenario assertion must observe a snapshot after the latter, even when
+// the active pane has changed. Both RPCs share the original wait budget.
+func waitScenarioExit(call func(string, any, any, time.Duration) error, id uuid.UUID, timeoutMS int) error {
+	budget := time.Duration(timeoutMS) * time.Millisecond
+	if budget <= 0 || int(budget/time.Millisecond) != timeoutMS {
+		return errors.New("invalid process_exit timeout")
+	}
+	deadline := time.Now().Add(budget)
+	if err := call("terminal.wait_exit", map[string]any{"terminal_id": id, "timeout_ms": timeoutMS}, nil, budget); err != nil {
+		return err
+	}
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("terminal %s still in model after exit", id)
+		}
+		var state gomodel.StateDump
+		if err := call("state.dump", map[string]any{}, &state, remaining); err != nil {
+			return err
+		}
+		pending, err := scenarioHasTerminal(state, id)
+		if err != nil || !pending {
+			return err
+		}
+		time.Sleep(min(10*time.Millisecond, time.Until(deadline)))
+	}
+}
+
+func scenarioHasTerminal(state gomodel.StateDump, id uuid.UUID) (bool, error) {
+	var contains func(*cliPaneTree) bool
+	contains = func(n *cliPaneTree) bool {
+		return n != nil && ((n.Terminal != nil && n.Terminal.Summary.TerminalID == id) ||
+			contains(n.First) || contains(n.Second))
+	}
+	for _, w := range state.Workspaces {
+		for _, tab := range w.Tabs {
+			var tree cliPaneTree
+			if err := json.Unmarshal(tab.Tree, &tree); err != nil {
+				return false, err
+			}
+			if contains(&tree) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func eventTypeName(wire string) string {

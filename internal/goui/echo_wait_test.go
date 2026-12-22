@@ -108,8 +108,8 @@ func TestEchoInputPathDoesNotAllocate(t *testing.T) {
 	now := time.Now()
 	allocs := testing.AllocsPerRun(200, func() {
 		term.noteInputEcho(now)
-		_ = term.echoBypass(now)
-		term.consumeEchoCredit()
+		credit, _ := term.nextEcho(now)
+		term.consumeEchoCredit(credit)
 		c.echoWaitTerm.Store(term)
 		c.echoWaitTerm.Swap(nil)
 	})

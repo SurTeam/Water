@@ -99,16 +99,29 @@ type nativeTerminalTexture struct {
 // to different screen indices. Each old texture is consumed at most once.
 func matchNativeRows(rows []govt.Row, old map[int]nativeRowTexture) ([]int, []int) {
 	byHash := make(map[uint64][]int, len(old))
+	used := make(map[int]bool, len(old))
+	matches := make([]int, len(rows))
+	for y := range matches {
+		matches[y] = -1
+	}
 	for y, row := range old {
 		if row.dirty {
 			continue
 		}
+		// Reserve unchanged slots before matching scrolls. With duplicate
+		// hashes a greedy match can steal the only painted fallback of a
+		// changed row, leaving it blank if this frame runs out of time.
+		if y >= 0 && y < len(rows) && rows[y].Hash == row.hash {
+			matches[y] = y
+			used[y] = true
+			continue
+		}
 		byHash[row.hash] = append(byHash[row.hash], y)
 	}
-	matches := make([]int, len(rows))
-	used := make(map[int]bool, len(old))
 	for y, row := range rows {
-		matches[y] = -1
+		if matches[y] >= 0 {
+			continue
+		}
 		if indices := byHash[row.Hash]; len(indices) > 0 {
 			index := indices[len(indices)-1]
 			matches[y], used[index] = index, true
