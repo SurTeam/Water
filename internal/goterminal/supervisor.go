@@ -17,32 +17,90 @@ import (
 // Supervisor owns the PTYs of this registry's terminals. A server that restarts
 // re-attaches to the same terminals, so programs survive an upgrade.
 type Supervisor struct {
-	socket    string
-	legacy    string
-	legacyIDs map[string]struct{}
+	socket       string
+	legacyOwners map[string]string // pane id -> legacy supervisor socket
 }
 
 // AttachSupervisor connects the registry to a running supervisor socket.
 func (r *Registry) AttachSupervisor(socket string) error {
-	return r.AttachSupervisors(socket, "", nil)
+	return r.AttachSupervisors(socket, nil)
 }
 
 // AttachSupervisors sends new shells to current. Programs already running under
-// legacy keep that supervisor; only a recovery resume of those ids goes there.
-func (r *Registry) AttachSupervisors(current, legacy string, legacyIDs []string) error {
+// prior generations keep their owning supervisor; only a recovery resume of
+// those ids goes to legacyOwners[id].
+func (r *Registry) AttachSupervisors(current string, legacyOwners map[string]string) error {
 	client, err := gosupervisor.Dial(current)
 	if err != nil {
 		return err
 	}
 	_ = client.Close()
-	ids := make(map[string]struct{}, len(legacyIDs))
-	for _, id := range legacyIDs {
-		ids[id] = struct{}{}
+	owners := make(map[string]string, len(legacyOwners))
+	for id, sock := range legacyOwners {
+		if id != "" && sock != "" && sock != current {
+			owners[id] = sock
+		}
 	}
 	r.mu.Lock()
-	r.supervisor = &Supervisor{socket: current, legacy: legacy, legacyIDs: ids}
+	r.supervisor = &Supervisor{socket: current, legacyOwners: owners}
 	r.mu.Unlock()
 	return nil
+}
+
+// ForgetLegacySupervisor removes stale resume routes pointing at a reaped
+// legacy supervisor socket.
+func (r *Registry) ForgetLegacySupervisor(socket string) {
+	if socket == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.supervisor != nil && len(r.supervisor.legacyOwners) > 0 {
+		for id, owner := range r.supervisor.legacyOwners {
+			if owner == socket {
+				delete(r.supervisor.legacyOwners, id)
+			}
+		}
+	}
+	r.mu.Unlock()
+}
+
+// HasLiveTerminalOnSupervisor reports whether any live terminal in this
+// registry (other than exclude, if non-nil) is currently attached to socket.
+func (r *Registry) HasLiveTerminalOnSupervisor(socket string, exclude ...uuid.UUID) bool {
+	if socket == "" {
+		return false
+	}
+	var skip uuid.UUID
+	if len(exclude) > 0 {
+		skip = exclude[0]
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for id, t := range r.terms {
+		if skip != uuid.Nil && id == skip {
+			continue
+		}
+		if t.supervisor != nil && t.supervisor.socket == socket {
+			return true
+		}
+	}
+	return false
+}
+
+// SupervisorSocket reports the supervisor socket owning this terminal, or "".
+func (t *Terminal) SupervisorSocket() string {
+	if t == nil || t.supervisor == nil {
+		return ""
+	}
+	return t.supervisor.socket
+}
+
+// PID reports the root process id of this terminal.
+func (t *Terminal) PID() int {
+	if t == nil {
+		return 0
+	}
+	return t.pid
 }
 
 // DetachSupervisor drops the connection but leaves supervised programs running.
@@ -62,11 +120,13 @@ func (r *Registry) DetachSupervisor() {
 	}
 }
 
-// SupervisorSocket reports the attached supervisor, if any.
+// socketFor selects the supervisor socket for key. Resuming a pane routes to
+// the legacy supervisor that still holds its live PTY; new or replaced shells
+// always go to the current supervisor.
 func (s *Supervisor) socketFor(key string, resume bool) string {
-	if resume && s.legacy != "" {
-		if _, ok := s.legacyIDs[key]; ok {
-			return s.legacy
+	if resume && len(s.legacyOwners) > 0 {
+		if sock, ok := s.legacyOwners[key]; ok && sock != "" {
+			return sock
 		}
 	}
 	return s.socket
@@ -116,6 +176,10 @@ func (r *Registry) SpawnSupervised(key uuid.UUID, program string, args []string,
 	keyString := key.String()
 	r.mu.RLock()
 	supervisor := r.supervisor
+	var targetSocket string
+	if supervisor != nil {
+		targetSocket = supervisor.socketFor(keyString, resume)
+	}
 	var existing *Terminal
 	for _, candidate := range r.terms {
 		if candidate.supervisorKey == keyString {
@@ -133,8 +197,15 @@ func (r *Registry) SpawnSupervised(key uuid.UUID, program string, args []string,
 	if resume && existing != nil && existing.supervisor != nil && !existing.isExited() {
 		return existing, true, nil
 	}
+	if !resume {
+		r.mu.Lock()
+		if r.supervisor != nil {
+			delete(r.supervisor.legacyOwners, keyString)
+		}
+		r.mu.Unlock()
+	}
 	size = size.Normalized()
-	link := newSupervisedLink(supervisor.socketFor(keyString, resume), key)
+	link := newSupervisedLink(targetSocket, key)
 	_, resumed, err := link.spawn(gosupervisor.SpawnSpec{
 		ID:      key,
 		Program: program,

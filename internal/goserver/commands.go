@@ -417,7 +417,7 @@ func (s *Server) executeCommandUnlocked(kind string, raw json.RawMessage) (any, 
 			return fail("WORKSPACE_NOT_FOUND", err)
 		}
 		for _, tid := range terms {
-			s.registry.Remove(tid)
+			s.removeTerminal(tid)
 		}
 		return map[string]any{"type": "workspace_closed", "workspace_id": id}, nil
 
@@ -519,7 +519,7 @@ func (s *Server) executeCommandUnlocked(kind string, raw json.RawMessage) (any, 
 			return fail("TAB_NOT_FOUND", err)
 		}
 		for _, tid := range terms {
-			s.registry.Remove(tid)
+			s.removeTerminal(tid)
 		}
 		return map[string]any{"type": "tab_closed", "tab_id": id}, nil
 
@@ -600,7 +600,7 @@ func (s *Server) executeCommandUnlocked(kind string, raw json.RawMessage) (any, 
 			return fail("PANE_CLOSE_FAILED", err)
 		}
 		for _, tid := range terms {
-			s.registry.Remove(tid)
+			s.removeTerminal(tid)
 		}
 		return map[string]any{"type": "pane_closed", "pane_id": pid}, nil
 
@@ -761,7 +761,7 @@ func (s *Server) executeCommandUnlocked(kind string, raw json.RawMessage) (any, 
 			return fail("PANE_NOT_FOUND", err)
 		}
 		if oldTerminal != nil {
-			s.registry.Remove(*oldTerminal)
+			s.removeTerminal(*oldTerminal)
 		}
 		return map[string]any{"type": "surface_replaced", "surface_id": surfaceID}, nil
 
@@ -922,6 +922,12 @@ func (s *Server) spawnInPane(paneID uuid.UUID, program string, args []string, si
 		args = append([]string(nil), s.Config.Shell.Args...)
 	}
 	oldID, hadOld := s.model.TerminalForPane(paneID)
+	var oldSock string
+	if hadOld {
+		if oldTerm, ok := s.registry.Get(oldID); ok {
+			oldSock = oldTerm.SupervisorSocket()
+		}
+	}
 	var t *goterminal.Terminal
 	var err error
 	if s.supervisorSocket != "" {
@@ -947,7 +953,7 @@ func (s *Server) spawnInPane(paneID uuid.UUID, program string, args []string, si
 		Agent: s.agentRegistry.Detect(goagent.Process{Name: processName, Args: cmdline}),
 	}
 	if err := s.model.InstallTerminal(paneID, meta); err != nil {
-		s.registry.Remove(t.ID)
+		s.removeTerminal(t.ID)
 		return nil, err
 	}
 
@@ -956,7 +962,10 @@ func (s *Server) spawnInPane(paneID uuid.UUID, program string, args []string, si
 	// pane out from under the replacement. A supervised terminal is keyed by pane
 	// id, so a resumed terminal is the same object and must not be removed.
 	if hadOld && oldID != t.ID {
-		s.registry.Remove(oldID)
+		s.removeTerminal(oldID)
+	}
+	if oldSock != "" && oldSock != t.SupervisorSocket() {
+		s.maybeReapLegacySupervisor(oldSock)
 	}
 
 	return s.watchTerminal(t, paneID, meta)
@@ -1038,9 +1047,23 @@ func (s *Server) handleTerminalLifecycleEvent(term *goterminal.Terminal, paneID 
 		}
 		s.model.AutoCloseExitedTerminal(terminalID)
 		s.broadcastSnapshot()
+		if sock := term.SupervisorSocket(); sock != "" {
+			s.maybeReapLegacySupervisor(sock, terminalID)
+		}
 		return true
 	}
 	return false
+}
+
+func (s *Server) removeTerminal(id uuid.UUID) {
+	var sock string
+	if t, ok := s.registry.Get(id); ok {
+		sock = t.SupervisorSocket()
+	}
+	s.registry.Remove(id)
+	if sock != "" {
+		s.maybeReapLegacySupervisor(sock)
+	}
 }
 
 type goterminalRef struct{ ID uuid.UUID }

@@ -1,11 +1,15 @@
 package goplatform
 
 import (
+	"errors"
 	"golang.org/x/sys/windows"
 	"os/exec"
 	"syscall"
+	"time"
 	"unsafe"
 )
+
+func ProcessStartTime(int) (time.Time, error) { return time.Time{}, errors.ErrUnsupported }
 
 func RunningBinaryReplaced(int, string) (bool, error) { return false, nil }
 

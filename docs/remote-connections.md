@@ -66,11 +66,11 @@ PTY 与其中的程序由独立的 supervisor 进程持有（`internal/gosupervi
 - 输出在 supervisor 内按 1 ms 空闲 / 5 ms 最大窗口合并后再转发，避免把每次 read 变成一个事件。
 - resize 由 supervisor 的读循环串行处理：先 flush 已观察输出，再应用几何并发布 resize 事件，保证 server 不会先看到新几何。
 - 每个连接一个写协程串行化帧，避免交叉破坏帧。server 为每个 pane 分离 supervisor 输入、输出和控制连接；输入积压不能延迟该 pane 的 resize/close 或其他 pane。supervisor 输出订阅溢出只取消该订阅，PTY 继续运行，server 从已消费 offset 重连。registry 的有界 subscriber 队列满时只等待所属 pane 的容量或取消，保留原始字节顺序。
-- 只有已确认的 `recovery.shutdown` 才 detach 并保留程序；普通 `Close` 关闭 supervisor 并等待连接结束。supervisor 收到关闭请求后终止程序并退出进程。默认按控制 socket 隔离 supervisor；升级时发现旧版共享 socket 则兼容接回，普通关闭只清理自己的 pane，共享 supervisor 无剩余终端时才关闭。异常强制终止不能保证执行清理。
+- 只有已确认的 `recovery.shutdown` 才 detach 并保留程序；普通 `Close` 关闭当前及全部已跟踪的非共享旧代 supervisor 并等待连接结束。supervisor 收到关闭请求后终止程序并退出进程。默认按控制 socket 隔离 supervisor；升级时发现旧版共享 socket 则兼容接回，普通关闭只清理自己的 pane，共享 supervisor 无剩余存活终端时才关闭。异常强制终止不能保证执行清理。
 - Unix 关闭 pane、替换 terminal 和普通关闭 server 时，进程内终端与新版 supervisor 共用 `internal/ptyprocess` 清理：spawn 后、启动 Wait 前保存根进程的原生启动身份，关闭时在终止 shell 前枚举同一 PTY 会话成员及仍可追溯的后代，并发送 `SIGKILL`，包括独立任务进程组和仍保有亲缘关系的另建会话子进程。此操作强制终止程序，不执行优雅退出。
 - Unix 进程枚举使用 750 ms 预算和 4 MiB 输出上限；信号前复核根进程与目标身份，避免历史 PID 复用建立错误的清理归属。枚举失败时只回退到身份已确认的原进程组及直接子进程；根进程已回收或身份无法确认时只尝试由 `os.Process` 持有的直接子进程。清理为尽力执行，快照之后新建的后代，以及已经脱离会话且失去可追溯关系的进程，不保证被终止。预算不代表整个关闭操作的硬性时限。
 - 升级后保留的旧 supervisor 继续使用旧清理实现；仅更新 GUI 或通过 recovery 接回已有 PTY，不会替换该 supervisor 的代码。
-- macOS 原地替换 supervisor 二进制后，旧进程仍持有已经在跑的 PTY，但 TCC 会按现在该路径上的签名检查它，新 shell 会丢失应用的完全磁盘访问。新 server 比较进程启动时间与当前要启动的二进制修改时间：未替换时继续使用原 socket；已替换或旧 supervisor 不能报告自身时，新 shell 改由当前二进制新启动的 supervisor 创建，已有 pane id 仍从旧 supervisor 恢复。已经在跑的 shell 不会因此恢复权限。应用内更新会保活本地 server；替换 GUI 在首帧 ACK 释放保活后，若本地 server 仍是更新前的 revision，会自动走 recovery 重启以接上当前 supervisor。保活期间的 server 在新建 shell 前也会再跑一次该世代检查，避免只换磁盘二进制却继续把新 shell 交给旧 supervisor。
+- macOS 原地替换 supervisor 二进制后，旧进程仍持有已经在跑的 PTY，但 TCC 会按现在该路径上的签名检查它，新 shell 会丢失应用的完全磁盘访问。server 启动与世代刷新会扫描同一 base socket 及其全部有效世代 socket（`base.<8hex>` / `base.new`，含长路径截断形式）并清理失效的 `ECONNREFUSED` socket 文件，比较进程启动时间与当前二进制修改时间，按进程启动时间（非 macOS 回退 socket mtime）从旧到新排序：复用最新的未替换世代，否则启动新世代（`base` 空闲时优先复用 `base`）。所有仍含存活终端的旧代都会按 `paneID -> legacySocket` 保留在多代路由表中，跨越多次原地更新/重启时任意旧代中的存活 PTY 都能按 pane id 接回；若同一 `paneID` 因历史异常同时存在于多个旧代，优先选最新代（`current` 已持有该活跃 `paneID` 时优先 `current`）。无存活终端的非共享过期旧代在启动或刷新时立即关闭；`recovery.restore` 提交成功后异步清理非共享旧代中未被本次布局接管的孤儿终端并关闭已无接管终端的旧代；运行期间某非共享旧代的最后一个存活终端被关闭或自然退出时自动关闭该旧代。已经在跑的 shell 不会因此恢复权限。应用内更新会保活本地 server；替换 GUI 在首帧 ACK 释放保活后，若本地 server 仍是更新前的 revision，会自动走 recovery 重启以接上当前 supervisor。保活期间的 server 在新建 shell 前也会再跑一次该世代检查，避免只换磁盘二进制却继续把新 shell 交给旧 supervisor。
 - 显式替换 pane 的 terminal 走 supervisor 的 `Replace`：先注册新 terminal 并把回复写到线上，再关闭旧程序，server 因此能在旧 Exit 到达前完成安装。
 - Unix supervisor 的 PTY 必须是 nonblocking 并注册到 runtime poller：阻塞读会占住线程，使并发的 `TIOCGPGRP` 查询（前台进程组，Agent 分类依赖它）等待数秒。
 - 客户端须在发送请求前登记响应等待项，登记顺序与帧写入顺序共用同一个可取消的门；带终端身份的响应还须校验目标，避免后台采样与手动诊断并发时丢失或错配回复。请求写入与等待均受截止时间约束。
@@ -86,7 +86,7 @@ SSH 认证和诊断变化须覆盖密钥拒绝后的 GUI 密码输入、取消�
 
 远端版本差异须在真实主机上验证：兼容旧版本弹窗并可重启（布局保留）、不可兼容时新实例与旧实例并存且旧实例仍在应答、稍后路径不触发重启。以 `WATER_TEST_INSTANCE`、独立 config/socket 的隔离实例执行，结束后只清理自己创建的进程、socket 与 ControlMaster。
 
-supervisor 改动须覆盖：程序跨 server 重启存活（PID 不变、输出计数继续增长）、从 offset 重放不丢字节、resize/exit 与输出有序、历史有界但保留尾部、并发 spawn 各自拿到自己的回复、慢消费者不阻塞控制流量也不杀死程序。即时回复不得丢失，并发前台查询须返回各自终端的结果；取消后迟到回复不得污染后续查询，阻塞写入必须可取消。真实升级另需在远端主机上验证。
+supervisor 改动须覆盖：程序跨 server 重启存活（PID 不变、输出计数继续增长）、跨多代二进制替换的重启接回、空过期旧代与重复 `paneID` 孤儿旧代自动回收、最后一个旧代终端关闭或自然退出后旧代退出、恢复回滚保留已接回 PTY、普通关闭清理当前与全部旧代 supervisor、从 offset 重放不丢字节、resize/exit 与输出有序、历史有界但保留尾部、并发 spawn 各自拿到自己的回复、慢消费者不阻塞控制流量也不杀死程序。即时回复不得丢失，并发前台查询须返回各自终端的结果；取消后迟到回复不得污染后续查询，阻塞写入必须可取消。真实升级另需在远端主机上验证。
 
 目录继承与创建失败回滚须覆盖 C locale 下的中文及空格路径、父 shell `cd` 后实时目录与启动元数据不同、进程查询失败时的目录回退，以及启动失败后的原布局与跨 workspace 选择保持。
 

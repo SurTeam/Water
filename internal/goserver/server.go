@@ -20,6 +20,7 @@ import (
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/gometrics"
 	"github.com/SurTeam/Water/internal/gomodel"
+	"github.com/SurTeam/Water/internal/goplatform"
 	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/SurTeam/Water/internal/gosupervisor"
 	"github.com/SurTeam/Water/internal/goterminal"
@@ -45,10 +46,11 @@ type Server struct {
 	web                     *webService
 	webActive               atomic.Bool
 
-	registry               *goterminal.Registry
-	supervisorSocket       string
-	legacySupervisorSocket string
-	preserveSupervisor     atomic.Bool
+	registry                *goterminal.Registry
+	supervisorBaseSocket    string
+	supervisorSocket        string
+	legacySupervisorSockets []string
+	preserveSupervisor      atomic.Bool
 	lifecycleMu            sync.Mutex
 	sharedSupervisor       bool
 	model                  *gomodel.Model
@@ -177,27 +179,41 @@ func (s *Server) ListenAndServe() error {
 	}
 }
 
-func (s *Server) shutdownSupervisor(socket string, current bool) error {
+func (s *Server) shutdownSupervisor(socket string) error {
 	client, err := gosupervisor.Dial(socket)
 	if err != nil {
+		if goplatform.ConnectionRefused(err) {
+			removeStaleSocketFile(socket)
+			return nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	defer client.Close()
-	// A shared supervisor may still hold another server's panes. The generation
-	// socket started for new shells belongs only to this server.
-	shared := s.sharedSupervisor && (!current || s.legacySupervisorSocket == "")
+	// A shared supervisor may still hold another server's panes. Generation
+	// sockets started for new shells belong only to this server.
+	shared := s.sharedSupervisor && socket == s.supervisorBaseSocket
 	if shared {
 		s.registry.CloseAll()
 		terms, listErr := client.List()
 		if listErr != nil {
 			return listErr
 		}
-		if len(terms) == 0 {
-			return client.Shutdown()
+		if !hasLiveTerminals(terms) {
+			if err := client.Shutdown(); err != nil {
+				return err
+			}
+			removeStaleSocketFile(socket)
 		}
 		return nil
 	}
-	return client.Shutdown()
+	if err := client.Shutdown(); err != nil {
+		return err
+	}
+	removeStaleSocketFile(socket)
+	return nil
 }
 
 func (s *Server) Close() error {
@@ -210,9 +226,9 @@ func (s *Server) Close() error {
 		if s.supervisorSocket != "" {
 			// Only a validated recovery shutdown leaves programs for a successor.
 			if !s.preserveSupervisor.Load() {
-				err = s.shutdownSupervisor(s.supervisorSocket, true)
-				if s.legacySupervisorSocket != "" {
-					err = errors.Join(err, s.shutdownSupervisor(s.legacySupervisorSocket, false))
+				err = s.shutdownSupervisor(s.supervisorSocket)
+				for _, legacy := range s.legacySupervisorSockets {
+					err = errors.Join(err, s.shutdownSupervisor(legacy))
 				}
 			}
 			s.detachSupervisor()

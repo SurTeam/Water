@@ -283,6 +283,26 @@ func (r *Registry) Remove(id uuid.UUID) {
 	}
 }
 
+// Detach removes a terminal from the registry without killing a supervised
+// process, allowing a failed recovery rollback to preserve resumed programs.
+func (r *Registry) Detach(id uuid.UUID) {
+	r.mu.Lock()
+	t := r.terms[id]
+	delete(r.terms, id)
+	if exited := r.removeExitedLocked(id); exited != nil {
+		t = exited
+	}
+	r.mu.Unlock()
+	if t == nil {
+		return
+	}
+	if t.supervisor != nil {
+		t.detachSupervised()
+		return
+	}
+	_ = t.Close()
+}
+
 func (r *Registry) Count() int {
 	r.mu.RLock()
 	n := len(r.terms)

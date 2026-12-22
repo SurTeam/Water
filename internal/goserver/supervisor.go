@@ -5,15 +5,24 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/SurTeam/Water/internal/goplatform"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/SurTeam/Water/internal/gobuild"
+	"github.com/SurTeam/Water/internal/goplatform"
 	"github.com/SurTeam/Water/internal/gosupervisor"
+	"github.com/google/uuid"
+)
+
+var (
+	checkBinaryReplaced = goplatform.RunningBinaryReplaced
+	startSupervisorFunc = startSupervisor
 )
 
 // supervisorSocketPath keeps one supervisor per user and build variant, so a
@@ -47,15 +56,16 @@ func (s *Server) EnableSupervisor() error {
 			s.sharedSupervisor = true
 		}
 	}
-	current, legacy, ids, err := ensureSupervisor(socket)
+	s.supervisorBaseSocket = socket
+	current, legacySockets, legacyOwners, err := ensureSupervisor(socket, s.sharedSupervisor)
 	if err != nil {
 		return err
 	}
-	s.legacySupervisorSocket = legacy
-	if err := s.registry.AttachSupervisors(current, legacy, ids); err != nil {
+	if err := s.registry.AttachSupervisors(current, legacyOwners); err != nil {
 		return err
 	}
 	s.supervisorSocket = current
+	s.legacySupervisorSockets = legacySockets
 	return nil
 }
 
@@ -71,8 +81,8 @@ func (s *Server) EnableSupervisorFromEnv() error {
 
 // refreshSupervisorGeneration re-runs the macOS binary-replacement check for a
 // server that stayed alive across an in-place upgrade. New shells move to a
-// supervisor started from the current binary; existing pane ids stay on the
-// previous supervisor so recovery can still resume them.
+// supervisor started from the current binary; existing pane ids stay on their
+// previous supervisors so recovery can still resume them.
 func (s *Server) refreshSupervisorGeneration() error {
 	if s.supervisorSocket == "" || os.Getenv("WATER_PTY_SUPERVISOR") == "off" {
 		return nil
@@ -82,22 +92,22 @@ func (s *Server) refreshSupervisorGeneration() error {
 	if s.supervisorSocket == "" {
 		return nil
 	}
-	base := s.supervisorSocket
-	if s.legacySupervisorSocket != "" {
-		base = s.legacySupervisorSocket
+	base := s.supervisorBaseSocket
+	if base == "" {
+		base = s.supervisorSocket
 	}
-	current, legacy, ids, err := ensureSupervisor(base)
+	current, legacySockets, legacyOwners, err := ensureSupervisor(base, s.sharedSupervisor)
 	if err != nil {
 		return err
 	}
-	if current == s.supervisorSocket && legacy == s.legacySupervisorSocket {
+	if current == s.supervisorSocket && slices.Equal(legacySockets, s.legacySupervisorSockets) {
 		return nil
 	}
-	if err := s.registry.AttachSupervisors(current, legacy, ids); err != nil {
+	if err := s.registry.AttachSupervisors(current, legacyOwners); err != nil {
 		return err
 	}
 	s.supervisorSocket = current
-	s.legacySupervisorSocket = legacy
+	s.legacySupervisorSockets = legacySockets
 	return nil
 }
 
@@ -107,50 +117,258 @@ func (s *Server) UseSupervisor(socket string) error {
 	if err := s.registry.AttachSupervisor(socket); err != nil {
 		return err
 	}
+	s.supervisorBaseSocket = socket
 	s.supervisorSocket = socket
+	s.legacySupervisorSockets = nil
 	return nil
 }
 
-// ensureSupervisor returns the supervisor that must own new shells, plus the
-// supervisor that still owns programs started before its binary was replaced.
-// On macOS that replacement drops Full Disk Access: TCC checks the signature
-// now at the process path, and a supervisor kept across the upgrade fails it.
-func ensureSupervisor(socket string) (current, legacy string, legacyIDs []string, err error) {
-	client, dialErr := gosupervisor.Dial(socket)
-	if dialErr != nil {
-		return socket, "", nil, startSupervisor(socket, "")
+type probedSupervisor struct {
+	socket      string
+	pid         int
+	replaced    bool
+	startedAt   time.Time
+	socketMtime time.Time
+	liveIDs     []string
+	listOK      bool
+}
+
+// ensureSupervisor discovers all live supervisor generations belonging to base,
+// selects or starts the supervisor for new shells, reaps empty stale
+// generations, and maps each live legacy pane id to its newest owning
+// supervisor so multi-upgrade restarts never lose running PTYs.
+func ensureSupervisor(base string, shared bool) (current string, legacySockets []string, legacyOwners map[string]string, err error) {
+	executable, execErr := supervisorExecutable()
+	var currentGen string
+	if execErr == nil {
+		currentGen = supervisorGenerationSocket(base, executable)
 	}
-	replaced := supervisorReplaced(client)
-	terms, listErr := client.List()
-	_ = client.Close()
-	if !replaced {
-		return socket, "", nil, nil
-	}
-	_ = terms
-	_ = listErr
-	if listErr == nil {
-		for _, term := range terms {
-			if !term.Exited {
-				legacyIDs = append(legacyIDs, term.ID)
+
+	candidates := discoverSupervisorSockets(base, currentGen)
+	probed := make([]probedSupervisor, 0, len(candidates))
+	for _, sock := range candidates {
+		client, dialErr := gosupervisor.Dial(sock)
+		if dialErr != nil {
+			if goplatform.ConnectionRefused(dialErr) {
+				removeStaleSocketFile(sock)
+			}
+			continue
+		}
+		execPath, pid, execInfoErr := client.Executable()
+		replaced := supervisorReplacedInfo(execPath, pid, execInfoErr, executable, execErr)
+		terms, listErr := client.List()
+		_ = client.Close()
+
+		var startedAt, socketMtime time.Time
+		if info, statErr := os.Stat(sock); statErr == nil {
+			socketMtime = info.ModTime()
+		}
+		if pid > 0 {
+			if ts, tsErr := goplatform.ProcessStartTime(pid); tsErr == nil {
+				startedAt = ts
 			}
 		}
+		if startedAt.IsZero() {
+			startedAt = socketMtime
+		}
+
+		var liveIDs []string
+		if listErr == nil {
+			for _, term := range terms {
+				if !term.Exited {
+					liveIDs = append(liveIDs, term.ID)
+				}
+			}
+		}
+		probed = append(probed, probedSupervisor{
+			socket:      sock,
+			pid:         pid,
+			replaced:    replaced,
+			startedAt:   startedAt,
+			socketMtime: socketMtime,
+			liveIDs:     liveIDs,
+			listOK:      listErr == nil,
+		})
 	}
-	executable, err := supervisorExecutable()
-	if err != nil {
-		return "", "", nil, err
-	}
-	next := supervisorGenerationSocket(socket, executable)
-	if next == socket {
-		next += ".new"
-	}
-	if gen, genErr := gosupervisor.Dial(next); genErr == nil {
-		stale := supervisorReplaced(gen)
-		_ = gen.Close()
-		if !stale {
-			return next, socket, legacyIDs, nil
+
+	// Order oldest to newest so a newer supervisor always wins if an older
+	// buggy version left a duplicate pane id behind.
+	sort.Slice(probed, func(i, j int) bool {
+		if !probed[i].startedAt.Equal(probed[j].startedAt) {
+			return probed[i].startedAt.Before(probed[j].startedAt)
+		}
+		if !probed[i].socketMtime.Equal(probed[j].socketMtime) {
+			return probed[i].socketMtime.Before(probed[j].socketMtime)
+		}
+		if (probed[i].socket == base) != (probed[j].socket == base) {
+			return probed[i].socket == base
+		}
+		return probed[i].socket < probed[j].socket
+	})
+
+	currentIdx := -1
+	for i := len(probed) - 1; i >= 0; i-- {
+		if !probed[i].replaced {
+			currentIdx = i
+			break
 		}
 	}
-	return next, socket, legacyIDs, startSupervisor(next, executable)
+
+	occupied := make(map[string]bool, len(probed))
+	legacyOwners = make(map[string]string)
+	for i, p := range probed {
+		if i == currentIdx {
+			occupied[p.socket] = true
+			continue
+		}
+		if p.listOK && len(p.liveIDs) == 0 && !(shared && p.socket == base) {
+			if shutdownSupervisorSocket(p.socket) == nil {
+				continue
+			}
+		}
+		legacySockets = append(legacySockets, p.socket)
+		occupied[p.socket] = true
+		for _, id := range p.liveIDs {
+			legacyOwners[id] = p.socket
+		}
+	}
+
+	if currentIdx >= 0 {
+		current = probed[currentIdx].socket
+		for _, id := range probed[currentIdx].liveIDs {
+			delete(legacyOwners, id)
+		}
+		if len(legacyOwners) == 0 {
+			legacyOwners = nil
+		}
+		return current, legacySockets, legacyOwners, nil
+	}
+
+	next := base
+	if occupied[base] {
+		if execErr != nil {
+			return "", nil, nil, execErr
+		}
+		next = currentGen
+		if next == "" || next == base || occupied[next] {
+			next = uniqueGenerationSocket(base, executable, occupied)
+		}
+	}
+	if err := startSupervisorFunc(next, executable); err != nil {
+		return "", nil, nil, err
+	}
+	if len(legacyOwners) == 0 {
+		legacyOwners = nil
+	}
+	return next, legacySockets, legacyOwners, nil
+}
+
+func discoverSupervisorSockets(base, currentGen string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, ok := seen[path]; ok {
+			return
+		}
+		seen[path] = struct{}{}
+		out = append(out, path)
+	}
+	add(base)
+	add(currentGen)
+	dir := filepath.Dir(base)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		if isSupervisorGenerationSocket(base, full) {
+			add(full)
+		}
+	}
+	return out
+}
+
+func isSupervisorGenerationSocket(base, candidate string) bool {
+	if candidate == base {
+		return true
+	}
+	if filepath.Dir(candidate) != filepath.Dir(base) {
+		return false
+	}
+	newPrefix := base
+	if len(newPrefix)+4 > 100 {
+		newPrefix = newPrefix[:96]
+	}
+	if candidate == newPrefix+".new" {
+		return true
+	}
+	hexPrefix := base
+	if len(hexPrefix)+9 > 100 {
+		hexPrefix = hexPrefix[:91]
+	}
+	if strings.HasPrefix(candidate, hexPrefix+".") {
+		return isEightHexDigits(candidate[len(hexPrefix)+1:])
+	}
+	return false
+}
+
+func isEightHexDigits(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasLiveTerminals(terms []gosupervisor.ListedTerminal) bool {
+	for _, term := range terms {
+		if !term.Exited {
+			return true
+		}
+	}
+	return false
+}
+
+func removeStaleSocketFile(path string) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return
+	}
+	if info.Mode()&os.ModeSocket != 0 {
+		_ = os.Remove(path)
+	}
+}
+
+func shutdownSupervisorSocket(socket string) error {
+	client, err := gosupervisor.Dial(socket)
+	if err != nil {
+		if goplatform.ConnectionRefused(err) {
+			removeStaleSocketFile(socket)
+			return nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer client.Close()
+	if err := client.Shutdown(); err != nil {
+		return err
+	}
+	removeStaleSocketFile(socket)
+	return nil
 }
 
 // supervisorGenerationSocket names the supervisor for this exact binary, so the
@@ -158,9 +376,28 @@ func ensureSupervisor(socket string) (current, legacy string, legacyIDs []string
 func supervisorGenerationSocket(base, executable string) string {
 	info, err := os.Stat(executable)
 	if err != nil {
-		return base + ".new"
+		prefix := base
+		if len(prefix)+4 > 100 {
+			prefix = prefix[:96]
+		}
+		return prefix + ".new"
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", executable, info.ModTime().UnixNano(), info.Size())))
+	return generationSocketWithHash(base, fmt.Sprintf("%s:%d:%d", executable, info.ModTime().UnixNano(), info.Size()))
+}
+
+func uniqueGenerationSocket(base, executable string, occupied map[string]bool) string {
+	seed := time.Now().UnixNano()
+	for i := 0; i < 64; i++ {
+		candidate := generationSocketWithHash(base, fmt.Sprintf("%s:%d:%d", executable, seed, i))
+		if candidate != base && !occupied[candidate] {
+			return candidate
+		}
+	}
+	return generationSocketWithHash(base, uuid.NewString())
+}
+
+func generationSocketWithHash(base, material string) string {
+	sum := sha256.Sum256([]byte(material))
 	ext := "." + hex.EncodeToString(sum[:4])
 	next := base + ext
 	if len(next) > 100 {
@@ -205,22 +442,189 @@ func startSupervisor(socket, executable string) error {
 	return errors.New("PTY supervisor did not become ready")
 }
 
-// supervisorReplaced reports whether the running supervisor's binary changed
-// after that process started. A supervisor that cannot identify itself is older
-// than this check and is treated as replaced. The result is read once per
-// connection; callers must not repeat it on the spawn path.
-func supervisorReplaced(client *gosupervisor.Client) bool {
-	executable, pid, err := client.Executable()
-	if err != nil || executable == "" || pid <= 0 {
+// supervisorReplacedInfo reports whether the running supervisor's binary
+// changed after that process started. A supervisor that cannot identify itself
+// is older than this check and is treated as replaced.
+func supervisorReplacedInfo(executable string, pid int, execInfoErr error, currentExecutable string, currentErr error) bool {
+	if execInfoErr != nil || executable == "" || pid <= 0 {
 		return true
 	}
-	if current, currentErr := supervisorExecutable(); currentErr == nil && executable != current {
+	if currentErr == nil && currentExecutable != "" && executable != currentExecutable {
 		// The running process reports the path it was started from. An in-place
 		// upgrade replaces the file this server would start now.
-		executable = current
+		executable = currentExecutable
 	}
-	replaced, err := goplatform.RunningBinaryReplaced(pid, executable)
+	replaced, err := checkBinaryReplaced(pid, executable)
 	return err != nil || replaced
+}
+
+// dropLegacySupervisor removes socket from this server's tracked legacy list.
+func (s *Server) dropLegacySupervisor(socket string) {
+	s.lifecycleMu.Lock()
+	var filtered []string
+	for _, candidate := range s.legacySupervisorSockets {
+		if candidate != socket {
+			filtered = append(filtered, candidate)
+		}
+	}
+	s.legacySupervisorSockets = filtered
+	s.lifecycleMu.Unlock()
+	s.registry.ForgetLegacySupervisor(socket)
+}
+
+func (s *Server) canReapLegacySupervisorLocked(socket string, exclude ...uuid.UUID) bool {
+	if socket == "" || socket == s.supervisorSocket {
+		return false
+	}
+	if s.preserveSupervisor.Load() || s.recoveryActive() {
+		return false
+	}
+	if s.sharedSupervisor && socket == s.supervisorBaseSocket {
+		return false
+	}
+	if !slices.Contains(s.legacySupervisorSockets, socket) {
+		return false
+	}
+	return !s.registry.HasLiveTerminalOnSupervisor(socket, exclude...)
+}
+
+// maybeReapLegacySupervisor shuts down a non-shared legacy supervisor once its
+// last live terminal closes or exits, so old supervisor processes do not linger.
+func (s *Server) maybeReapLegacySupervisor(socket string, exclude ...uuid.UUID) {
+	s.lifecycleMu.Lock()
+	eligible := s.canReapLegacySupervisorLocked(socket, exclude...)
+	s.lifecycleMu.Unlock()
+	if !eligible {
+		return
+	}
+	go func() {
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-s.closing:
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			select {
+			case <-s.closing:
+				return
+			default:
+			}
+			s.lifecycleMu.Lock()
+			ok := s.canReapLegacySupervisorLocked(socket, exclude...)
+			s.lifecycleMu.Unlock()
+			if !ok {
+				return
+			}
+			client, err := gosupervisor.Dial(socket)
+			if err != nil {
+				if goplatform.ConnectionRefused(err) {
+					removeStaleSocketFile(socket)
+					s.dropLegacySupervisor(socket)
+				} else if errors.Is(err, os.ErrNotExist) {
+					s.dropLegacySupervisor(socket)
+				}
+				return
+			}
+			terms, listErr := client.List()
+			if listErr != nil {
+				_ = client.Close()
+				return
+			}
+			if hasLiveTerminals(terms) {
+				_ = client.Close()
+				continue
+			}
+			s.lifecycleMu.Lock()
+			stillOK := s.canReapLegacySupervisorLocked(socket, exclude...)
+			s.lifecycleMu.Unlock()
+			if !stillOK {
+				_ = client.Close()
+				return
+			}
+			if err := client.Shutdown(); err == nil {
+				removeStaleSocketFile(socket)
+				s.dropLegacySupervisor(socket)
+			}
+			_ = client.Close()
+			return
+		}
+	}()
+}
+
+// pruneOrphanedLegacyTerminals closes unreachable terminals left behind in
+// non-shared legacy supervisors after a recovery restore commits, and shuts
+// down any legacy supervisor that no longer holds an adopted live terminal.
+func (s *Server) pruneOrphanedLegacyTerminals(adopted map[string]map[string]struct{}) {
+	s.lifecycleMu.Lock()
+	if s.preserveSupervisor.Load() || len(s.legacySupervisorSockets) == 0 {
+		s.lifecycleMu.Unlock()
+		return
+	}
+	legacy := append([]string(nil), s.legacySupervisorSockets...)
+	current := s.supervisorSocket
+	base := s.supervisorBaseSocket
+	shared := s.sharedSupervisor
+	s.lifecycleMu.Unlock()
+
+	for _, sock := range legacy {
+		select {
+		case <-s.closing:
+			return
+		default:
+		}
+		if s.preserveSupervisor.Load() {
+			return
+		}
+		if sock == "" || sock == current || (shared && sock == base) {
+			continue
+		}
+		client, err := gosupervisor.Dial(sock)
+		if err != nil {
+			if goplatform.ConnectionRefused(err) {
+				removeStaleSocketFile(sock)
+				s.dropLegacySupervisor(sock)
+			} else if errors.Is(err, os.ErrNotExist) {
+				s.dropLegacySupervisor(sock)
+			}
+			continue
+		}
+		terms, listErr := client.List()
+		if listErr != nil {
+			_ = client.Close()
+			continue
+		}
+		keep := adopted[sock]
+		keptLive := 0
+		var orphans []uuid.UUID
+		for _, term := range terms {
+			if term.Exited {
+				continue
+			}
+			if _, ok := keep[term.ID]; ok {
+				keptLive++
+				continue
+			}
+			if id, parseErr := uuid.Parse(term.ID); parseErr == nil {
+				orphans = append(orphans, id)
+			}
+		}
+		if keptLive == 0 {
+			if !s.preserveSupervisor.Load() && !s.registry.HasLiveTerminalOnSupervisor(sock) {
+				if err := client.Shutdown(); err == nil {
+					removeStaleSocketFile(sock)
+					s.dropLegacySupervisor(sock)
+				}
+			}
+			_ = client.Close()
+			continue
+		}
+		for _, id := range orphans {
+			_ = client.CloseTerminal(id)
+		}
+		_ = client.Close()
+	}
 }
 
 // detachSupervisorOnClose releases terminals without terminating their programs.

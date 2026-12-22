@@ -177,16 +177,23 @@ func (s *Server) restoreLayout(d gomodel.RecoveryLayout) error {
 		return err
 	}
 	type spawned struct {
-		term *goterminal.Terminal
-		pane uuid.UUID
-		meta gomodel.TerminalMeta
+		term    *goterminal.Terminal
+		pane    uuid.UUID
+		meta    gomodel.TerminalMeta
+		resumed bool
 	}
 	var terms []spawned
+	adopted := make(map[string]map[string]struct{})
 	committed := false
 	defer func() {
 		if !committed {
 			for _, t := range terms {
-				s.registry.Remove(t.term.ID)
+				if t.resumed {
+					// Keep resumed supervisor programs alive so Retry restore can still reattach.
+					s.registry.Detach(t.term.ID)
+				} else {
+					s.registry.Remove(t.term.ID)
+				}
 			}
 		}
 	}()
@@ -202,11 +209,12 @@ func (s *Server) restoreLayout(d gomodel.RecoveryLayout) error {
 		program := s.Config.Shell.Program
 		args := append([]string(nil), s.Config.Shell.Args...)
 		var terminal *goterminal.Terminal
+		var resumed bool
 		var spawnErr error
 		if s.supervisorSocket != "" {
 			// A supervised pane may still be running from the previous server:
 			// resume it instead of restarting the program inside it.
-			terminal, _, spawnErr = s.registry.SpawnSupervisedPane(pane.ID, program, args, n.Size, n.CWD, true, n.InputModes)
+			terminal, resumed, spawnErr = s.registry.SpawnSupervisedPane(pane.ID, program, args, n.Size, n.CWD, true, n.InputModes)
 		} else {
 			terminal, spawnErr = s.registry.SpawnWithDir(program, args, n.Size, n.CWD)
 		}
@@ -214,8 +222,14 @@ func (s *Server) restoreLayout(d gomodel.RecoveryLayout) error {
 			return fmt.Errorf("restore pane %s: %w", pane.ID, spawnErr)
 		}
 		t := terminal
+		if sock := t.SupervisorSocket(); sock != "" {
+			if adopted[sock] == nil {
+				adopted[sock] = make(map[string]struct{})
+			}
+			adopted[sock][pane.ID.String()] = struct{}{}
+		}
 		meta := gomodel.TerminalMeta{TerminalID: t.ID, SessionID: uuid.New(), Program: program, Args: args, Size: t.Size(), ProcessName: strings.TrimLeft(filepath.Base(program), "-"), CWD: n.CWD, AgentLabel: n.AgentLabel}
-		terms = append(terms, spawned{t, pane.ID, meta})
+		terms = append(terms, spawned{t, pane.ID, meta, resumed})
 		if err := prepared.InstallTerminal(pane.ID, meta); err != nil {
 			return err
 		}
@@ -227,6 +241,9 @@ func (s *Server) restoreLayout(d gomodel.RecoveryLayout) error {
 	s.lastRecovery = d.ID
 	for _, t := range terms {
 		_, _ = s.watchTerminal(t.term, t.pane, t.meta)
+	}
+	if s.supervisorSocket != "" {
+		go s.pruneOrphanedLegacyTerminals(adopted)
 	}
 	return nil
 }
