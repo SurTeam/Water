@@ -34,10 +34,62 @@ type RecoveryTab struct {
 	ActivePane    uuid.UUID     `json:"active_pane"`
 	Tree          *RecoveryNode `json:"tree"`
 }
+type RecoveryAgentOSC struct {
+	Progress     *int   `json:"progress,omitempty"`
+	ProgramState string `json:"program_state,omitempty"`
+	ProgramApp   string `json:"program_app,omitempty"`
+}
+
+func (a *RecoveryAgentOSC) Validate() error {
+	if a == nil {
+		return nil
+	}
+	if a.Progress != nil && (*a.Progress < 0 || *a.Progress > 4) {
+		return errors.New("invalid recovery OSC progress state")
+	}
+	if a.ProgramState != "" {
+		switch a.ProgramState {
+		case "idle", "working", "blocked", "done", "error":
+		default:
+			return errors.New("invalid recovery OSC 7501 program state")
+		}
+	}
+	if a.ProgramApp != "" {
+		if a.ProgramState == "" || len(a.ProgramApp) > 32 {
+			return errors.New("invalid recovery OSC 7501 app identity")
+		}
+		for _, c := range []byte(a.ProgramApp) {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '+' || c == '-') {
+				return errors.New("invalid recovery OSC 7501 app identity")
+			}
+		}
+	}
+	return nil
+}
+
+func (a *RecoveryAgentOSC) Sequence() string {
+	if a == nil || a.Validate() != nil {
+		return ""
+	}
+	out := ""
+	if a.Progress != nil {
+		out += fmt.Sprintf("\x1b]9;4;%d\x1b\\", *a.Progress)
+	}
+	if a.ProgramState != "" {
+		if a.ProgramApp != "" {
+			out += "\x1b]7501;state=" + a.ProgramState + ":app=" + a.ProgramApp + "\x1b\\"
+		} else {
+			out += "\x1b]7501;state=" + a.ProgramState + "\x1b\\"
+		}
+	}
+	return out
+}
+
 type RecoveryNode struct {
 	// InputModes is a finite GUI checkpoint for legacy supervisors that cannot
 	// restore modes after truncating PTY output.
 	InputModes string                  `json:"input_modes,omitempty"`
+	AgentOSC   *RecoveryAgentOSC       `json:"agent_osc,omitempty"`
 	PaneID     uuid.UUID               `json:"pane_id,omitempty"`
 	SurfaceID  uuid.UUID               `json:"surface_id,omitempty"`
 	Axis       string                  `json:"axis,omitempty"`
@@ -135,6 +187,12 @@ func (d RecoveryLayout) Validate() error {
 			if n.Terminal && !filepath.IsAbs(n.CWD) {
 				return errors.New("terminal recovery requires an absolute current directory")
 			}
+			if !n.Terminal && n.AgentOSC != nil {
+				return errors.New("agent OSC status on non-terminal recovery node")
+			}
+			if err := n.AgentOSC.Validate(); err != nil {
+				return err
+			}
 			leaves[n.PaneID] = true
 			return nil
 		}
@@ -144,7 +202,7 @@ func (d RecoveryLayout) Validate() error {
 		if math.IsNaN(float64(n.Ratio)) || n.Ratio < .05 || n.Ratio > .95 {
 			return errors.New("invalid split ratio")
 		}
-		if n.Terminal || n.CWD != "" {
+		if n.Terminal || n.CWD != "" || n.AgentOSC != nil {
 			return errors.New("terminal data on split node")
 		}
 		if err := check(n.First, depth+1, leaves); err != nil {

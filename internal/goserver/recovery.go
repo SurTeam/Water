@@ -214,7 +214,7 @@ func (s *Server) restoreLayout(d gomodel.RecoveryLayout) error {
 		if s.supervisorSocket != "" {
 			// A supervised pane may still be running from the previous server:
 			// resume it instead of restarting the program inside it.
-			terminal, resumed, spawnErr = s.registry.SpawnSupervisedPane(pane.ID, program, args, n.Size, n.CWD, true, n.InputModes)
+			terminal, resumed, spawnErr = s.registry.SpawnSupervisedPane(pane.ID, program, args, n.Size, n.CWD, true, goterminal.RecoverySeed{InputModes: n.InputModes, AgentOSC: n.AgentOSC.Sequence()})
 		} else {
 			terminal, spawnErr = s.registry.SpawnWithDir(program, args, n.Size, n.CWD)
 		}

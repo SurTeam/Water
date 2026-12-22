@@ -115,6 +115,7 @@ func (m *MultiWorkspaceClient) ProjectRecoveryLayout(id uuid.UUID, d *gomodel.Re
 						term.mu.RLock()
 						if term.emu != nil {
 							n.InputModes = recoveryInputModes(term.emu.FrameSnapshot())
+							n.AgentOSC = recoveryAgentOSC(term.emu)
 						}
 						term.mu.RUnlock()
 					}
@@ -295,4 +296,26 @@ func recoveryInputModes(s govt.Snapshot) string {
 		out += "\x1b[?1016h"
 	}
 	return out
+}
+
+func recoveryAgentOSC(emu *govt.Emulator) *gomodel.RecoveryAgentOSC {
+	if emu == nil {
+		return nil
+	}
+	var out gomodel.RecoveryAgentOSC
+	if progress, reported := emu.ProgressState(); reported {
+		v := progress
+		out.Progress = &v
+	}
+	if state, app, reported := emu.ProgramStatus(); reported {
+		out.ProgramState = state
+		out.ProgramApp = app
+	}
+	if out.Progress == nil && out.ProgramState == "" {
+		return nil
+	}
+	if err := out.Validate(); err != nil {
+		return nil
+	}
+	return &out
 }

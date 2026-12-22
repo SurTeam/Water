@@ -177,6 +177,7 @@ func (t *Terminal) dropPrimaryLinesLocked(excess int) {
 			dropped++
 		}
 		if dropped == 0 {
+			t.evictedOSC.observeBytes(ev.Data)
 			t.replay[0] = goprotocol.TerminalEvent{}
 			t.replay = t.replay[1:]
 			continue
@@ -184,10 +185,12 @@ func (t *Terminal) dropPrimaryLinesLocked(excess int) {
 		t.outputNewlines -= dropped
 		excess -= dropped
 		if noMoreNewline || pos >= len(ev.Data) {
+			t.evictedOSC.observeBytes(ev.Data)
 			t.replay[0] = goprotocol.TerminalEvent{}
 			t.replay = t.replay[1:]
 			continue
 		}
+		t.evictedOSC.observeBytes(ev.Data[:pos])
 		ev.Data = dropReplayPrefix(ev.Data, pos)
 		if len(ev.Data) == 0 {
 			t.replay[0] = goprotocol.TerminalEvent{}
@@ -454,24 +457,37 @@ func capEscapeBytes(data []byte, limit int) []byte {
 	// twice, without building a table proportional to the escape count.
 	start, end := 0, 0
 	var mouse replayMouseModes
+	var osc replayAgentOSC
+	prefixSize := func() int {
+		if mouse.size()+osc.size() <= limit {
+			return mouse.size() + osc.size()
+		}
+		return mouse.size()
+	}
 	for end < len(data) {
 		next, complete := replaySpanEnd(data, end)
 		if !complete {
 			break
 		}
 		end = next
-		for end-start+mouse.size() > limit && start < end {
+		for end-start+prefixSize() > limit && start < end {
 			nextStart, _ := replaySpanEnd(data, start)
-			mouse.observe(data[start:nextStart])
+			span := data[start:nextStart]
+			mouse.observe(span)
+			osc.observeSpan(span)
 			start = nextStart
 		}
 	}
 	if end == len(data) && len(data) <= limit {
 		return data
 	}
-	// Preserve the last mouse settings from the discarded prefix. They are
-	// usually emitted only once at TUI startup, but control future input too.
+	// Preserve the last mouse settings and agent OSC status from the discarded
+	// prefix. They are usually emitted once or infrequently, so redraw floods
+	// would otherwise erase them.
 	prefix := mouse.prefix()
+	if oscPrefix := osc.prefix(); oscPrefix != "" && len(prefix)+len(oscPrefix) <= limit {
+		prefix += oscPrefix
+	}
 	if len(prefix) > limit || (len(prefix) == 0 && start == end) {
 		return nil
 	}

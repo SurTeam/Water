@@ -70,6 +70,7 @@ type Terminal struct {
 	altReplay       []byte
 	altSeq          uint64
 	scanHold        []byte
+	evictedOSC      replayAgentOSC
 
 	// Incremental eligibility for primary replay compaction, owned by mu.
 	primarySegmentBytes  int
@@ -504,6 +505,25 @@ func (t *Terminal) Replay() []goprotocol.TerminalEvent {
 	defer t.mu.RUnlock()
 	out := make([]goprotocol.TerminalEvent, len(t.replay))
 	copy(out, t.replay)
+	if prefix := t.evictedOSC.prefix(); prefix != "" {
+		if len(out) > 0 && out[0].Kind == goprotocol.OutputEvent {
+			merged := make([]byte, len(prefix)+len(out[0].Data))
+			copy(merged, prefix)
+			copy(merged[len(prefix):], out[0].Data)
+			out[0].Data = merged
+		} else {
+			var firstSeq uint64
+			if len(out) > 0 {
+				firstSeq = out[0].Seq
+			} else if t.altScreen && len(t.altReplay) > 0 {
+				firstSeq = t.altSeq
+			}
+			prepended := make([]goprotocol.TerminalEvent, len(out)+1)
+			prepended[0] = goprotocol.TerminalEvent{Kind: goprotocol.OutputEvent, Seq: firstSeq, Size: t.size, Data: []byte(prefix)}
+			copy(prepended[1:], out)
+			out = prepended
+		}
+	}
 	if !t.altScreen || len(t.altReplay) == 0 {
 		return out
 	}

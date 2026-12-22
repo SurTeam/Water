@@ -141,11 +141,18 @@ func (r *Registry) SupervisorSocket() string {
 	return r.supervisor.socket
 }
 
+// RecoverySeed carries finite GUI-captured metadata seeded ahead of a resumed
+// supervised terminal's retained output so newer reports/resets still win.
+type RecoverySeed struct {
+	InputModes string
+	AgentOSC   string
+}
+
 // SpawnSupervisedPane starts a pane's terminal in the supervisor under the pane
 // id. resume is set only by recovery: it keeps the program a previous server left
 // running instead of replacing it. An ordinary spawn always replaces the pane's
 // terminal, even though the supervisor key stays the same.
-func (r *Registry) SpawnSupervisedPane(pane uuid.UUID, program string, args []string, size goprotocol.TerminalSize, cwd string, resume bool, inputModes ...string) (*Terminal, bool, error) {
+func (r *Registry) SpawnSupervisedPane(pane uuid.UUID, program string, args []string, size goprotocol.TerminalSize, cwd string, resume bool, seed ...RecoverySeed) (*Terminal, bool, error) {
 	// The supervisor keeps the PTY under the pane id so a later server can resume
 	// it, but each terminal instance gets its own id. Clients attach by instance
 	// id, so a replacement is visible to them instead of silently reusing a
@@ -166,13 +173,13 @@ func (r *Registry) SpawnSupervisedPane(pane uuid.UUID, program string, args []st
 			r.Remove(previous)
 		}
 	}
-	return r.SpawnSupervised(pane, program, args, size, cwd, resume, inputModes...)
+	return r.SpawnSupervised(pane, program, args, size, cwd, resume, seed...)
 }
 
 // SpawnSupervised starts a terminal in the supervisor under key and mirrors its
 // output into this registry's replay. The returned Terminal has its own instance
 // id; only the supervisor key survives a restart.
-func (r *Registry) SpawnSupervised(key uuid.UUID, program string, args []string, size goprotocol.TerminalSize, cwd string, resume bool, inputModes ...string) (*Terminal, bool, error) {
+func (r *Registry) SpawnSupervised(key uuid.UUID, program string, args []string, size goprotocol.TerminalSize, cwd string, resume bool, seed ...RecoverySeed) (*Terminal, bool, error) {
 	keyString := key.String()
 	r.mu.RLock()
 	supervisor := r.supervisor
@@ -253,9 +260,12 @@ func (r *Registry) SpawnSupervised(key uuid.UUID, program string, args []string,
 	// Older supervisors cannot checkpoint discarded mode commands. Seed only a
 	// resumed, truncated stream without a supervisor checkpoint, before its tail
 	// so retained resets and subsequent live output still take precedence.
-	if len(inputModes) > 0 {
-		if modes := legacyRecoveryInputModes(attach, resumed, inputModes[0]); modes != "" {
+	if len(seed) > 0 {
+		if modes := legacyRecoveryInputModes(attach, resumed, seed[0].InputModes); modes != "" {
 			t.publish(goprotocol.TerminalEvent{Kind: goprotocol.OutputEvent, Size: size, Data: []byte(modes)})
+		}
+		if osc := recoveryAgentOSCSeed(resumed, seed[0].AgentOSC); osc != "" {
+			t.publish(goprotocol.TerminalEvent{Kind: goprotocol.OutputEvent, Size: size, Data: []byte(osc)})
 		}
 	}
 
@@ -618,4 +628,51 @@ func legacyRecoveryInputModes(attach gosupervisor.Attach, resumed bool, modes st
 		return ""
 	}
 	return validatedRecoveryInputModes(modes)
+}
+
+// Accept only canonical ST-terminated OSC 9;4 and OSC 7501 sequences from a
+// recovery checkpoint. Arbitrary bytes, text, or other escapes are rejected.
+func validatedRecoveryAgentOSC(input string) string {
+	if len(input) == 0 || len(input) > 128 {
+		return ""
+	}
+	var osc replayAgentOSC
+	rest := input
+	for len(rest) > 0 {
+		if !strings.HasPrefix(rest, "\x1b]") {
+			return ""
+		}
+		end := strings.Index(rest, "\x1b\\")
+		if end < 0 {
+			return ""
+		}
+		span := rest[:end+2]
+		switch {
+		case strings.HasPrefix(span, "\x1b]9;4;"):
+			prev := osc.progress
+			osc.progress = ""
+			osc.observeSpan([]byte(span))
+			if osc.progress != span || prev != "" {
+				return ""
+			}
+		case strings.HasPrefix(span, "\x1b]7501;"):
+			prev := osc.programStatus
+			osc.programStatus = ""
+			osc.observeSpan([]byte(span))
+			if osc.programStatus != span || prev != "" {
+				return ""
+			}
+		default:
+			return ""
+		}
+		rest = rest[end+2:]
+	}
+	return osc.prefix()
+}
+
+func recoveryAgentOSCSeed(resumed bool, osc string) string {
+	if !resumed {
+		return ""
+	}
+	return validatedRecoveryAgentOSC(osc)
 }

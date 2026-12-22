@@ -13,6 +13,7 @@ import (
 	"github.com/SurTeam/Water/internal/gomodel"
 	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/SurTeam/Water/internal/gosupervisor"
+	"github.com/SurTeam/Water/internal/govt"
 	"github.com/google/uuid"
 )
 
@@ -469,4 +470,142 @@ func TestLegacySupervisorReapedWhenLastProcessExitsNaturally(t *testing.T) {
 		t.Fatalf("terminal.send_text: %v", rpcErr)
 	}
 	waitSupervisorDone(t, legacy, "legacy-after-natural-exit")
+}
+
+func TestRestoreLayoutSeedsAgentOSCOnlyOnResumedTruncatedPane(t *testing.T) {
+	tmpDir := t.TempDir()
+	socket := filepath.Join("/tmp", "water-go-osc-"+uuid.NewString()+".sock")
+	sup := gosupervisor.NewServer()
+	if err := sup.Listen(socket); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Close() }()
+
+	resumedPane := uuid.New()
+	freshPane := uuid.New()
+
+	client, err := gosupervisor.Dial(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = client.Spawn(gosupervisor.SpawnSpec{
+		ID:      resumedPane,
+		Program: "/bin/sh",
+		Args:    []string{"-c", "i=0; while [ $i -lt 2200 ]; do printf '%01024d\\n' $i; i=$((i+1)); done; printf 'TRUNC_DONE\\n'; sleep 30"},
+		Cwd:     tmpDir,
+		Size:    struct{ Lines, Columns uint16 }{Lines: 24, Columns: 80},
+	})
+	_ = client.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until supervisor history has truncated past 2 MiB and marker appeared.
+	c, err := gosupervisor.Dial(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, events, err := c.Attach(resumedPane, 0)
+	if err != nil {
+		_ = c.Close()
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	found := false
+	for !found {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				_ = c.Close()
+				t.Fatal("supervisor stream closed before TRUNC_DONE")
+			}
+			if ev.Kind == gosupervisor.EventOutput {
+				buf.Write(ev.Output)
+				if strings.Contains(buf.String(), "TRUNC_DONE") {
+					found = true
+				}
+			}
+		case <-timer.C:
+			_ = c.Close()
+			t.Fatal("timed out waiting for TRUNC_DONE")
+		}
+	}
+	_ = c.Close()
+	c, err = gosupervisor.Dial(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attach, _, err := c.Attach(resumedPane, 0)
+	_ = c.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !attach.Truncated {
+		t.Fatalf("expected truncated supervisor history, got offset=%d available=%d", attach.Offset, attach.Available)
+	}
+
+	cfg := goconfig.Default()
+	cfg.Shell.Program = "/bin/sh"
+	cfg.Shell.Args = []string{"-c", "sleep 30"}
+	srv := NewWithConfig(filepath.Join(tmpDir, "server.sock"), cfg)
+	if err := srv.UseSupervisor(socket); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	prog := 3
+	layout := makeRecoveryLayout(tmpDir, resumedPane, freshPane)
+	layout.Workspaces[0].Tabs[0].Tree.AgentOSC = &gomodel.RecoveryAgentOSC{
+		Progress:     &prog,
+		ProgramState: "working",
+		ProgramApp:   "pi",
+	}
+	layout.Workspaces[0].Tabs[1].Tree.AgentOSC = &gomodel.RecoveryAgentOSC{
+		Progress:     &prog,
+		ProgramState: "blocked",
+		ProgramApp:   "pi",
+	}
+
+	if err := srv.restoreLayout(layout); err != nil {
+		t.Fatalf("restoreLayout: %v", err)
+	}
+
+	evalReplay := func(pane uuid.UUID) (*govt.Emulator, bool) {
+		t.Helper()
+		tid, ok := srv.model.TerminalForPane(pane)
+		if !ok {
+			t.Fatalf("missing terminal for pane %s", pane)
+		}
+		term, ok := srv.registry.Get(tid)
+		if !ok {
+			t.Fatalf("registry missing terminal for pane %s", pane)
+		}
+		emu := govt.New(80, 24, 100)
+		for _, ev := range term.Replay() {
+			if ev.Kind == goprotocol.OutputEvent {
+				emu.WriteReplay(ev.Data)
+			}
+		}
+		return emu, true
+	}
+
+	resumedEmu, _ := evalReplay(resumedPane)
+	defer resumedEmu.Close()
+	if p, ok := resumedEmu.ProgressState(); !ok || p != 3 {
+		t.Fatalf("resumed progress=(%d,%v), want (3,true)", p, ok)
+	}
+	if s, a, ok := resumedEmu.ProgramStatus(); !ok || s != "working" || a != "pi" {
+		t.Fatalf("resumed program=(%q,%q,%v), want (working,pi,true)", s, a, ok)
+	}
+
+	freshEmu, _ := evalReplay(freshPane)
+	defer freshEmu.Close()
+	if p, ok := freshEmu.ProgressState(); ok {
+		t.Fatalf("fresh pane unexpectedly inherited progress=%d", p)
+	}
+	if s, a, ok := freshEmu.ProgramStatus(); ok {
+		t.Fatalf("fresh pane unexpectedly inherited program=(%q,%q)", s, a)
+	}
 }

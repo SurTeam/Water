@@ -240,6 +240,33 @@ func TestRecoveryLayoutRoundTripProof(t *testing.T) {
 		{"empty layout with active workspace", func(d *RecoveryLayout) {
 			d.Workspaces = nil
 		}},
+		{"agent osc on split node", func(d *RecoveryLayout) {
+			p := 3
+			d.Workspaces[0].Tabs[0].Tree.AgentOSC = &RecoveryAgentOSC{Progress: &p}
+		}},
+		{"agent osc on non-terminal leaf", func(d *RecoveryLayout) {
+			d.Workspaces[0].Tabs[0].Tree.First.AgentOSC = &RecoveryAgentOSC{ProgramState: "working"}
+		}},
+		{"agent osc progress too low", func(d *RecoveryLayout) {
+			p := -1
+			d.Workspaces[0].Tabs[0].Tree.Second.AgentOSC = &RecoveryAgentOSC{Progress: &p}
+		}},
+		{"agent osc progress too high", func(d *RecoveryLayout) {
+			p := 5
+			d.Workspaces[0].Tabs[0].Tree.Second.AgentOSC = &RecoveryAgentOSC{Progress: &p}
+		}},
+		{"agent osc invalid program state", func(d *RecoveryLayout) {
+			d.Workspaces[0].Tabs[0].Tree.Second.AgentOSC = &RecoveryAgentOSC{ProgramState: "clear"}
+		}},
+		{"agent osc app without state", func(d *RecoveryLayout) {
+			d.Workspaces[0].Tabs[0].Tree.Second.AgentOSC = &RecoveryAgentOSC{ProgramApp: "pi"}
+		}},
+		{"agent osc invalid app chars", func(d *RecoveryLayout) {
+			d.Workspaces[0].Tabs[0].Tree.Second.AgentOSC = &RecoveryAgentOSC{ProgramState: "working", ProgramApp: "bad app"}
+		}},
+		{"agent osc app too long", func(d *RecoveryLayout) {
+			d.Workspaces[0].Tabs[0].Tree.Second.AgentOSC = &RecoveryAgentOSC{ProgramState: "working", ProgramApp: "abcdefghijklmnopqrstuvwxyz0123456"}
+		}},
 	}
 	for _, tc := range mutations {
 		d := validBase()
@@ -252,4 +279,35 @@ func TestRecoveryLayoutRoundTripProof(t *testing.T) {
 		}
 	}
 	t.Logf("roundTrips=%d negativeMutations=%d", roundTrips, len(mutations))
+}
+
+func TestRecoveryAgentOSCValidationAndSequence(t *testing.T) {
+	var nilOSC *RecoveryAgentOSC
+	if err := nilOSC.Validate(); err != nil || nilOSC.Sequence() != "" {
+		t.Fatalf("nil AgentOSC: err=%v seq=%q", err, nilOSC.Sequence())
+	}
+	p3 := 3
+	cases := []struct {
+		name string
+		osc  RecoveryAgentOSC
+		want string
+	}{
+		{"empty", RecoveryAgentOSC{}, ""},
+		{"progress_only", RecoveryAgentOSC{Progress: &p3}, "\x1b]9;4;3\x1b\\"},
+		{"program_only", RecoveryAgentOSC{ProgramState: "blocked"}, "\x1b]7501;state=blocked\x1b\\"},
+		{"program_with_app", RecoveryAgentOSC{ProgramState: "working", ProgramApp: "pi"}, "\x1b]7501;state=working:app=pi\x1b\\"},
+		{"both", RecoveryAgentOSC{Progress: &p3, ProgramState: "done", ProgramApp: "antigravity"}, "\x1b]9;4;3\x1b\\\x1b]7501;state=done:app=antigravity\x1b\\"},
+	}
+	for _, tc := range cases {
+		if err := tc.osc.Validate(); err != nil {
+			t.Fatalf("%s: unexpected Validate error: %v", tc.name, err)
+		}
+		if got := tc.osc.Sequence(); got != tc.want {
+			t.Fatalf("%s: Sequence()=%q want %q", tc.name, got, tc.want)
+		}
+	}
+	bad := RecoveryAgentOSC{ProgramState: "clear"}
+	if bad.Sequence() != "" {
+		t.Fatalf("invalid AgentOSC produced sequence %q", bad.Sequence())
+	}
 }
