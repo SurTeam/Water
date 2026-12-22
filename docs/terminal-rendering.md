@@ -77,7 +77,9 @@ temporary GUI/server are closed.
 
 Water displays static Kitty RGB/RGBA/PNG streams (including compressed chunks,
 default `f=32` raw RGBA when `f` is omitted with `s`/`v`, negative `z`-index
-underlays drawn behind terminal text, `d=a/A`/`i/I`/`r/R`/`z/Z`/`c/C`/`p/P`/`x/X`/`y/Y`
+layering (`z < -1073741824` drawn beneath cell backgrounds, `-1073741824 <= z < 0`
+drawn above cell backgrounds and beneath terminal text, and `z >= 0` drawn above
+text), `d=a/A`/`i/I`/`r/R`/`z/Z`/`c/C`/`p/P`/`x/X`/`y/Y`
 deletion, and Unicode placeholders), iTerm2 inline images (including
 `doNotMoveCursor=1` and wrapped/unpadded base64) and Sixel (up to 1024 color
 registers). Images follow their buffer's

@@ -3,6 +3,7 @@ package goui
 import (
 	"testing"
 
+	"github.com/SurTeam/Water/internal/govt"
 	"github.com/hajimehoshi/ebiten/v2/text/v2"
 	"golang.org/x/image/font/gofont/gomono"
 	"golang.org/x/image/font/gofont/gomonobold"
@@ -29,5 +30,73 @@ func TestNativeCellPreservesDescendersAtTightLineHeights(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestClassifyTerminalImageLayers(t *testing.T) {
+	cases := []struct {
+		name     string
+		images   []govt.TerminalImage
+		wantDeep bool
+		wantMid  bool
+		wantMode nativeRowBgMode
+	}{
+		{
+			name:     "empty",
+			wantMode: nativeRowBgOpaque,
+		},
+		{
+			name:     "foreground_only",
+			images:   []govt.TerminalImage{{ZIndex: 0}, {ZIndex: 5}},
+			wantMode: nativeRowBgOpaque,
+		},
+		{
+			name:     "mid_underlay_minus_one",
+			images:   []govt.TerminalImage{{ZIndex: -1}},
+			wantMid:  true,
+			wantMode: nativeRowBgTextOnly,
+		},
+		{
+			name:     "mid_underlay_boundary",
+			images:   []govt.TerminalImage{{ZIndex: kittyBackgroundZIndexLimit}},
+			wantMid:  true,
+			wantMode: nativeRowBgTextOnly,
+		},
+		{
+			name:     "deep_underlay_boundary",
+			images:   []govt.TerminalImage{{ZIndex: kittyBackgroundZIndexLimit - 1}},
+			wantDeep: true,
+			wantMode: nativeRowBgTransparentDefault,
+		},
+		{
+			name:     "deep_and_foreground",
+			images:   []govt.TerminalImage{{ZIndex: kittyBackgroundZIndexLimit - 1}, {ZIndex: 1}},
+			wantDeep: true,
+			wantMode: nativeRowBgTransparentDefault,
+		},
+		{
+			name:     "deep_and_mid",
+			images:   []govt.TerminalImage{{ZIndex: kittyBackgroundZIndexLimit - 1}, {ZIndex: -1}},
+			wantDeep: true,
+			wantMid:  true,
+			wantMode: nativeRowBgTextOnly,
+		},
+		{
+			name:     "deep_mid_and_foreground",
+			images:   []govt.TerminalImage{{ZIndex: -1 << 31}, {ZIndex: -1}, {ZIndex: 0}},
+			wantDeep: true,
+			wantMid:  true,
+			wantMode: nativeRowBgTextOnly,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotDeep, gotMid, gotMode := classifyTerminalImageLayers(tc.images)
+			if gotDeep != tc.wantDeep || gotMid != tc.wantMid || gotMode != tc.wantMode {
+				t.Fatalf("classifyTerminalImageLayers(%+v) = (%v, %v, %v), want (%v, %v, %v)",
+					tc.images, gotDeep, gotMid, gotMode, tc.wantDeep, tc.wantMid, tc.wantMode)
+			}
+		})
 	}
 }

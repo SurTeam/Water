@@ -425,3 +425,56 @@ func TestItermDoNotMoveCursorAndWrappedBase64(t *testing.T) {
 		t.Fatalf("doNotMoveCursor moved cursor to (%d,%d), want (2,1)", s.CursorX, s.CursorY)
 	}
 }
+
+func TestKittyCodexRecap2026FrameSequence(t *testing.T) {
+	e := New(40, 12, 100)
+	defer e.Close()
+	e.SetCellSize(8, 16)
+
+	b64 := tinyPNG(t)
+	if len(b64) < 8 {
+		t.Fatalf("unexpected tinyPNG base64 length: %d", len(b64))
+	}
+	mid := len(b64) / 2
+	chunk1, chunk2 := b64[:mid], b64[mid:]
+
+	var frame bytes.Buffer
+	frame.WriteString("\x1b[?1049h\x1b[?2026h\x1b[?7l\x1b[48;2;3;10;24m\x1b[2J")
+	frame.WriteString("\x1b[2;3H")
+	frame.WriteString("\x1b_Ga=T,z=-1,t=d,f=100,c=10,r=4,q=2,i=49376,m=1,C=1;" + chunk1 + "\x1b\\")
+	frame.WriteString("\x1b_Gm=0,q=2;" + chunk2 + "\x1b\\")
+	frame.WriteString("\x1b[3;5H\x1b[0;1;38;2;234;176;109;48;2;3;10;24m2026\x1b[0m\x1b[?7h\x1b[?2026l")
+
+	e.Write(frame.Bytes())
+	s := e.Snapshot()
+	if !s.AltScreen {
+		t.Fatalf("expected alt screen active")
+	}
+	if len(s.Images) != 1 {
+		t.Fatalf("images = %d, want 1", len(s.Images))
+	}
+	img := s.Images[0]
+	if img.ZIndex != -1 || img.Row != 1 || img.Column != 2 || img.Width != 10 || img.Height != 4 {
+		t.Fatalf("unexpected recap image placement: %+v", img)
+	}
+	// Verify overlay text and RGB(3,10,24) background survived BCE and image placement.
+	row := s.RowsData[2]
+	if row.Cells[4].Text != "2" || row.Cells[5].Text != "0" || row.Cells[6].Text != "2" || row.Cells[7].Text != "6" {
+		t.Fatalf("overlay text missing at row 2 col 4..7: %+v", row.Cells[4:8])
+	}
+	wantBg := Color{Mode: ColorRGB, Value: uint32(3)<<16 | uint32(10)<<8 | uint32(24)}
+	if row.Cells[4].BG != wantBg {
+		t.Fatalf("overlay cell bg = %+v, want %+v", row.Cells[4].BG, wantBg)
+	}
+	// Verify a blank cleared cell also retains RGB(3,10,24) background.
+	if s.RowsData[0].Cells[0].BG != wantBg {
+		t.Fatalf("margin cell bg = %+v, want %+v", s.RowsData[0].Cells[0].BG, wantBg)
+	}
+
+	// Verify cleanup sequence emitted by Recap on exit removes the image and frees bytes.
+	e.Write([]byte("\x1b_Ga=d,d=I,i=49376,q=2;\x1b\\"))
+	s = e.Snapshot()
+	if len(s.Images) != 0 || e.ImageBytes() != 0 {
+		t.Fatalf("after recap delete: images = %d bytes = %d", len(s.Images), e.ImageBytes())
+	}
+}

@@ -85,14 +85,45 @@ type nativeTerminalStyle struct {
 	fontGeneration uint64
 }
 
+// Per the Kitty graphics protocol spec, z-indices below INT32_MIN/2 (-1<<30)
+// draw beneath cell background colors, [-1<<30, 0) draw above cell backgrounds
+// and beneath text, and z >= 0 draw above text.
+const kittyBackgroundZIndexLimit int32 = -1 << 30
+
+type nativeRowBgMode uint8
+
+const (
+	nativeRowBgOpaque nativeRowBgMode = iota
+	nativeRowBgTransparentDefault
+	nativeRowBgTextOnly
+)
+
+func classifyTerminalImageLayers(images []govt.TerminalImage) (hasDeepUnderlay, hasMidUnderlay bool, mode nativeRowBgMode) {
+	for _, graphic := range images {
+		if graphic.ZIndex < kittyBackgroundZIndexLimit {
+			hasDeepUnderlay = true
+		} else if graphic.ZIndex < 0 {
+			hasMidUnderlay = true
+		}
+	}
+	switch {
+	case hasMidUnderlay:
+		return hasDeepUnderlay, hasMidUnderlay, nativeRowBgTextOnly
+	case hasDeepUnderlay:
+		return hasDeepUnderlay, hasMidUnderlay, nativeRowBgTransparentDefault
+	default:
+		return false, false, nativeRowBgOpaque
+	}
+}
+
 type nativeTerminalTexture struct {
-	rows          map[int]nativeRowTexture
-	images        map[uint64]*ebiten.Image
-	style         nativeTerminalStyle
-	surface       *ebiten.Image
-	nextRow       int
-	asciiGlyphs   [4]asciiGlyphTable
-	transparentBg bool
+	rows        map[int]nativeRowTexture
+	images      map[uint64]*ebiten.Image
+	style       nativeTerminalStyle
+	surface     *ebiten.Image
+	nextRow     int
+	asciiGlyphs [4]asciiGlyphTable
+	rowBgMode   nativeRowBgMode
 }
 
 // Match content before recycling any texture: scrolling moves unchanged rows
@@ -322,13 +353,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 	}
 	rowCount := min(snap.Rows, len(snap.RowsData), (r.Dy()+lh-1)/lh)
 	width, height := max(1, snap.Cols*cw), max(1, rowCount*lh)
-	hasUnderlayImage := false
-	for _, graphic := range snap.Images {
-		if graphic.ZIndex < 0 {
-			hasUnderlayImage = true
-			break
-		}
-	}
+	hasDeepUnderlay, hasMidUnderlay, desiredRowBgMode := classifyTerminalImageLayers(snap.Images)
 	if style != cache.style || cache.surface == nil || cache.surface.Bounds().Size() != image.Pt(width, height) {
 		if cache.surface != nil {
 			cache.surface.Deallocate()
@@ -347,12 +372,12 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		cache.asciiGlyphs = [4]asciiGlyphTable{}
 		v.cache = map[int]preparedRow{}
 		cache.style = style
-		cache.transparentBg = hasUnderlayImage
+		cache.rowBgMode = desiredRowBgMode
 	}
 	endMatch := traceNativeWork("terminal.row_match")
 	recycleNativeRows(cache, v, snap.RowsData[:rowCount])
-	if cache.transparentBg != hasUnderlayImage {
-		cache.transparentBg = hasUnderlayImage
+	if cache.rowBgMode != desiredRowBgMode {
+		cache.rowBgMode = desiredRowBgMode
 		for y, row := range cache.rows {
 			row.dirty = true
 			cache.rows[y] = row
@@ -388,13 +413,15 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			rasterRows++
 			target := rendered.image
 			top := target.Bounds().Min.Y
-			if hasUnderlayImage {
-				target.Fill(color.RGBA{})
-			} else {
+			if desiredRowBgMode == nativeRowBgOpaque {
 				target.Fill(v.Theme.Background)
+			} else {
+				target.Fill(color.RGBA{})
 			}
-			for _, bg := range prepared.backgrounds {
-				nativeRect(target, image.Rect(bg.startColumn*cw, top, (bg.startColumn+bg.spanColumns)*cw, top+lh), bg.color)
+			if desiredRowBgMode != nativeRowBgTextOnly {
+				for _, bg := range prepared.backgrounds {
+					nativeRect(target, image.Rect(bg.startColumn*cw, top, (bg.startColumn+bg.spanColumns)*cw, top+lh), bg.color)
+				}
 			}
 			for _, run := range prepared.text {
 				textRuns++
@@ -485,9 +512,27 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		}
 		imageDst.DrawImage(tex.SubImage(source).(*ebiten.Image), op)
 	}
-	if hasUnderlayImage {
+	if hasDeepUnderlay {
 		for _, graphic := range snap.Images {
-			if graphic.ZIndex < 0 {
+			if graphic.ZIndex < kittyBackgroundZIndexLimit {
+				drawGraphic(graphic)
+			}
+		}
+	}
+	if hasMidUnderlay {
+		for y := 0; y < rowCount; y++ {
+			row := snap.RowsData[y]
+			prepared, ok := v.cache[y]
+			if !ok || prepared.hash != row.Hash {
+				prepared = v.prepareRowInto(row, prepared)
+				v.cache[y] = prepared
+			}
+			for _, bg := range prepared.backgrounds {
+				nativeRect(dst, image.Rect(r.Min.X+bg.startColumn*cw, r.Min.Y+y*lh, r.Min.X+(bg.startColumn+bg.spanColumns)*cw, r.Min.Y+(y+1)*lh), bg.color)
+			}
+		}
+		for _, graphic := range snap.Images {
+			if graphic.ZIndex >= kittyBackgroundZIndexLimit && graphic.ZIndex < 0 {
 				drawGraphic(graphic)
 			}
 		}
