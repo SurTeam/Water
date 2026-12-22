@@ -145,7 +145,7 @@ func runConnections(ctx cliContext, args []string) error {
 
 func runUI(ctx cliContext, args []string) error {
 	if len(args) == 0 {
-		return errors.New("ui requires key, state, content, screenshot, wheel, click, or menu")
+		return errors.New("ui requires key, state, content, screenshot, wheel, click, drag, or menu")
 	}
 	var out any
 	call := func(method string, params map[string]any, out any) error {
@@ -1279,62 +1279,96 @@ func maxInt(a, b int) int {
 }
 
 func printUsage() {
-	fmt.Print(`water ctl [--socket PATH] <command> ...
+	fmt.Print(usageText())
+}
+
+func usageText() string {
+	return `water ctl [--socket|--control-socket PATH] [--config PATH] <command> ...
 
 Introspection:
+  water ctl ping
   water ctl state
   water ctl info
-  water ctl version
-  water ctl server info
-  water ctl connections list
+  water ctl version                              (aliases: --version, -V)
+  water ctl client [info|version|connections]
+  water ctl connections list                     (aliases: connection, sockets, socket)
   water ctl debug memory
   water ctl debug metrics
 
-UI:
-  water ctl ui key cmd-t
-  water ctl ui state
-  water ctl ui content --pane UUID [--start-row 0 --rows 256] [--window UUID]
-  water ctl ui screenshot --output target/water.png
-  water ctl ui click --x 240 --y 100 --click-count 2 [--shift]
-  water ctl ui drag --x 600 --y 300 --to-x 720 --to-y 300
-  water ctl ui wheel --x 120 --y 20 --dx 0 --dy 3
+Server & Web:
+  water ctl server info                          (alias: version)
+  water ctl server connections list
+  water ctl server shutdown
+  water ctl server web status|start|stop|pair|devices
+  water ctl server web configure [--listen-address ADDR] [--listen-port PORT] [--tls true|false] [--cert PATH] [--key PATH] [--enabled true|false]
+  water ctl server web cancel INVITATION_UUID
+  water ctl server web revoke DEVICE_UUID
 
-Workspace/tab/pane:
-  water ctl workspace new
+UI (all accept --window UUID):
+  water ctl ui state                             (alias: snapshot)
+  water ctl ui content --pane UUID [--start-row 0] [--rows 256] [--window UUID]
+  water ctl ui key <keystroke>                   (alias: keystroke; e.g. cmd-t, text:..., key:...)
+  water ctl ui click --x 240 --y 100 [--click-count 2] [--shift]
+  water ctl ui drag --x 600 --y 300 --to-x 720 --to-y 300
+  water ctl ui wheel [--x 120] [--y 20] [--dx 0] [--dy 3]
+  water ctl ui screenshot [--output target/water-screenshot.png]  (alias: capture)
+  water ctl ui menu [--action] <action>          (hide-window|show-window|minimize-window|quit-gui|quit-and-server|check-updates; macOS: file-picker-cancel|file-picker-select:<PATH>)
+
+Workspace / Tab / Pane / Surface:
+  water ctl workspace new                        (alias: create)
   water ctl workspace list
-  water ctl workspace rename --workspace UUID --title Dev
+  water ctl workspace activate --workspace UUID
+  water ctl workspace rename [--workspace UUID] --title Dev
   water ctl workspace reorder --workspace UUID --index 0
-  water ctl tab new --title Main
-  water ctl tab activate --index 0
-  water ctl pane split --right
-  water ctl pane focus --left
-  water ctl pane resize --ratio 0.6
-  water ctl pane promote-to-tab
-  water ctl pane content --pane UUID --row 0 --rows 4
-  water ctl pane execute --pane UUID --command 'printf "hello\\n"' --timeout-ms 30000
+  water ctl workspace close [--workspace UUID]   (alias: delete)
+  water ctl tab new [--title Main] [--workspace UUID]
+  water ctl tab activate [--tab UUID | --index 0]
+  water ctl tab rename [--tab UUID] --title Main
+  water ctl tab move-to-workspace --tab UUID --workspace UUID
+  water ctl tab close [--tab UUID]
+  water ctl pane split --left|--right|--up|--down [--pane UUID]
+  water ctl pane focus [--pane UUID] [--left|--right|--up|--down]
+  water ctl pane resize --ratio 0.6 [--pane UUID]
+  water ctl pane resize-split --tab UUID --ratio 0.6 [--path 0,1]
+  water ctl pane rename-agent [--pane UUID] --label Name  (alias: agent-rename)
+  water ctl pane move-to-workspace --pane UUID --workspace UUID
+  water ctl pane promote-to-tab [--pane UUID]    (alias: promote)
+  water ctl pane close [--pane UUID]
+  water ctl pane input --pane UUID --text 'printf hello\n'  (alias: send)
+  water ctl pane content --pane UUID [--row 0] [--column 0] [--rows 4] [--columns 120]
+  water ctl pane execute --pane UUID --command 'printf "hello\n"' [--timeout-ms 30000] [--max-rows 256] [--max-bytes 1048576]
     Returns rendered terminal text, exit_code, timed_out, signals, truncated and alt_screen.
-    Requires an idle POSIX shell and an empty input line. Runs in a child shell;
-    cd/variables do not persist. Timeout sends TERM then KILL after 250 ms.
-    The wrapper stays alive through that grace period to clean up descendants;
-    KILL in the response does not imply that the command itself ignored TERM.
-    Detached/background jobs are not guaranteed to stop. Redraw/resize/history
-    limits may truncate the screen range; output is bounded to 256 rows / 1 MiB.
+    Requires an idle interactive shell (Unix POSIX sh/bash/dash/ksh/zsh or Windows PowerShell)
+    and an empty input line. Runs in a child shell; cd/variables do not persist.
+    Unix timeout sends TERM then KILL after 250 ms (wrapper stays alive through that grace
+    period to clean up descendants, so KILL does not imply the command ignored TERM);
+    Windows timeout terminates the nested Job Object (JOB_KILL). Detached/background jobs
+    are not guaranteed to stop. Redraw/resize/history limits may truncate the screen range;
+    output is bounded to 256 rows / 1 MiB.
+  water ctl surface replace --empty [--pane UUID]
 
 Terminal:
-  water ctl terminal spawn --program /bin/sh --columns 80 --lines 24
-  water ctl terminal send --terminal UUID --text 'printf hello\\n'
-  water ctl terminal send-bytes --terminal UUID --hex '03'
-  water ctl terminal resize --terminal UUID --columns 120 --lines 40
-  water ctl terminal contains --terminal UUID --text READY
-  water ctl terminal wait-exit --terminal UUID
+  water ctl terminal spawn [--pane UUID] [--program /bin/sh] [--columns 80] [--lines 24] [args...]
+  water ctl terminal send [--terminal UUID | --pane UUID] --text 'printf hello\n'  (alias: send-text)
+  water ctl terminal send-bytes [--terminal UUID | --pane UUID] --hex '03'
+  water ctl terminal resize [--terminal UUID | --pane UUID] --columns 120 --lines 40
+  water ctl terminal scroll [--terminal UUID | --pane UUID] --lines 10
+  water ctl terminal contains --terminal UUID --text READY [--timeout-ms 5000]
+  water ctl terminal wait-exit --terminal UUID [--timeout-ms 5000]
   water ctl terminal snapshot --terminal UUID
-  water ctl terminal attach --terminal UUID
+  water ctl terminal attach [--terminal] UUID
 
-Operations/scenarios:
+Agent:
+  water ctl agent list
+  water ctl agent export
+  water ctl agent configure --file agents.json
+  water ctl agent test [--pane UUID | --terminal UUID] [--file agents.json]
+
+Operations & Scenarios:
   water ctl operation get UUID
   water ctl operation wait UUID
   water ctl scenario run PATH
-`)
+`
 }
 
 type scenarioFile struct {

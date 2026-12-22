@@ -239,6 +239,15 @@ def main() -> None:
             ).encode("utf-8")
             add_file(f"usr/share/doc/{pkg_name}/copyright", copyright_text, 0o644)
 
+            # Bundled Agent skills
+            skills_dir = args.package_dir / "skills"
+            if not (skills_dir / "water-control" / "SKILL.md").is_file():
+                raise ValueError(f"missing required bundled skill in {skills_dir}")
+            for skill_file in sorted(skills_dir.rglob("*")):
+                if skill_file.is_file():
+                    rel = skill_file.relative_to(skills_dir).as_posix()
+                    add_file(f"usr/share/{pkg_name}/skills/{rel}", skill_file.read_bytes(), 0o644)
+
         data_tar_bytes = data_buf.getvalue()
         installed_kb = max(1, (installed_bytes + 1023) // 1024)
 

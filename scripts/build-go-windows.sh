@@ -83,6 +83,8 @@ for architecture in "${architectures[@]}"; do
   sign_executable "$stage/$exe_name"
   cp internal/goremote/payloads/manifest.json "$stage/payload-manifest.json"
   PYTHON="$python" bash scripts/package-licenses.sh "$stage/Licenses"
+  install -d -m 755 "$stage/skills/water-control"
+  install -m 644 "$root_dir/.agents/skills/water-control/SKILL.md" "$stage/skills/water-control/SKILL.md"
 
   standalone="$root_dir/dist/water$suffix-$version-windows-$architecture.exe"
   cp "$stage/$exe_name" "$standalone"

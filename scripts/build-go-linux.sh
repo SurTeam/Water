@@ -104,9 +104,11 @@ bash "$root_dir/scripts/package-licenses.sh" "$stage_dir/Licenses"
 if [[ -d "$WATER_LINUX_SYSROOT/usr/share/water-musl-licenses" ]]; then
   cp -R "$WATER_LINUX_SYSROOT/usr/share/water-musl-licenses" "$stage_dir/Licenses/linux-musl"
 fi
+install -d -m 755 "$stage_dir/skills/water-control"
+install -m 644 "$root_dir/.agents/skills/water-control/SKILL.md" "$stage_dir/skills/water-control/SKILL.md"
 
 rm -f "$archive"
-tar -C "$stage_dir" -czf "$archive" "$gui_installed_name" Licenses
+tar -C "$stage_dir" -czf "$archive" "$gui_installed_name" Licenses skills
 
 CGO_ENABLED=0 go build -trimpath \
   -ldflags="-s -w -X main.guiName=$gui_installed_name -X main.loaderName=ld-musl-$arch.so.1" \

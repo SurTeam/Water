@@ -43,6 +43,9 @@ def unpack(package, downloads, root):
 
 
 def write_payload(archive, package_dir, root, packages, arch):
+    skill_file = package_dir / "skills" / "water-control" / "SKILL.md"
+    if not skill_file.is_file():
+        raise ValueError(f"missing required bundled skill: {skill_file}")
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for path in sorted(package_dir.rglob("*")):
             if path.is_file():

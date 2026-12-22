@@ -13,7 +13,7 @@ target/go-ui-smoke/water ctl --socket /tmp/water-dev.sock connections list
 target/go-ui-smoke/water ctl --socket /tmp/water-dev.sock state
 ```
 
-The socket resolves from `--socket`, `WATER_CONTROL_SOCKET`, `server.socket_path`, `startup.control_socket`, and then the dev/release default. Bare aliases such as `water state` and `water ui key cmd-t` remain available, but `water ctl` makes scripts unambiguous.
+The socket resolves from `--socket` / `--control-socket`, `WATER_CONTROL_SOCKET`, `WATER_SOCKET`, `server.socket_path`, `startup.control_socket`, and then the dev/release default. Bare aliases cover all `water ctl` subcommands (such as `water state`, `water agent list`, and `water ui key cmd-t`), but `water ctl` makes scripts unambiguous.
 
 ### Model and terminal commands
 
@@ -34,7 +34,7 @@ Model dispatch commands return an operation snapshot. `pane execute` is a synchr
 
 ### Real GUI control
 
-`ui key` dispatches a keystroke through the GUI's input handler. `ui click` dispatches a control-API click at a window-local point, `ui wheel` sends a wheel event, `ui state` reports the current window state, and `ui screenshot` captures the real Ebitengine rendered frame.
+`ui key` dispatches a keystroke through the GUI's input handler. `ui click` dispatches a control-API click at a window-local point, `ui drag` drags between two points, `ui wheel` sends a wheel event, `ui menu` triggers window/app menu actions, `ui state` (alias `ui snapshot`) reports the current window state, `ui content` reads the client's viewport/history buffer, and `ui screenshot` captures the real Ebitengine rendered frame.
 
 ```sh
 target/go-ui-smoke/water ctl --socket /tmp/water-dev.sock ui key cmd-t

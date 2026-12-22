@@ -6,7 +6,7 @@
 ;   APP_VERSION    e.g. "0.4.57"
 ;   APP_ARCH       e.g. "amd64" or "arm64"
 ;   UNINSTALL_KEY  e.g. "Water" or "Water-Dev"
-;   STAGE_DIR      path containing ${EXE_NAME}, payload-manifest.json, Licenses\
+;   STAGE_DIR      path containing ${EXE_NAME}, payload-manifest.json, Licenses\, skills\
 ;   OUT_FILE       output setup .exe path
 ; Optional defines:
 ;   ICON_FILE      path to .ico file
@@ -59,6 +59,8 @@ Section "${APP_NAME} (required)" SecCore
   !endif
   SetOutPath "$INSTDIR\Licenses"
   File /r "${STAGE_DIR}\Licenses\*.*"
+  SetOutPath "$INSTDIR\skills"
+  File /r "${STAGE_DIR}\skills\*.*"
   SetOutPath "$INSTDIR"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -132,6 +134,7 @@ Section "Uninstall"
   Delete "$INSTDIR\water.ico"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\Licenses"
+  RMDir /r "$INSTDIR\skills"
   RMDir "$INSTDIR"
 
   Delete "$DESKTOP\${APP_NAME}.lnk"

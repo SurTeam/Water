@@ -53,6 +53,11 @@ foreach ($entry in $moduleDirectories) {
     }
 }
 Copy-Item internal/goremote/payloads/manifest.json (Join-Path $stage 'payload-manifest.json') -Force
+$skillSource = Join-Path $root '.agents/skills/water-control/SKILL.md'
+if (!(Test-Path -LiteralPath $skillSource -PathType Leaf)) { throw "Missing bundled skill: $skillSource" }
+$skillDest = Join-Path $stage 'skills/water-control'
+New-Item -ItemType Directory -Force $skillDest | Out-Null
+Copy-Item -LiteralPath $skillSource -Destination (Join-Path $skillDest 'SKILL.md') -Force
 New-Item -ItemType Directory -Force dist | Out-Null
 $standalone = Join-Path $root "dist/water$suffix-$version-windows-$Arch.exe"
 Copy-Item (Join-Path $stage $gui) $standalone -Force

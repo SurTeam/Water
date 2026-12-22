@@ -70,7 +70,7 @@ func isControlArgument(first string) bool {
 	switch first {
 	case "ctl", "state", "info", "version", "--version", "-V", "client",
 		"connections", "connection", "sockets", "socket", "ui", "server", "debug",
-		"workspace", "tab", "pane", "surface", "terminal", "operation", "scenario", "ping":
+		"workspace", "tab", "pane", "surface", "terminal", "agent", "operation", "scenario", "ping":
 		return true
 	default:
 		return false

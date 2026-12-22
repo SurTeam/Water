@@ -7,12 +7,14 @@
 ## 构建与变体
 
 - 只有 `dev` 和 `release` 两种运行身份。普通 `go build` 使用 dev；打包脚本通过 `WATER_APP_VARIANT` 和 linker flags 设置身份，不从优化参数推断身份。macOS/Linux 构建产物分别在 `target/go-app/<variant>/<arch>` 和 `target/go-linux/<variant>/<arch>`；Windows 在 `target/go-windows/<variant>/<arch>/package`。
-- dev 使用 `water-dev` namespace：`/tmp/water-dev.sock`、`~/.config/water-dev/config.json`、Bundle ID `dev.water.terminal.dev`、GUI/server/PTY supervisor 进程 `water-dev`/`water-srv-dev`/`water-pty-dev`。release 使用 `water` namespace：`/tmp/water.sock`、`~/.config/water/config.json`、Bundle ID `dev.water.terminal`、GUI/server/PTY supervisor 进程 `water`/`water-server`/`water-pty`。
+- dev 使用 `water-dev` namespace：`/tmp/water-dev.sock`、`~/.config/water-dev/config.json`、Bundle ID `dev.water.terminal.dev`，本地合并主二进制为 `water-dev`（通过 `--internal-server`、`--pty-supervisor`、`--internal-install-update` 运行独立后台 server、PTY supervisor 与更新安装角色）。release 使用 `water` namespace：`/tmp/water.sock`、`~/.config/water/config.json`、Bundle ID `dev.water.terminal`，本地合并主二进制为 `water`。
 - 默认配置根目录依次采用绝对路径 `$XDG_CONFIG_HOME`、兼容变量 `$XDG_CONFIG`、`~/.config`。macOS 首次读取新路径时复制旧 Application Support 配置，保留旧文件；目标已存在时不覆盖。
-- Windows GUI/server/updater 可在 macOS 或 Linux 以 `CGO_ENABLED=0` 交叉编译打包。macOS GUI 使用本机 Apple SDK，可用 `GOARCH=amd64` 或 `arm64` 跨架构构建；Linux GUI 使用 Zig 和 Alpine 3.22 的动态 musl sysroot 在 macOS 交叉编译，禁止引入 glibc 依赖。`scripts/prepare-linux-sysroot.py` 按 `scripts/linux-musl-packages.json` 的固定版本、URL 和 SHA256 下载并解包目标 APK，生成编译器与 pkg-config wrappers；不安装或运行目标软件。动态 musl 保留 GLFW 的 `dlopen` 路径，不能改为使用不支持该路径的静态 musl 构建。headless server payload 使用 Go 交叉编译。构建脚本必须使用本次变体和版本生成的 GUI/server/payload，不能回退到任意已安装的 release server。
+- Windows 合并主二进制（GUI/server/updater）可在 macOS 或 Linux 以 `CGO_ENABLED=0` 交叉编译打包。macOS GUI 使用本机 Apple SDK，可用 `GOARCH=amd64` 或 `arm64` 跨架构构建；Linux GUI 使用 Zig 和 Alpine 3.22 的动态 musl sysroot 在 macOS 交叉编译，禁止引入 glibc 依赖。`scripts/prepare-linux-sysroot.py` 按 `scripts/linux-musl-packages.json` 的固定版本、URL 和 SHA256 下载并解包目标 APK，生成编译器与 pkg-config wrappers；不安装或运行目标软件。动态 musl 保留 GLFW 的 `dlopen` 路径，不能改为使用不支持该路径的静态 musl 构建。远端 SSH 使用的 6 个 headless `water-server` payload 由 `cmd/water-server` 经 Go 交叉编译并内嵌到主二进制。构建脚本必须使用本次变体和版本生成的主二进制与 payload，不能回退到任意已安装的 release server。
 - 发布在当前主机完成各目标交叉编译，不为 Linux/Windows 构建或验证启动 Colima、容器或虚拟机。只对当前主机 OS 与架构对应版本运行测试和运行时验收；其他目标只构建、打包和签名，不另做异平台验证，也不因缺少异平台运行证据阻塞发布。发布仍核对待上传文件集合及本地/GitHub API 的 SHA256 digest 和大小，避免上传错误。交叉编译成功不等于异平台原生运行验证。
 
 macOS app 的 `Contents/Resources/Licenses` 、Linux archive 和 Windows ZIP 的 `Licenses` 携带实际使用的本地依赖许可证、NOTICE 和 Ebitengine 修改说明，由 `scripts/package-licenses.sh` 收集本地依赖和已解析 Go module 的许可证；Windows PowerShell 入口执行等价收集。Go 运行库 LICENSE 为必需文件；收集器兼容标准 GOROOT、Homebrew 的上级目录布局以及发行版（如 Arch、Fedora）的 `/usr/share/licenses` 布局，缺少该文件时中止组包。
+
+各平台桌面包均内置 `.agents/skills/water-control/SKILL.md`：macOS 位于 `Water.app/Contents/Resources/skills/water-control/SKILL.md`（dev 为 `Water Dev.app`），Linux `.tar.gz` 归档与单文件便携包内嵌 ZIP 位于 `skills/water-control/SKILL.md`，Linux `.deb` 按变体安装到 `/usr/share/water/skills/water-control/SKILL.md`（dev 为 `/usr/share/water-dev/skills/water-control/SKILL.md`），Windows `.zip` 与 NSIS 安装目录（`$INSTDIR\skills\water-control\SKILL.md`）位于 `skills/water-control/SKILL.md`（Windows 单文件 `.exe` 仅含可执行文件本身）。
 
 控制命令见 [控制 API](control-api.md)，回归流程见 [测试策略](testing.md)。
 
@@ -20,13 +22,13 @@ macOS app 的 `Contents/Resources/Licenses` 、Linux archive 和 Windows ZIP 的
 
 - `.github/workflows/macos-signed.yml` 是唯一保留的 CI，为 signing-only workflow，唯一触发方式是 `workflow_dispatch`；不得把源码 checkout、编译或完整构建放回该 workflow。本地执行构建和验证。
 - workflow 必须接收 `variant`、`publication`、`tag`、`source_release`、`source_asset`。release 只接受 `v*` tag，dev 只接受 `dev-*` tag；`prerelease` 只给 dev，`release` 只给正式版，`draft`/`none` 可用于两者。
-- 当前开发机是 macOS 时，优先在本机使用与 CI 相同的 SurTeam 证书完成签名：显式提供SurTeam证书的 `CODESIGN_IDENTITY="85B37EA8D5B9719CB5F443613573AD1F4986B17B"`、设置 `CODESIGN_REQUIRED=1`，本地构建后签 updater/server/PTY supervisor/GUI/app，验证签名和 archive，再上传已签名产物；不触发 CI 再签一次。
+- 当前开发机是 macOS 时，优先在本机使用与 CI 相同的 SurTeam 证书完成签名：显式提供SurTeam证书的 `CODESIGN_IDENTITY="85B37EA8D5B9719CB5F443613573AD1F4986B17B"`、设置 `CODESIGN_REQUIRED=1`，本地构建后签合并主二进制（`water`/`water-dev`）和 app bundle，验证签名和 archive，再上传已签名产物；不触发 CI 再签一次。
 - 本地证书不可用时，CI signing-only 路径保留为备用：由 macOS 构建机使用 `CODESIGN_SKIP=1` 原生构建 unsigned zip → `test -s`/`unzip -t` → 上传目标 tag 的 draft release → 触发 signing workflow。本地签名失败必须报告原因，不自动降级为 ad-hoc 或触发 CI 掩盖失败。unsigned app 不提交 Git，也不能当作已交付安装包。
 - 非 macOS 主机不能运行 macOS archive 构建脚本；只能接收 macOS 构建机生成的 archive 后上传交接。signing-only CI 不提供编译环境，也不能替代原生构建。
 - 需要真实签名时显式设置 `CODESIGN_IDENTITY` 和 `CODESIGN_REQUIRED=1`；本地 ad-hoc/unsigned 产物只能作为构建或签名交接中间物。
 - `SurTeamCode.p12` 只作为本地导入材料，放在仓库外并限制权限；`.env`、密码、p12、明文 identity 不得进入源码、workflow、日志或 shell tracing。Actions 只使用 `SURTEAM_CODE_P12_BASE64`、`SURTEAM_SIGN_PASS` 和可选的 `SURTEAM_SIGNING_IDENTITY`。
-- 本地与 Action 均必须签 nested updater/server/PTY supervisor/GUI 和 app，并执行 `codesign --verify --deep --strict`；失败不得发布。其中 `water-server`、`water-pty`、`water` 与 app bundle 必须统一使用应用自身的 `--identifier "$bundle_id"` 和 `assets/macos/entitlements.plist`（CI signing-only workflow 内联等价 entitlements），并与 `assets/macos/Info.plist.template` 中的标准终端 `NS*UsageDescription` 配合，使脱离 LaunchServices 归属的 detached PTY supervisor 在 macOS TCC 中与系统设置里的 `Water` 权限条目保持一致。Action 使用临时 keychain，`always()` 清理 keychain 和 p12。`CODESIGN_SKIP=1` 与 `CODESIGN_REQUIRED` 互斥。
-- macOS 本机无需经过 GitHub Release 即可直接本地升级：运行 `bash scripts/install-local-macos-app.sh`（可加 `--relaunch` 优雅重启 GUI）会自动使用本机 keychain 中的 `SurTeamCode` 证书（拒绝 ad-hoc 降级）构建、验签并原子替换 `/Applications/Water.app`，同时保留运行中的 `water-server` 与 `water-pty` 会话。
+- 本地与 Action 均必须签合并主二进制（`water`/`water-dev`；若旧版交接归档含独立 helper 则一并签名）和 app bundle，并执行 `codesign --verify --deep --strict`；失败不得发布。主二进制与 app bundle 必须统一使用应用自身的 `--identifier "$bundle_id"` 和 `assets/macos/entitlements.plist`（CI signing-only workflow 内联等价 entitlements），并与 `assets/macos/Info.plist.template` 中的标准终端 `NS*UsageDescription` 配合，使脱离 LaunchServices 归属的 detached server/PTY supervisor 进程在 macOS TCC 中与系统设置里的 `Water` 权限条目保持一致。Action 使用临时 keychain，`always()` 清理 keychain 和 p12。`CODESIGN_SKIP=1` 与 `CODESIGN_REQUIRED` 互斥。
+- macOS 本机无需经过 GitHub Release 即可直接本地升级：运行 `bash scripts/install-local-macos-app.sh`（可加 `--relaunch` 优雅重启 GUI）会自动使用本机 keychain 中的 `SurTeamCode` 证书（拒绝 ad-hoc 降级）构建、验签并原子替换 `/Applications/Water.app`，同时保留运行中的本地 server（`--internal-server`）与 PTY supervisor（`--pty-supervisor`）会话。
 
 
 ## Build
@@ -66,11 +68,11 @@ WATER_APP_VARIANT=dev bash scripts/build-go-embedded-servers.sh
 The packaging scripts build a single merged local main binary (`water` / `water-dev`, handling GUI, CLI, `--internal-server`, `--pty-supervisor`, and `--internal-install-update`) plus six standalone headless embedded server targets (darwin/linux/windows × amd64/arm64) for remote SSH hosts. `build-go-embedded-servers.py` is the portable payload builder; the shell entry delegates to it. Its manifest records variant/version/server revision and each payload's size and SHA256. Windows desktop builds are pure-Go cross-builds; macOS uses the local Apple SDK, and Linux requires target C libraries. The app bundle must contain payloads whose variant and version match the GUI. Product version comes from the root `VERSION` file; use the same `WATER_APP_VERSION` for packaging and publishing when overriding it. `WATER_APP_VARIANT` selects dev/release and is injected through linker flags. macOS build directories are `target/go-app/<variant>/<arch>`; Linux uses `target/go-linux/<variant>/<arch>`; archives go to `dist`.
 ## Windows cross-packaging and signatures
 
-`bash scripts/build-go-windows.sh [all|amd64|arm64]` works on macOS/Linux; the default is both architectures. It needs Go, Bash and Python 3 (`PYTHON` can select the interpreter), with no Windows host or SDK dependency. For each architecture it builds the single merged `water[-dev].exe`, copies a standalone `dist/water[-dev]-VERSION-windows-ARCH.exe`, creates `dist/water[-dev]-VERSION-windows-ARCH.zip` (containing `water[-dev].exe`, `payload-manifest.json` and `Licenses`), and when `makensis` is available builds the user-level NSIS installer `dist/Water[-Dev]-VERSION-windows-ARCH-setup.exe` (installing to `%LOCALAPPDATA%\Programs\Water` without UAC, with Start Menu/Desktop shortcuts, icon, optional user `PATH`, and uninstaller; set `WINDOWS_NSIS_REQUIRED=1` to fail if `makensis` is absent).
+`bash scripts/build-go-windows.sh [all|amd64|arm64]` works on macOS/Linux; the default is both architectures. It needs Go, Bash and Python 3 (`PYTHON` can select the interpreter), with no Windows host or SDK dependency. For each architecture it builds the single merged `water[-dev].exe`, copies a standalone `dist/water[-dev]-VERSION-windows-ARCH.exe`, creates `dist/water[-dev]-VERSION-windows-ARCH.zip` (containing `water[-dev].exe`, `payload-manifest.json`, `Licenses` and `skills/water-control/SKILL.md`), and when `makensis` is available builds the user-level NSIS installer `dist/Water[-Dev]-VERSION-windows-ARCH-setup.exe` (installing to `%LOCALAPPDATA%\Programs\Water` without UAC, including `skills\water-control\SKILL.md`, with Start Menu/Desktop shortcuts, icon, optional user `PATH`, and uninstaller; set `WINDOWS_NSIS_REQUIRED=1` to fail if `makensis` is absent).
 
 For Authenticode signing, provide `WINDOWS_SIGN_P12`, `WINDOWS_SIGN_PASSWORD_FILE` and `WINDOWS_SIGN_CA_FILE`, and install `osslsigncode`. Set `WINDOWS_SIGN_REQUIRED=1` for credentialed release builds. The script signs `water[-dev].exe` (and the NSIS setup executable when built) with SHA256, verifies them against the supplied trust anchor, then creates and CRC-checks the ZIP. `WINDOWS_SIGN_TIMESTAMP_URL` optionally enables RFC3161 timestamping. Password contents are read from a protected file, never command-line text. Keep private signing materials outside tracked source; do not publish them. Verification validates the signature against the supplied trust anchor; confirming the intended signer additionally requires matching its certificate. This does not assert that every Windows machine already trusts that certificate or bypasses SmartScreen.
 
-The native Windows alternative is `scripts/build-go-windows.ps1 -Arch amd64` (or `arm64`), with optional `-Python`. It builds the same package layout. Windows update checking/download uses the release metadata, but in-app installation remains explicitly unsupported despite the packaged helper.
+The native Windows alternative is `scripts/build-go-windows.ps1 -Arch amd64` (or `arm64`), with optional `-Python`. It builds the same package layout. Windows update checking/download uses the release metadata, but in-app installation remains explicitly unsupported despite the merged binary's `--internal-install-update` mode.
 
 For local multi-platform releases on macOS, run Windows, macOS and Linux builds on the Mac. Prepare each Linux target with `python3 scripts/prepare-linux-sysroot.py <amd64|arm64>` and source its generated `env.sh` before `build-go-linux.sh`; the host needs Python 3.12+, Zig and pkg-config. The downloaded sysroot and generated wrappers remain under ignored `target/linux-musl-dynamic/` (override with `WATER_LINUX_SYSROOT_CACHE`); no target executable is run. Linux release packages always use dynamic musl, including when built on Linux. The GUI uses the X11 backend and builds Gio screenshot support with `novulkan,nowayland`; glibc is not required. Build sequentially because the embedded payload set is shared. Only the current host OS/architecture receives runtime validation; cross targets do not require separate platform verification for publication.
 
@@ -78,7 +80,7 @@ For local multi-platform releases on macOS, run Windows, macOS and Linux builds 
 
 The build produces three files in `dist/` for each architecture and variant.
 
-- Distribute `water[-dev]_VERSION_{amd64,arm64}.deb` for Debian/Ubuntu desktop installation (`apt install ./water_VERSION_amd64.deb`). It installs the merged binary and bundled Alpine musl, X11 and Mesa libraries under `/usr/lib/water/` (with `PT_INTERP` pointing directly to `/usr/lib/water/lib/ld-musl-*.so.1`, avoiding first-launch `~/.cache` extraction), links `/usr/bin/water`, installs `/usr/share/applications/water.desktop` and SVG/PNG icons, declares `Provides: x-terminal-emulator`, and registers/removes `/usr/bin/x-terminal-emulator` via `update-alternatives` in `postinst`/`prerm`.
+- Distribute `water[-dev]_VERSION_{amd64,arm64}.deb` for Debian/Ubuntu desktop installation (`apt install ./water_VERSION_amd64.deb`). It installs the merged binary and bundled Alpine musl, X11 and Mesa libraries under `/usr/lib/water/` (with `PT_INTERP` pointing directly to `/usr/lib/water/lib/ld-musl-*.so.1`, avoiding first-launch `~/.cache` extraction), links `/usr/bin/water`, installs `/usr/share/applications/water.desktop`, SVG/PNG icons, and `/usr/share/water/skills/water-control/SKILL.md` (or `/usr/share/water-dev/...` for dev), declares `Provides: x-terminal-emulator`, and registers/removes `/usr/bin/x-terminal-emulator` via `update-alternatives` in `postinst`/`prerm`.
 - Distribute `water[-dev]-VERSION-{aarch64,x86_64}-linux` for direct portable use on any Linux distro. Set its executable bit with `chmod +x` if needed and run the downloaded file. It requires an X11 display and a writable, executable user cache. On first launch the static launcher extracts the application and pinned Alpine musl, X11 and Mesa libraries into a private, package-specific directory under `$XDG_CACHE_HOME` (default `~/.cache`). Later launches reuse that directory. The bundled Mesa software driver provides rendering without a system musl installation. The terminal uses the host shell. Update this edition by replacing the downloaded executable.
 - Keep `water[-dev]-VERSION-{aarch64,x86_64}-linux.tar.gz` for existing archive installations and their in-app updates. Extract all components together. This edition uses the target system's `/lib/ld-musl-*.so.1` loader and X11/Mesa libraries. On Alpine, install the X11 runtime and `mesa-egl`, `mesa-gl` and `mesa-gles` through `apk`.
 
@@ -123,17 +125,21 @@ requires the new bundle to satisfy the current app's certificate designated sign
 requirement, and verifies bundle identity, version and nested signatures.
 Unsigned/ad-hoc macOS development bundles cannot install updates. Linux trusts
 the official HTTPS release metadata and its digest; it does not claim an
-independent publisher signature. The GUI, sibling server and private headless installer identities are
-checked before installation. Invalid packages and archive links/path traversal
+independent publisher signature. The merged binary's GUI, internal server (`--internal-server`),
+and internal installer (`--internal-install-update`) identities (or legacy sibling binaries
+when present) are checked before installation. Invalid packages and archive links/path traversal
 are rejected.
 
 The installation directory must be writable. macOS must run from an installed
-app bundle, outside a mounted DMG or App Translocation; Linux requires the GUI, sibling server and water-update[-dev] helper
-from the extracted package together in the same directory. A system
+app bundle, outside a mounted DMG or App Translocation; Linux requires the extracted
+merged `water` (or `water-dev`) binary to be a writable regular file in its installation
+directory (legacy multi-binary installations also require their sibling server and
+`water-update[-dev]` helper in the same directory). A system
 package manager installation should continue using that package manager when
 its directory is not writable. Water does not request elevated privileges.
 
-The GUI copies and runs the helper from the **currently installed package**, not
+The GUI copies and runs the installer (the merged binary's `--internal-install-update` mode,
+or a legacy sibling helper) from the **currently installed package**, not
 from the downloaded replacement. A helper/GUI protocol change therefore cannot
 retroactively protect the first update started by an older installation. The
 full protocol below applies once both installed GUI and helper include it;
@@ -246,7 +252,7 @@ test -s "dist/Water-${APP_VERSION}-macOS-${ARCH}.zip"
 unzip -tq "dist/Water-${APP_VERSION}-macOS-${ARCH}.zip"
 ```
 
-The native script signs updater, server, PTY supervisor, GUI and app using the same runtime and
+The native script signs the merged binary (`water`/`water-dev`) and app bundle using the same runtime and
 timestamp options as CI, then verifies the bundle. Commit/push the version and
 tag before uploading the signed archive to the matching release. Local signing
 failure is a blocker; never silently substitute ad-hoc signing or CI.
