@@ -69,6 +69,7 @@ type EscapeSequenceParser struct {
 	executeHandlers  [128]ExecuteHandler
 	executeHandlerFb ExecuteFallbackHandler
 
+	csiFast      [128][]CsiHandler
 	csiHandlers  map[int][]CsiHandler
 	csiHandlerFb CsiFallbackHandler
 	escHandlers  map[int][]EscHandler
@@ -188,12 +189,18 @@ func (p *EscapeSequenceParser) SetExecuteHandlerFallback(handler ExecuteFallback
 func (p *EscapeSequenceParser) RegisterCsiHandler(id FunctionIdentifier, handler CsiHandler) Disposable {
 	ident := p.identifier(id)
 	p.csiHandlers[ident] = append(p.csiHandlers[ident], handler)
+	if ident >= 0 && ident < len(p.csiFast) {
+		p.csiFast[ident] = p.csiHandlers[ident]
+	}
 	hPtr := reflect.ValueOf(handler).Pointer()
 	return toDisposable(func() {
 		list := p.csiHandlers[ident]
 		for i := len(list) - 1; i >= 0; i-- {
 			if reflect.ValueOf(list[i]).Pointer() == hPtr {
 				p.csiHandlers[ident] = append(list[:i], list[i+1:]...)
+				if ident >= 0 && ident < len(p.csiFast) {
+					p.csiFast[ident] = p.csiHandlers[ident]
+				}
 				return
 			}
 		}
@@ -202,7 +209,11 @@ func (p *EscapeSequenceParser) RegisterCsiHandler(id FunctionIdentifier, handler
 
 // ClearCsiHandler removes all handlers for a CSI function identifier.
 func (p *EscapeSequenceParser) ClearCsiHandler(id FunctionIdentifier) {
-	delete(p.csiHandlers, p.identifier(id))
+	ident := p.identifier(id)
+	delete(p.csiHandlers, ident)
+	if ident >= 0 && ident < len(p.csiFast) {
+		p.csiFast[ident] = nil
+	}
 }
 
 // SetCsiHandlerFallback sets the fallback CSI handler.
@@ -393,7 +404,12 @@ func (p *EscapeSequenceParser) Parse(data []uint32, length int) {
 				} else if ch >= 0x40 && ch <= 0x7e {
 					// Final byte — dispatch CSI handler
 					ident := p.collect<<8 | int(ch)
-					handlers := p.csiHandlers[ident]
+					var handlers []CsiHandler
+					if ident >= 0 && ident < len(p.csiFast) {
+						handlers = p.csiFast[ident]
+					} else {
+						handlers = p.csiHandlers[ident]
+					}
 					j := len(handlers) - 1
 					for ; j >= 0; j-- {
 						if handlers[j](p.params) {
@@ -469,7 +485,12 @@ func (p *EscapeSequenceParser) Parse(data []uint32, length int) {
 		case ParserActionCSIDispatch:
 			// Dispatch to CSI handlers
 			ident := p.collect<<8 | int(code)
-			handlers := p.csiHandlers[ident]
+			var handlers []CsiHandler
+			if ident >= 0 && ident < len(p.csiFast) {
+				handlers = p.csiFast[ident]
+			} else {
+				handlers = p.csiHandlers[ident]
+			}
 			j := len(handlers) - 1
 			for ; j >= 0; j-- {
 				if handlers[j](p.params) {

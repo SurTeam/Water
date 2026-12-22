@@ -552,6 +552,22 @@ func (c *WorkspaceClient) Run() {
 	}()
 	outstanding := false
 	var published time.Time
+	// Per-terminal burst tracking for idle-burst coalescing, owned by Run.
+	type outputBurst struct {
+		start time.Time
+		last  time.Time
+	}
+	bursts := make(map[*terminalClient]outputBurst)
+	publishedBytes := make(map[*terminalClient]int64)
+	notePending := func(term *terminalClient, now time.Time) {
+		pending[term] = true
+		b := bursts[term]
+		if b.start.IsZero() {
+			b.start = now
+		}
+		b.last = now
+		bursts[term] = b
+	}
 	// Reused across publishes so the output pump does not allocate per tick.
 	echoPending := make(map[*terminalClient]bool, 1)
 	readyPending := make(map[*terminalClient]bool, 4)
@@ -584,6 +600,8 @@ func (c *WorkspaceClient) Run() {
 		for term := range pending {
 			if term.closed.Load() {
 				delete(pending, term)
+				delete(bursts, term)
+				delete(publishedBytes, term)
 			}
 		}
 		native := c.native.Load()
@@ -612,6 +630,8 @@ func (c *WorkspaceClient) Run() {
 			if echoTerm != nil && echoTokens.take(now) {
 				term := echoTerm
 				delete(pending, term)
+				delete(bursts, term)
+				publishedBytes[term] = term.outputBytes.Load()
 				clear(echoPending)
 				echoPending[term] = true
 				end := traceNativeWork("input.echo")
@@ -644,6 +664,7 @@ func (c *WorkspaceClient) Run() {
 		}
 		clear(readyPending)
 		var syncDelay time.Duration
+		var pubDelay time.Duration
 		for term := range pending {
 			if d := term.syncHoldDelay(now); d > 0 {
 				if syncDelay == 0 || d < syncDelay {
@@ -651,18 +672,23 @@ func (c *WorkspaceClient) Run() {
 				}
 				continue
 			}
-			readyPending[term] = true
-		}
-		if len(readyPending) > 0 && native != nil {
-			period := native.frameInterval()
-			if delay := outputPublicationDelay(published, now, period); delay > 0 {
-				armPublication(now, delay)
-				return
+			if native != nil {
+				burst := bursts[term]
+				burstBytes := term.outputBytes.Load() - publishedBytes[term]
+				if d := outputPublicationDelay(published, burst.start, burst.last, now, burstBytes, native.frameInterval()); d > 0 {
+					if pubDelay == 0 || d < pubDelay {
+						pubDelay = d
+					}
+					continue
+				}
 			}
+			readyPending[term] = true
 		}
 		if len(readyPending) > 0 || len(pending) == 0 {
 			for term := range readyPending {
 				delete(pending, term)
+				delete(bursts, term)
+				publishedBytes[term] = term.outputBytes.Load()
 			}
 			outstanding = c.publishTerminalSnapshots(readyPending)
 			for term := range readyPending {
@@ -672,17 +698,22 @@ func (c *WorkspaceClient) Run() {
 				published = now
 			}
 		}
-		if syncDelay > 0 {
-			armPublication(now, syncDelay)
+		delay := syncDelay
+		if pubDelay > 0 && (delay == 0 || pubDelay < delay) {
+			delay = pubDelay
+		}
+		if delay > 0 {
+			armPublication(now, delay)
 		}
 	}
 	for pushes != nil || events != nil {
 		select {
 		case <-workerWake:
+			wakeNow := time.Now()
 			c.mu.RLock()
 			for _, term := range c.terminals {
 				if term.dirty.Swap(false) {
-					pending[term] = true
+					notePending(term, wakeNow)
 				}
 			}
 			c.mu.RUnlock()

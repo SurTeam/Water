@@ -14,16 +14,17 @@ func checkRestoreInvariants(t *testing.T, r *historyRestore, label string) {
 	default:
 		t.Fatalf("%s: invalid state %q", label, r.state)
 	}
-	if len(r.pending) > 128 {
-		t.Fatalf("%s: pending exceeded 128 bytes: %d", label, len(r.pending))
+	pending := r.pendingBytes()
+	if len(pending) > 128 {
+		t.Fatalf("%s: pending exceeded 128 bytes: %d", label, len(pending))
 	}
 	if r.state == 'c' {
-		if !strings.HasPrefix(r.pending, "\x1b[") {
-			t.Fatalf("%s: CSI state lost ESC[ prefix: pending=%q overflow=%v", label, r.pending, r.overflow)
+		if !bytes.HasPrefix(pending, []byte("\x1b[")) {
+			t.Fatalf("%s: CSI state lost ESC[ prefix: pending=%q overflow=%v", label, pending, r.overflow)
 		}
 	} else {
-		if r.pending != "" || r.overflow {
-			t.Fatalf("%s: stale CSI state=%q pending=%q overflow=%v", label, r.state, r.pending, r.overflow)
+		if len(pending) != 0 || r.overflow {
+			t.Fatalf("%s: stale CSI state=%q pending=%q overflow=%v", label, r.state, pending, r.overflow)
 		}
 	}
 	out := r.bytes()

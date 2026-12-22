@@ -40,6 +40,7 @@ func (t *terminal) rawReadLoop(out chan<- []byte, free <-chan []byte, done <-cha
 		n := 0
 		var readErr error
 		var started time.Time
+		var deadlineSet time.Time
 		waiting := false
 		err := raw.Read(func(fd uintptr) bool {
 			for n < len(buffer) {
@@ -60,12 +61,16 @@ func (t *terminal) rawReadLoop(out chan<- []byte, free <-chan []byte, done <-cha
 					if n <= echoFlushMaxBytes && time.Since(time.Unix(0, t.lastInput.Load())) < echoFlushWindow {
 						return true
 					}
-					deadline := time.Now().Add(batchIdle)
+					now := time.Now()
+					deadline := now.Add(batchIdle)
 					if maximum := started.Add(batchMaxAge); maximum.Before(deadline) {
 						deadline = maximum
 					}
-					_ = t.ptmx.SetReadDeadline(deadline)
-					waiting = true
+					if !waiting || deadline.Before(deadlineSet) || deadline.Sub(deadlineSet) >= batchIdle/2 {
+						_ = t.ptmx.SetReadDeadline(deadline)
+						deadlineSet = deadline
+						waiting = true
+					}
 					return false
 				}
 				if callErr != nil {

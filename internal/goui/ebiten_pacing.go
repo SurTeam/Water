@@ -47,11 +47,41 @@ func (b *tokenBucket) take(now time.Time) bool {
 	return true
 }
 
-func outputPublicationDelay(published, now time.Time, frameInterval time.Duration) time.Duration {
-	if published.IsZero() {
+const (
+	idleCoalesceIdle     = 4 * time.Millisecond
+	idleCoalesceMax      = 8 * time.Millisecond
+	idleCoalesceMaxBytes = 4096
+)
+
+// outputPublicationDelay returns how long pending output must wait before its
+// snapshot is built. Non-echo streams never publish faster than 60/s, but must
+// not be slower than the display either: on a 30Hz panel a fixed 60Hz window
+// would queue a second frame that can never be shown. The input echo has its
+// own bounded bypass.
+//
+// While output is continuous (within published+period), the shared cadence
+// applies. Once that window has elapsed, bulk streams publish immediately so
+// they never incur an extra display-period stall; small idle bursts wait
+// briefly (4ms idle, capped at 8ms from burst start) so a program's frame
+// split across multiple PTY events coalesces before the first snapshot.
+func outputPublicationDelay(published, burstStart, burstLast, now time.Time, burstBytes int64, frameInterval time.Duration) time.Duration {
+	period := publicationPeriod(frameInterval)
+	if !published.IsZero() {
+		if remaining := published.Add(period).Sub(now); remaining > 0 {
+			return remaining
+		}
+	}
+	if burstStart.IsZero() || burstBytes >= idleCoalesceMaxBytes {
 		return 0
 	}
-	return max(0, publicationPeriod(frameInterval)-now.Sub(published))
+	if burstLast.Before(burstStart) {
+		burstLast = burstStart
+	}
+	deadline := burstLast.Add(idleCoalesceIdle)
+	if capDeadline := burstStart.Add(idleCoalesceMax); capDeadline.Before(deadline) {
+		deadline = capDeadline
+	}
+	return max(0, deadline.Sub(now))
 }
 
 // noteVisibleTerminals publishes the terminals this window is actually drawing.

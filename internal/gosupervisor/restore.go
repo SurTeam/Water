@@ -1,6 +1,7 @@
 package gosupervisor
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 )
@@ -8,27 +9,40 @@ import (
 // historyRestore records only finite input modes and parser state at the raw
 // history boundary. It is not a screen snapshot and never changes byte offsets.
 type historyRestore struct {
-	state    byte
-	osc      bool
-	overflow bool
-	pending  string
-	modes    [8]int
+	state      byte
+	osc        bool
+	overflow   bool
+	pendingBuf [128]byte
+	pendingLen int
+	modes      [8]int
+}
+
+func (r *historyRestore) pendingBytes() []byte {
+	return r.pendingBuf[:r.pendingLen]
 }
 
 func (r *historyRestore) observe(data []byte) {
-	for _, b := range data {
+	for i := 0; i < len(data); i++ {
+		b := data[i]
 		switch r.state {
 		case 0:
-			if b == 0x1b {
-				r.state = 'e'
+			idx := bytes.IndexByte(data[i:], 0x1b)
+			if idx < 0 {
+				return
 			}
+			i += idx
+			r.state = 'e'
 		case 'e':
 			if b < 0x20 && b != 0x18 && b != 0x1a && b != 0x1b || b == 0x7f {
 				continue
 			}
 			switch b {
 			case '[':
-				r.state, r.pending, r.overflow = 'c', "\x1b[", false
+				r.state = 'c'
+				r.pendingBuf[0] = 0x1b
+				r.pendingBuf[1] = '['
+				r.pendingLen = 2
+				r.overflow = false
 			case ']':
 				r.state = 's'
 				r.osc = true
@@ -52,29 +66,32 @@ func (r *historyRestore) observe(data []byte) {
 				continue
 			}
 			if b == 0x1b {
-				r.state, r.pending, r.overflow = 'e', "", false
+				r.state, r.pendingLen, r.overflow = 'e', 0, false
 				continue
 			}
 			if b == 0x18 || b == 0x1a {
-				r.state, r.pending, r.overflow = 0, "", false
+				r.state, r.pendingLen, r.overflow = 0, 0, false
 				continue
 			}
 			if !r.overflow {
-				if len(r.pending) < 128 {
-					r.pending += string(b)
+				if r.pendingLen < len(r.pendingBuf) {
+					r.pendingBuf[r.pendingLen] = b
+					r.pendingLen++
 				} else {
 					// Preserve a valid CSI introducer so truncating mid-sequence
 					// keeps the restored emulator in CSI state instead of
 					// leaking raw parameter bytes as visible terminal text.
 					r.overflow = true
-					r.pending = "\x1b["
+					r.pendingBuf[0] = 0x1b
+					r.pendingBuf[1] = '['
+					r.pendingLen = 2
 				}
 			}
 			if b >= 0x40 && b <= 0x7e {
 				if !r.overflow {
-					r.command(r.pending)
+					r.command(r.pendingBuf[:r.pendingLen])
 				}
-				r.state, r.pending, r.overflow = 0, "", false
+				r.state, r.pendingLen, r.overflow = 0, 0, false
 			}
 		case 's':
 			if (b == 0x07 && r.osc) || b == 0x18 || b == 0x1a {
@@ -86,17 +103,36 @@ func (r *historyRestore) observe(data []byte) {
 	}
 }
 
-func (r *historyRestore) command(seq string) {
-	if len(seq) < 5 || !strings.HasPrefix(seq, "\x1b[?") {
+func (r *historyRestore) command(seq []byte) {
+	if len(seq) < 5 || seq[0] != 0x1b || seq[1] != '[' || seq[2] != '?' {
 		return
 	}
 	final := seq[len(seq)-1]
 	if final != 'h' && final != 'l' {
 		return
 	}
-	for _, p := range strings.Split(seq[3:len(seq)-1], ";") {
-		n, err := strconv.Atoi(p)
-		if err != nil {
+	params := seq[3 : len(seq)-1]
+	for len(params) > 0 {
+		seg := params
+		if sep := bytes.IndexByte(params, ';'); sep >= 0 {
+			seg = params[:sep]
+			params = params[sep+1:]
+		} else {
+			params = nil
+		}
+		if len(seg) == 0 {
+			continue
+		}
+		n := 0
+		valid := true
+		for _, c := range seg {
+			if c < '0' || c > '9' || n > 10000 {
+				valid = false
+				break
+			}
+			n = n*10 + int(c-'0')
+		}
+		if !valid {
 			continue
 		}
 		slot := -1
@@ -139,7 +175,7 @@ func (r *historyRestore) bytes() []byte {
 	case 'e':
 		out.WriteByte(0x1b)
 	case 'c':
-		out.WriteString(r.pending)
+		out.Write(r.pendingBuf[:r.pendingLen])
 	case 's':
 		if r.osc {
 			out.WriteString("\x1b]")

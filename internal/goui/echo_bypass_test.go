@@ -45,7 +45,7 @@ func TestEchoBypassPublishesAheadOfWindowAndSignals(t *testing.T) {
 	push := func(seq uint64, text string) {
 		events <- goclient.TerminalPush{TerminalID: id, Event: goprotocol.TerminalEvent{Seq: seq, Kind: goprotocol.OutputEvent, Data: []byte(text)}}
 	}
-	// The first publish is always immediate and starts the shared window.
+	// A first burst coalesces for one publication window before publishing.
 	push(1, "a")
 	awaitView("first output was not published")
 	// A second output without input must wait for the display to consume the

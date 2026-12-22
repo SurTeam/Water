@@ -76,10 +76,71 @@ func (bl *BufferLine) ensureMaterialized() {
 	}
 }
 
+func (bl *BufferLine) ensureMaterializedTo(cols int) {
+	if cols <= 0 {
+		return
+	}
+	if cols > bl.Len {
+		cols = bl.Len
+	}
+	need := cols * cellSize
+	if len(bl.data) >= need {
+		return
+	}
+	old := len(bl.data)
+	if cap(bl.data) >= need {
+		bl.data = bl.data[:need]
+	} else {
+		full := max(need, bl.Len*cellSize)
+		next := make([]uint32, need, full)
+		copy(next, bl.data)
+		bl.data = next
+	}
+	for i := old; i < need; i += cellSize {
+		bl.data[i+cellContent] = defaultNullContent
+		bl.data[i+cellFg] = 0
+		bl.data[i+cellBg] = 0
+	}
+}
+
+func (bl *BufferLine) ensureWriteRange(start, end int) {
+	if end <= 0 {
+		return
+	}
+	if end > bl.Len {
+		end = bl.Len
+	}
+	need := end * cellSize
+	if len(bl.data) >= need {
+		return
+	}
+	old := len(bl.data)
+	if cap(bl.data) >= need {
+		bl.data = bl.data[:need]
+	} else {
+		full := max(need, bl.Len*cellSize)
+		next := make([]uint32, need, full)
+		copy(next, bl.data)
+		bl.data = next
+	}
+	fillEnd := min(need, max(0, start)*cellSize)
+	for i := old; i < fillEnd; i += cellSize {
+		bl.data[i+cellContent] = defaultNullContent
+		bl.data[i+cellFg] = 0
+		bl.data[i+cellBg] = 0
+	}
+}
+
 // Compact trims trailing default null cells from the backing slice so
 // scrollback lines do not retain full-width empty tails. Logical length
 // (bl.Len) and all read/write semantics are preserved.
 func (bl *BufferLine) Compact() {
+	bl.CompactWithPool(nil)
+}
+
+// CompactWithPool behaves like Compact and returns any released full-width
+// backing slice to put after detaching it from this line.
+func (bl *BufferLine) CompactWithPool(put func([]uint32)) {
 	if bl == nil {
 		return
 	}
@@ -99,6 +160,9 @@ func (bl *BufferLine) Compact() {
 		trimmed--
 	}
 	if trimmed == 0 {
+		if put != nil && bl.data != nil {
+			put(bl.data)
+		}
 		bl.data = nil
 		return
 	}
@@ -106,7 +170,51 @@ func (bl *BufferLine) Compact() {
 	if trimmedU32*cleanupThreshold <= cap(bl.data) {
 		compact := make([]uint32, trimmedU32)
 		copy(compact, bl.data[:trimmedU32])
+		if put != nil {
+			put(bl.data)
+		}
 		bl.data = compact
+	}
+}
+
+// ResetBlank reinitializes bl as a blank line of cols cells filled with
+// fillCell, reusing its own backing slice or one obtained from take.
+func (bl *BufferLine) ResetBlank(cols int, fillCell *CellData, isWrapped bool, take func(int) []uint32) {
+	bl.revision++
+	bl.Len = cols
+	bl.IsWrapped = isWrapped
+	if len(bl.combined) > 0 {
+		clear(bl.combined)
+	}
+	if len(bl.extendedAttrs) > 0 {
+		clear(bl.extendedAttrs)
+	}
+	need := cols * cellSize
+	if fillCell == nil || (fillCell.Fg == 0 && fillCell.Bg == 0 && (fillCell.Extended == nil || fillCell.Extended.IsEmpty())) {
+		if cap(bl.data) < need && take != nil {
+			bl.data = take(need)
+		}
+		bl.data = bl.data[:0]
+		return
+	}
+	if cap(bl.data) >= need {
+		bl.data = bl.data[:need]
+	} else if take != nil {
+		bl.data = take(need)
+	} else {
+		bl.data = make([]uint32, need)
+	}
+	if fillCell.Extended == nil || fillCell.Extended.IsEmpty() {
+		fg, bg := fillCell.Fg, fillCell.Bg
+		for i := 0; i < need; i += cellSize {
+			bl.data[i+cellContent] = defaultNullContent
+			bl.data[i+cellFg] = fg
+			bl.data[i+cellBg] = bg
+		}
+		return
+	}
+	for i := range cols {
+		bl.SetCell(i, fillCell)
 	}
 }
 
@@ -297,7 +405,7 @@ func (bl *BufferLine) LoadCell(index int, cell *CellData) *CellData {
 
 // SetCell sets the cell at index from a CellData.
 func (bl *BufferLine) SetCell(index int, cell *CellData) {
-	bl.ensureMaterialized()
+	bl.ensureMaterializedTo(index + 1)
 	bl.revision++
 	if cell.Content&ContentIsCombinedMask != 0 {
 		bl.ensureCombined()
@@ -319,7 +427,7 @@ func (bl *BufferLine) SetCell(index int, cell *CellData) {
 
 // SetCellFromCodepoint sets a cell from a codepoint, width, and attribute data.
 func (bl *BufferLine) SetCellFromCodepoint(index int, codePoint uint32, width int, attrs *AttributeData) {
-	bl.ensureMaterialized()
+	bl.ensureMaterializedTo(index + 1)
 	bl.revision++
 	if bl.combined != nil {
 		delete(bl.combined, index)
@@ -340,14 +448,14 @@ func (bl *BufferLine) SetCellFromCodepoint(index int, codePoint uint32, width in
 // contiguous cell range. The caller guarantees that attrs has no extended
 // payload. Sparse cell metadata is cleared only when it exists.
 func (bl *BufferLine) setASCIIBytes(index int, data []byte, attrs *AttributeData) {
-	bl.ensureMaterialized()
-	bl.revision++
 	if len(data) == 0 || index < 0 || index >= bl.Len {
 		return
 	}
 	if max := bl.Len - index; len(data) > max {
 		data = data[:max]
 	}
+	bl.ensureWriteRange(index, index+len(data))
+	bl.revision++
 	if bl.combined != nil {
 		for offset := range data {
 			delete(bl.combined, index+offset)
@@ -368,14 +476,14 @@ func (bl *BufferLine) setASCIIBytes(index int, data []byte, attrs *AttributeData
 }
 
 func (bl *BufferLine) setASCIICodepoints(index int, data []uint32, attrs *AttributeData) {
-	bl.ensureMaterialized()
-	bl.revision++
 	if len(data) == 0 || index < 0 || index >= bl.Len {
 		return
 	}
 	if max := bl.Len - index; len(data) > max {
 		data = data[:max]
 	}
+	bl.ensureWriteRange(index, index+len(data))
+	bl.revision++
 	if bl.combined != nil {
 		for offset := range data {
 			delete(bl.combined, index+offset)
@@ -492,6 +600,31 @@ func (bl *BufferLine) DeleteCells(pos, n int, fillCell *CellData) {
 
 // ReplaceCells replaces cells in [start, end) with fillCell.
 func (bl *BufferLine) ReplaceCells(start, end int, fillCell *CellData, respectProtect bool) {
+	if !respectProtect && end >= bl.Len && fillCell != nil &&
+		fillCell.Content == defaultNullContent && fillCell.Fg == 0 && fillCell.Bg == 0 &&
+		(fillCell.Extended == nil || fillCell.Extended.IsEmpty()) {
+		if start < 0 {
+			start = 0
+		}
+		bl.revision++
+		if start > 0 && bl.GetWidth(start-1) == 2 {
+			bl.SetCellFromCodepoint(start-1, 0, 1, &fillCell.AttributeData)
+		}
+		for column := range bl.combined {
+			if column >= start {
+				delete(bl.combined, column)
+			}
+		}
+		for column := range bl.extendedAttrs {
+			if column >= start {
+				delete(bl.extendedAttrs, column)
+			}
+		}
+		if cut := start * cellSize; cut < len(bl.data) {
+			bl.data = bl.data[:cut]
+		}
+		return
+	}
 	bl.ensureMaterialized()
 	bl.revision++
 	if respectProtect {

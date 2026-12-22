@@ -62,10 +62,10 @@ func TestBufferLineCompactSemantics(t *testing.T) {
 			t.Fatalf("GetNoBgTrimmedLength = %d, want 11", got)
 		}
 
-		// Writing past the compacted tail must rematerialize cleanly.
+		// Writing past the compacted tail must rematerialize up to the written column.
 		bl.SetCellFromCodepoint(150, 'Z', 1, attrs)
-		if len(bl.data) != 200*cellSize {
-			t.Fatalf("rematerialized len = %d, want %d", len(bl.data), 200*cellSize)
+		if len(bl.data) != 151*cellSize || cap(bl.data) < 200*cellSize {
+			t.Fatalf("rematerialized len=%d cap=%d, want len=%d cap>=%d", len(bl.data), cap(bl.data), 151*cellSize, 200*cellSize)
 		}
 		if got := bl.GetString(150); got != "Z" {
 			t.Fatalf("col 150 = %q, want Z", got)
@@ -159,5 +159,77 @@ func TestScrollbackCompactionAndReflow(t *testing.T) {
 	}
 	if !foundRecent {
 		t.Fatal("recent line missing after compaction + reflow round-trip")
+	}
+}
+
+func TestBufferLinePoolResetAndLazyPrefix(t *testing.T) {
+	var pool [][]uint32
+	put := func(s []uint32) { pool = append(pool, s[:cap(s)]) }
+	take := func(need int) []uint32 {
+		if n := len(pool); n > 0 {
+			s := pool[n-1]
+			pool = pool[:n-1]
+			if cap(s) >= need {
+				return s[:need]
+			}
+		}
+		return make([]uint32, need)
+	}
+
+	// Short line compacted with pool releases the full-width backing slice
+	// without aliasing the retained compact prefix.
+	bl := NewBufferLine(80, nil, false)
+	bl.setASCIIBytes(0, []byte("hello"), &AttributeData{})
+	bl.CompactWithPool(put)
+	if len(pool) != 1 || cap(pool[0]) < 80*cellSize {
+		t.Fatalf("expected released full-width backing slice in pool, got len=%d", len(pool))
+	}
+	reused := &BufferLine{}
+	reused.ResetBlank(80, nil, false, take)
+	if len(reused.data) != 0 || cap(reused.data) < 80*cellSize {
+		t.Fatalf("default ResetBlank should stay lazy with pooled cap, got len=%d cap=%d", len(reused.data), cap(reused.data))
+	}
+	reused.setASCIIBytes(0, []byte("WORLD"), &AttributeData{})
+	if got := bl.TranslateToString(true, 0, -1); got != "hello" {
+		t.Fatalf("compacted source aliased pooled slice: got %q, want hello", got)
+	}
+	if got := reused.TranslateToString(true, 0, -1); got != "WORLD" {
+		t.Fatalf("reused line = %q, want WORLD", got)
+	}
+
+	// Fast-truncate ReplaceCells clears tail and sparse metadata without expanding.
+	reused.ensureCombined()
+	reused.combined[10] = "e\u0301"
+	reused.ensureExtendedAttrs()
+	ext := NewExtendedAttrs(0, 7)
+	reused.extendedAttrs[12] = ext
+	nullCell := CellDataFromCharData(NewCharData(0, NullCellChar, NullCellWidth, NullCellCode))
+	reused.ReplaceCells(2, 80, nullCell, false)
+	if got := reused.TranslateToString(true, 0, -1); got != "WO" {
+		t.Fatalf("after ReplaceCells truncate: got %q, want WO", got)
+	}
+	if _, ok := reused.combined[10]; ok {
+		t.Fatal("combined metadata past truncate point survived")
+	}
+	if _, ok := reused.extendedAttrs[12]; ok {
+		t.Fatal("extendedAttrs past truncate point survived")
+	}
+
+	// ResetBlank with extended attrs still populates every column.
+	extCell := CellDataFromCharData(NewCharData(0, NullCellChar, NullCellWidth, NullCellCode))
+	extCell.Bg = BgFlagHasExtended
+	extCell.Extended = ext
+	reused.ResetBlank(80, extCell, false, take)
+	var cell0, cell79 CellData
+	reused.LoadCell(0, &cell0)
+	reused.LoadCell(79, &cell79)
+	if cell0.Extended == nil || cell0.Extended.URLID() != 7 || cell79.Extended == nil || cell79.Extended.URLID() != 7 {
+		t.Fatal("ResetBlank did not preserve extended attributes across columns")
+	}
+	// ResetBlank back to default clears stale extended attrs.
+	reused.ResetBlank(80, nil, false, take)
+	reused.LoadCell(0, &cell0)
+	if len(reused.extendedAttrs) != 0 || cell0.Extended != nil {
+		t.Fatal("ResetBlank to default did not clear extended attributes")
 	}
 }

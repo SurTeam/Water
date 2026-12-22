@@ -190,17 +190,59 @@ func TestPacingProof(t *testing.T) {
 	})
 
 	t.Run("outputPublicationDelay", func(t *testing.T) {
-		now := time.Unix(10, 0)
+		base := time.Unix(10, 0)
 		for _, frame := range []time.Duration{0, time.Second / 120, time.Second / 60, time.Second / 30, time.Second} {
-			if got := outputPublicationDelay(time.Time{}, now, frame); got != 0 {
-				t.Fatalf("zero published delayed by %v", got)
-			}
 			period := publicationPeriod(frame)
+			// Empty burst past window or zero published publishes immediately.
+			if got := outputPublicationDelay(time.Time{}, time.Time{}, time.Time{}, base, 0, frame); got != 0 {
+				t.Fatalf("frame=%v empty burst delayed by %v", frame, got)
+			}
+			// Bulk bursts skip idle coalescing once the shared window has elapsed.
+			if got := outputPublicationDelay(time.Time{}, base, base, base, idleCoalesceMaxBytes, frame); got != 0 {
+				t.Fatalf("frame=%v first bulk burst delayed by %v", frame, got)
+			}
+			// First small burst after idle waits idleCoalesceIdle.
+			if got := outputPublicationDelay(time.Time{}, base, base, base, 64, frame); got != idleCoalesceIdle {
+				t.Fatalf("frame=%v first small burst: got=%v want=%v", frame, got, idleCoalesceIdle)
+			}
 			for _, elapsed := range []time.Duration{-time.Millisecond, 0, time.Millisecond, period - 1, period, period + 1, time.Second} {
-				got := outputPublicationDelay(now, now.Add(elapsed), frame)
-				want := max(0, period-elapsed)
-				if got != want || got < 0 {
-					t.Fatalf("frame=%v elapsed=%v: got=%v want=%v", frame, elapsed, got, want)
+				now := base.Add(elapsed)
+				for _, burstBytes := range []int64{0, 64, idleCoalesceMaxBytes - 1, idleCoalesceMaxBytes, 128 << 10} {
+					if elapsed < period {
+						want := period - elapsed
+						got := outputPublicationDelay(base, base, now, now, burstBytes, frame)
+						if got != want {
+							t.Fatalf("within window frame=%v elapsed=%v bytes=%d: got=%v want=%v", frame, elapsed, burstBytes, got, want)
+						}
+						continue
+					}
+					if burstBytes >= idleCoalesceMaxBytes {
+						if got := outputPublicationDelay(base, base, now, now, burstBytes, frame); got != 0 {
+							t.Fatalf("past window bulk frame=%v elapsed=%v bytes=%d: got=%v want=0", frame, elapsed, burstBytes, got)
+						}
+						continue
+					}
+					for _, startOff := range []time.Duration{0, idleCoalesceIdle, idleCoalesceMax, idleCoalesceMax + time.Millisecond} {
+						burstStart := now.Add(-startOff)
+						for _, lastOff := range []time.Duration{0, idleCoalesceIdle / 2, idleCoalesceIdle, idleCoalesceMax} {
+							if lastOff > startOff {
+								continue
+							}
+							burstLast := now.Add(-lastOff)
+							deadline := burstLast.Add(idleCoalesceIdle)
+							if capDeadline := burstStart.Add(idleCoalesceMax); capDeadline.Before(deadline) {
+								deadline = capDeadline
+							}
+							want := max(0, deadline.Sub(now))
+							got := outputPublicationDelay(base, burstStart, burstLast, now, burstBytes, frame)
+							if got != want {
+								t.Fatalf("small burst frame=%v elapsed=%v start=-%v last=-%v: got=%v want=%v", frame, elapsed, startOff, lastOff, got, want)
+							}
+							if got < 0 || got > idleCoalesceMax || got > period {
+								t.Fatalf("small burst delay %v out of bounds [0, %v]", got, min(idleCoalesceMax, period))
+							}
+						}
+					}
 				}
 			}
 		}

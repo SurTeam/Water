@@ -56,6 +56,7 @@ type Buffer struct {
 
 	nullCell       *CellData
 	whitespaceCell *CellData
+	linePool       [][]uint32
 }
 
 // NewBuffer creates a new Buffer with the given options.
@@ -159,6 +160,29 @@ func (b *Buffer) FillViewportRows(fillAttr *AttributeData) {
 	}
 }
 
+func (b *Buffer) maxLinePoolSize() int {
+	return max(b.rows*2, 64)
+}
+
+func (b *Buffer) takeLineBacking(need int) []uint32 {
+	for n := len(b.linePool); n > 0; n-- {
+		s := b.linePool[n-1]
+		b.linePool[n-1] = nil
+		b.linePool = b.linePool[:n-1]
+		if cap(s) >= need {
+			return s[:need]
+		}
+	}
+	return make([]uint32, need)
+}
+
+func (b *Buffer) putLineBacking(s []uint32) {
+	if cap(s) < b.cols*cellSize || len(b.linePool) >= b.maxLinePoolSize() {
+		return
+	}
+	b.linePool = append(b.linePool, s[:cap(s)])
+}
+
 // Clear resets the buffer to its initial state.
 func (b *Buffer) Clear() {
 	b.YDisp = 0
@@ -166,6 +190,7 @@ func (b *Buffer) Clear() {
 	b.Y = 0
 	b.X = 0
 	b.Lines = NewCircularList[*BufferLine](b.getCorrectBufferLength(b.rows))
+	b.linePool = nil
 	b.ScrollTop = 0
 	b.ScrollBottom = b.rows - 1
 	b.SetupTabStops(-1)
@@ -259,6 +284,9 @@ func (b *Buffer) Resize(newCols, newRows int) {
 		}
 	}
 
+	if newCols != b.cols {
+		b.linePool = nil
+	}
 	b.cols = newCols
 	b.rows = newRows
 

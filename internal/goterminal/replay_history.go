@@ -90,8 +90,7 @@ func (t *Terminal) writePrimaryLocked(data []byte, size goprotocol.TerminalSize,
 	if len(data) == 0 {
 		return
 	}
-	t.notePrimarySegmentsLocked(data)
-	t.outputNewlines += bytes.Count(data, []byte{'\n'})
+	t.outputNewlines += t.notePrimarySegmentsLocked(data)
 	if n := len(t.replay); n > 0 {
 		last := &t.replay[n-1]
 		if last.Kind == goprotocol.OutputEvent && last.Size == size && len(last.Data) < coalesceReplayBytes {
@@ -138,7 +137,8 @@ func (t *Terminal) trimReplayLocked() {
 		scrollback = defaultScrollbackLines
 	}
 	target := scrollback + rows
-	for t.outputNewlines > target && t.dropOnePrimaryLineLocked() {
+	if t.outputNewlines > target {
+		t.dropPrimaryLinesLocked(t.outputNewlines - target)
 	}
 	limit := screenReplayLimit(cols, rows)
 	t.shrinkPrimaryRedrawsLocked(limit)
@@ -153,34 +153,49 @@ func (t *Terminal) trimReplayLocked() {
 	}
 }
 
-func (t *Terminal) dropOnePrimaryLineLocked() bool {
-	for len(t.replay) > 0 {
+func (t *Terminal) dropPrimaryLinesLocked(excess int) {
+	for excess > 0 && len(t.replay) > 0 {
 		ev := t.replay[0]
 		if ev.Kind == goprotocol.ExitEvent {
-			return false
+			return
 		}
 		if ev.Kind != goprotocol.OutputEvent {
 			t.replay[0] = goprotocol.TerminalEvent{}
 			t.replay = t.replay[1:]
 			continue
 		}
-		i := bytes.IndexByte(ev.Data, '\n')
-		if i < 0 {
+		pos := 0
+		dropped := 0
+		noMoreNewline := false
+		for dropped < excess {
+			idx := bytes.IndexByte(ev.Data[pos:], '\n')
+			if idx < 0 {
+				noMoreNewline = true
+				break
+			}
+			pos += idx + 1
+			dropped++
+		}
+		if dropped == 0 {
 			t.replay[0] = goprotocol.TerminalEvent{}
 			t.replay = t.replay[1:]
 			continue
 		}
-		ev.Data = dropReplayPrefix(ev.Data, i+1)
-		t.outputNewlines--
+		t.outputNewlines -= dropped
+		excess -= dropped
+		if noMoreNewline || pos >= len(ev.Data) {
+			t.replay[0] = goprotocol.TerminalEvent{}
+			t.replay = t.replay[1:]
+			continue
+		}
+		ev.Data = dropReplayPrefix(ev.Data, pos)
 		if len(ev.Data) == 0 {
 			t.replay[0] = goprotocol.TerminalEvent{}
 			t.replay = t.replay[1:]
 		} else {
 			t.replay[0] = ev
 		}
-		return true
 	}
-	return false
 }
 
 func dropReplayPrefix(data []byte, n int) []byte {
@@ -197,25 +212,30 @@ func dropReplayPrefix(data []byte, n int) []byte {
 // Only the trailing line and newly appended lines can become oversized. Keep
 // this check proportional to new bytes instead of repeatedly scanning retained
 // scrollback, which can contain many megabytes of short, escaped lines.
-func (t *Terminal) notePrimarySegmentsLocked(data []byte) {
+func (t *Terminal) notePrimarySegmentsLocked(data []byte) int {
+	newlines := 0
 	for len(data) > 0 {
 		i := bytes.IndexByte(data, '\n')
 		segment := data
 		if i >= 0 {
 			segment = data[:i]
+			newlines++
 		}
 		t.primarySegmentBytes += len(segment)
-		t.primarySegmentEscape = t.primarySegmentEscape || bytes.IndexByte(segment, 0x1b) >= 0
+		if !t.primarySegmentEscape && (t.primarySegmentBytes > t.primaryRedrawLimit || i < 0) {
+			t.primarySegmentEscape = bytes.IndexByte(segment, 0x1b) >= 0
+		}
 		if t.primarySegmentBytes > t.primaryRedrawLimit && t.primarySegmentEscape {
 			t.primaryRedrawCheck = true
 		}
 		if i < 0 {
-			return
+			return newlines
 		}
 		t.primarySegmentBytes = 0
 		t.primarySegmentEscape = false
 		data = data[i+1:]
 	}
+	return newlines
 }
 
 // Compaction can replace the trailing segment. Rebuild just that segment's

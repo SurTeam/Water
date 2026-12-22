@@ -29,8 +29,6 @@ type BufferService struct {
 	OnResizeEmitter EventEmitter[BufferResizeEvent]
 	OnScrollEmitter EventEmitter[int]
 
-	cachedBlankLine *BufferLine
-
 	windowsPtyOptionDisposable Disposable
 }
 
@@ -92,14 +90,7 @@ func (bs *BufferService) Reset() {
 // of the scroll region.
 func (bs *BufferService) Scroll(eraseAttr *AttributeData, isWrapped bool) {
 	buffer := bs.Buffer()
-
-	// Reuse cached blank line if attributes match
-	newLine := bs.cachedBlankLine
-	if newLine == nil || newLine.Len != bs.Cols || newLine.GetFg(0) != eraseAttr.Fg || newLine.GetBg(0) != eraseAttr.Bg {
-		newLine = buffer.GetBlankLine(eraseAttr, isWrapped)
-		bs.cachedBlankLine = newLine
-	}
-	newLine.IsWrapped = isWrapped
+	nullCell := buffer.GetNullCell(eraseAttr)
 
 	topRow := buffer.YBase + buffer.ScrollTop
 	bottomRow := buffer.YBase + buffer.ScrollBottom
@@ -109,12 +100,16 @@ func (bs *BufferService) Scroll(eraseAttr *AttributeData, isWrapped bool) {
 
 		if bottomRow == buffer.Lines.Length()-1 {
 			if willBufferBeTrimmed {
-				buffer.Lines.Recycle().CopyFrom(newLine)
+				buffer.Lines.Recycle().ResetBlank(bs.Cols, nullCell, isWrapped, buffer.takeLineBacking)
 			} else {
-				buffer.Lines.Push(newLine.Clone())
+				newLine := &BufferLine{}
+				newLine.ResetBlank(bs.Cols, nullCell, isWrapped, buffer.takeLineBacking)
+				buffer.Lines.Push(newLine)
 			}
 		} else {
-			buffer.Lines.Splice(bottomRow+1, 0, newLine.Clone())
+			newLine := &BufferLine{}
+			newLine.ResetBlank(bs.Cols, nullCell, isWrapped, buffer.takeLineBacking)
+			buffer.Lines.Splice(bottomRow+1, 0, newLine)
 		}
 
 		if !willBufferBeTrimmed {
@@ -126,13 +121,15 @@ func (bs *BufferService) Scroll(eraseAttr *AttributeData, isWrapped bool) {
 			buffer.YDisp = max(buffer.YDisp-1, 0)
 		}
 		if buffer.HasScrollback() && buffer.YBase > 0 {
-			buffer.Lines.Get(buffer.YBase - 1).Compact()
+			buffer.Lines.Get(buffer.YBase - 1).CompactWithPool(buffer.putLineBacking)
 		}
 	} else {
 		// Non-zero scrollTop: shift lines in-place within the scroll region.
 		scrollRegionHeight := bottomRow - topRow + 1
 		buffer.Lines.ShiftElements(topRow+1, scrollRegionHeight-1, -1)
-		buffer.Lines.Set(bottomRow, newLine.Clone())
+		newLine := &BufferLine{}
+		newLine.ResetBlank(bs.Cols, nullCell, isWrapped, buffer.takeLineBacking)
+		buffer.Lines.Set(bottomRow, newLine)
 	}
 
 	if !bs.IsUserScrolling {

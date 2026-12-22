@@ -686,6 +686,16 @@ func (t *terminal) readLoop(s *Server) {
 				flush()
 				return
 			}
+			if len(pending) == 0 && len(chunk) >= readBlock {
+				stop(idle, &idleC)
+				stop(maxAge, &maxC)
+				t.publish(chunk)
+				select {
+				case free <- chunk[:readBlock]:
+				default:
+				}
+				continue
+			}
 			pending = append(pending, chunk...)
 			select {
 			case free <- chunk[:readBlock]:

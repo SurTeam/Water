@@ -229,7 +229,7 @@ func (h *InputHandler) eraseInDisplayInternal(params *Params, respectProtect boo
 					buf.YDisp = max(0, buf.YDisp-1)
 				}
 				if buf.YBase > 0 {
-					buf.Lines.Get(buf.YBase - 1).Compact()
+					buf.Lines.Get(buf.YBase - 1).CompactWithPool(buf.putLineBacking)
 				}
 			}
 			if !h.bufferService.IsUserScrolling {

@@ -226,6 +226,7 @@ type EbitengineWindow struct {
 	frameActivity           atomic.Int64
 	frameIntervalNanos      atomic.Int64
 	lastDrawAt              time.Time
+	lastEventDrawAt         time.Time
 	frameStartedAt          time.Time
 	presentMisses           atomic.Int64
 	imeFrame                textInputFrame
@@ -977,7 +978,20 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 	if end := traceNativeWork("native.draw"); end != nil {
 		defer end()
 	}
-	w.notePresentedFrame(time.Now())
+	drawNow := time.Now()
+	if ebiten.FPSMode() == ebiten.FPSModeVsyncOn {
+		w.notePresentedFrame(drawNow)
+		w.lastEventDrawAt = drawNow
+	} else {
+		if !w.lastEventDrawAt.IsZero() {
+			if interval := drawNow.Sub(w.lastEventDrawAt); interval > 0 && interval < 4*time.Second/60 {
+				sampleNativeLatency("present.interval", interval)
+			}
+		}
+		w.lastEventDrawAt = drawNow
+		w.lastDrawAt = time.Time{}
+		w.echoWaitArmed = false
+	}
 	revision := w.frameRevision.Load()
 	w.presentedRevision.Store(revision)
 	// Ebitengine does not swap buffers for hidden or fully occluded windows.
