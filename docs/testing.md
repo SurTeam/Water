@@ -19,7 +19,8 @@ The following Python profiles use the existing Unix desktop/shell fixtures. They
 
 | Profile | Checks |
 | --- | --- |
-| `unit` | Python test-harness fault checks, full Go tests, vet, race checks for transport/PTY/VT/UI |
+| `formal` | `//go:build formal` Z3/SMT proofs and pure-Go bounded proofs (`scripts/formal/check.py --inventory`) |
+| `unit` | Python test-harness fault checks, scoped Go vet (`./cmd/... ./internal/... ./scripts/... ./tests/...`), formal proof suite (`scripts/formal/check.py`), scoped Go tests, race checks for transport/PTY/VT/UI |
 | `terminal` | Unit profile, versioned dev GUI/server build, all scenarios, native GUI smoke, PTY queries, repeated CJK/large clipboard paste, generated-image/history checks, real Pi redraw |
 | `agent` | Unit profile, builds, all scenarios, native GUI smoke, status-icon pixel measurements, installed Agent startup/sidebar switching, real Pi redraw |
 | `full` | Union of terminal and Agent checks; each step runs once |
@@ -52,10 +53,34 @@ Resolve the smallest confirmed cause, rerun that check, then run only checks
 whose result could be affected by the new change.
 
 The runner uses the active Go version from `go.mod` and the Python interpreter
-used to invoke it. GUI profiles require native desktop access, zsh, Pillow,
+used to invoke it. `vet` and `unit` scope to `./cmd/... ./internal/... ./scripts/... ./tests/...`
+so scratch files under gitignored `target/` do not interfere with regression runs.
+The `formal` step in `scripts/run-go-regression.py` requires `z3` in `PATH` (default
+`go test` does not require `z3`). GUI profiles require native desktop access, zsh, Pillow,
 `kitten`, and the installed Agent CLIs exercised by the scripts. Pi discovery
 loads the fnm environment. A generated PNG supplies the image fixture so the
 suite does not depend on a particular file in a user's Pictures directory.
+
+## Formal verification and bounded proofs
+
+Run the formal verification suite standalone or through the regression runner:
+
+```sh
+~/.venv/bin/python scripts/formal/check.py --inventory
+~/.venv/bin/python scripts/run-go-regression.py --profile formal
+```
+
+Formal verification in Water uses two complementary layers:
+
+- **Pure-Go bounded / exhaustive proofs (`*_proof_test.go`)**: the primary layer. These directly execute real Go state machines, ring buffers, layout trees, and parsers across exhaustive bounded domains with zero external dependencies, and run in both default `go test` and `-race`.
+- **Direct Go AST→Z3 SMT proofs (`//go:build formal`, `scripts/formal/` and `*_formal_test.go`)**: a targeted unbounded layer for 64-bit integer/bitvector overflow, IEEE-754 floating-point edge cases (including `NaN`/`±Inf`), byte-slice ring/chunking invariants, and configuration clamping idempotence. Keeping these behind the `formal` build tag guarantees plain `go test` never fails on hosts without `z3`. Use `--allow-missing-z3` with `scripts/formal/check.py` only when running on a host where `z3` is optional (overridden to strict failure when `WATER_REQUIRE_FORMAL=1`).
+
+Rules for maintaining formal proofs and test coverage:
+
+- Extract SMT formulas directly from the real Go AST; never introduce disconnected hand-written shadow `.smt2` models or verbatim AST token-lockers.
+- Every SMT obligation must include non-vacuous per-branch reachability (`sat`) witnesses alongside negated safety (`unsat`) assertions.
+- Example unit tests may be pruned only when every exercised code path, branch, edge case, and assertion is 100% strictly subsumed by an executing proof.
+- Never replace OS/PTY/ConPTY, SSH, filesystem/environment, wire-codec, concurrency/backpressure, or GUI/desktop integration tests with formal proofs.
 
 ## Native Windows verification
 
@@ -69,7 +94,7 @@ Build a native dev package first, then run from PowerShell:
 .\scripts\run-windows-desktop-test.ps1 -Binary <owned-water.exe> -Output <evidence-directory>
 ```
 
-The native regression runner currently expects the dev amd64 package in `target/go-windows/dev/amd64/package`. It runs complete portable package suites and selected Windows SSH/server/GUI/update tests, each with a 60-second Go test timeout. Per-package JSONL/stderr and `summary.json` record pass/skip counts; a failed package or one with no passing tests stops the run. This selected suite is not a claim that unrestricted Windows `go test ./...`, Unix fixtures, vet or race checks pass.
+The native regression runner currently expects the dev amd64 package in `target/go-windows/dev/amd64/package`. It runs complete portable package suites (including their pure-Go `*_proof_test.go` suites), selected Windows SSH/server/GUI/update tests plus portable `^Test.*Proof` suites in `goserver`, `goui`, `gotui`, `goupdate`, and `cmd/water`, and the `//go:build formal` Z3/SMT checks when `z3` is in `PATH` (recording a skip notice if `z3` is absent, or failing when `WATER_REQUIRE_FORMAL=1`), each with a 60-second Go test timeout. Per-package JSONL/stderr and `summary.json` record pass/skip counts; a failed package or one with no passing tests stops the run. This selected suite is not a claim that unrestricted Windows `go test ./...`, Unix fixtures, vet or race checks pass.
 
 Windows lifecycle assertions cover ConPTY input/output/resize, per-terminal Job isolation and descendant cleanup, supervisor recovery, and PowerShell execute completion/cancellation. Unix signal/session cleanup assertions remain in the Unix suite. SSH stdio/SFTP tests must identify client and server platforms; cross-compilation and a local transport fixture do not prove native cross-host recovery.
 

@@ -13,7 +13,7 @@ import uuid
 
 root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--profile", choices=("unit", "terminal", "agent", "full"), default="full")
+parser.add_argument("--profile", choices=("formal", "unit", "terminal", "agent", "full"), default="full")
 parser.add_argument("--list", action="store_true", help="print the plan without running it")
 args = parser.parse_args()
 version = (root / "VERSION").read_text().strip()
@@ -21,13 +21,18 @@ run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid
 directory = root / "target/test-runs" / run_id
 binary = directory / "bin/water-test-gui"
 server = directory / "bin/water-srv-dev"
-server_revision = subprocess.run([sys.executable, str(root / "scripts/server-revision.py")], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
-ldflags = "-X github.com/SurTeam/Water/internal/gobuild.Variant=dev -X github.com/SurTeam/Water/internal/gobuild.Version=" + version + " -X github.com/SurTeam/Water/internal/gobuild.ServerRevision=" + server_revision
-plan = [("test-harness", [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_water_test.py"]),
-        ("vet", ["go", "vet", "./..."]),
-        ("unit", ["go", "test", "./...", "-count=1", "-timeout=60s"]),
-        ("race", ["go", "test", "-race", "./internal/goclient", "./internal/goserver", "./internal/goterminal", "./internal/govt", "./internal/xterm", "./internal/goui", "-timeout=60s"])]
-if args.profile != "unit":
+go_packages = ["./cmd/...", "./internal/...", "./scripts/...", "./tests/..."]
+if args.profile == "formal":
+    plan = [("formal", [sys.executable, "scripts/formal/check.py", "--inventory"])]
+else:
+    plan = [("test-harness", [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_water_test.py"]),
+            ("vet", ["go", "vet", *go_packages]),
+            ("formal", [sys.executable, "scripts/formal/check.py"]),
+            ("unit", ["go", "test", *go_packages, "-count=1", "-timeout=60s"]),
+            ("race", ["go", "test", "-race", "./internal/goclient", "./internal/goserver", "./internal/goterminal", "./internal/govt", "./internal/xterm", "./internal/goui", "-timeout=60s"])]
+if args.profile not in ("formal", "unit"):
+    server_revision = subprocess.run([sys.executable, str(root / "scripts/server-revision.py")], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+    ldflags = "-X github.com/SurTeam/Water/internal/gobuild.Variant=dev -X github.com/SurTeam/Water/internal/gobuild.Version=" + version + " -X github.com/SurTeam/Water/internal/gobuild.ServerRevision=" + server_revision
     plan += [("build-gui", ["go", "build", "-ldflags", ldflags, "-o", str(binary), "./cmd/water"]),
              ("build-server", ["go", "build", "-ldflags", ldflags, "-o", str(server), "./cmd/water-server"]),
              ("scenarios", ["bash", "scripts/run-go-scenario-suite.sh"]),

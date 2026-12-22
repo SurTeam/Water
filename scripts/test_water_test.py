@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -192,6 +193,32 @@ class OwnedCleanupTests(unittest.TestCase):
             self.assertTrue(result["socket_removed"])
             self.assertTrue(result["existing_water_preserved"])
             self.assertEqual(run.call_count, 2)
+
+
+class RegressionPlanTests(unittest.TestCase):
+    def _plan(self, profile):
+        root = Path(__file__).resolve().parent.parent
+        out = subprocess.check_output(
+            [sys.executable, str(root / "scripts/run-go-regression.py"), "--profile", profile, "--list"],
+            cwd=root,
+            text=True,
+        )
+        return json.loads(out)
+
+    def test_unit_profile_includes_formal_and_scopes_go_packages(self):
+        plan = self._plan("unit")
+        steps = {step["name"]: step["command"] for step in plan["steps"]}
+        self.assertIn("formal", steps)
+        self.assertEqual(steps["formal"][-1], "scripts/formal/check.py")
+        for key in ("vet", "unit"):
+            self.assertNotIn("./...", steps[key])
+            self.assertIn("./internal/...", steps[key])
+            self.assertIn("./scripts/...", steps[key])
+
+    def test_formal_profile_runs_formal_check_with_inventory(self):
+        plan = self._plan("formal")
+        self.assertEqual([step["name"] for step in plan["steps"]], ["formal"])
+        self.assertEqual(plan["steps"][0]["command"][-2:], ["scripts/formal/check.py", "--inventory"])
 
 
 if __name__ == "__main__":

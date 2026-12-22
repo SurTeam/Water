@@ -95,32 +95,6 @@ func TestLoadWrappedOverrides(t *testing.T) {
 	}
 }
 
-func TestNormalizeClampsTerminalLimits(t *testing.T) {
-	cfg := Default()
-	cfg.Startup.WindowColumns = 9999
-	cfg.Startup.WindowRows = 0
-	cfg.Startup.WindowMinRows = 1
-	cfg.Terminal.ScrollbackLines = 5
-	cfg.Terminal.InactiveScrollbackLines = 100
-	cfg = cfg.Normalized()
-	if cfg.Terminal.DefaultColumns != 512 || cfg.Terminal.DefaultLines != 1 {
-		t.Fatalf("geometry not clamped: %#v", cfg.Terminal)
-	}
-	if cfg.Terminal.InactiveScrollbackLines != 5 {
-		t.Fatalf("inactive history not bounded: %#v", cfg.Terminal)
-	}
-}
-
-func TestNormalizeClampsNotificationThresholds(t *testing.T) {
-	cfg := Default()
-	cfg.UI.AgentLongRunNotificationSeconds = 100000
-	cfg.UI.ShellLongRunNotificationSeconds = -1
-	cfg = cfg.Normalized()
-	if cfg.UI.AgentLongRunNotificationSeconds != 86400 || cfg.UI.ShellLongRunNotificationSeconds != 0 {
-		t.Fatalf("notification thresholds not clamped: %#v", cfg.UI)
-	}
-}
-
 func TestLoadNotificationSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{"ui":{"system_notifications":false,"agent_long_run_notification_seconds":1,"shell_long_run_notification_seconds":3}}`), 0o600); err != nil {

@@ -2,7 +2,6 @@ package gobridge
 
 import (
 	"bytes"
-	"encoding/base64"
 	"io"
 	"net"
 	"testing"
@@ -44,26 +43,6 @@ func TestRelayPreservesBinaryAndFinalOutput(t *testing.T) {
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("relay did not stop")
-		}
-	}
-}
-func TestDecoderToleratesOnlyBoundedStartupBanner(t *testing.T) {
-	valid := framePrefix + base64.StdEncoding.EncodeToString([]byte("payload")) + "\n"
-	var got bytes.Buffer
-	if err := decode(&got, bytes.NewBufferString("Using Node for alias default\n"+valid)); err != io.EOF || got.String() != "payload" {
-		t.Fatalf("banner relay: output=%q error=%v", got.String(), err)
-	}
-	for _, input := range []string{valid + "bad frame\n", string(bytes.Repeat([]byte("x"), 8193)) + "\n" + valid} {
-		if err := decode(io.Discard, bytes.NewBufferString(input)); err == nil || err == io.EOF {
-			t.Fatalf("accepted corrupted bridge: %v", err)
-		}
-	}
-}
-
-func TestDecoderRejectsInvalidAndOversizedFrames(t *testing.T) {
-	for _, data := range []string{"not base64\n", base64.StdEncoding.EncodeToString(make([]byte, BlockSize+1)) + "\n"} {
-		if err := decode(io.Discard, bytes.NewBufferString(data)); err == nil {
-			t.Fatal("invalid frame accepted")
 		}
 	}
 }

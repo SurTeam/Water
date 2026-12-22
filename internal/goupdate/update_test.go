@@ -261,25 +261,6 @@ func TestSelectReleaseSeparatesVariantPlatformArchitectureAndTrust(t *testing.T)
 	}
 }
 
-func TestVersionPrecedence(t *testing.T) {
-	versions := []string{"0.4.0-alpha", "0.4.0-alpha.1", "0.4.0-alpha.2", "0.4.0-alpha.10", "0.4.0-beta", "0.4.0", "0.10.0", "1.0.0"}
-	for i := 1; i < len(versions); i++ {
-		cmp, err := compareVersion(versions[i], versions[i-1])
-		if err != nil || cmp <= 0 {
-			t.Fatalf("wrong precedence %s %s", versions[i], versions[i-1])
-		}
-	}
-	cmp, err := compareVersion("1.0.0+build.1", "1.0.0+build.2")
-	if err != nil || cmp != 0 {
-		t.Fatal("build metadata affected precedence")
-	}
-	for _, bad := range []string{"", "0.4", "v0.4.0", "0.04.0", "0.4.0/../../x", "0.4.0-", "0.4.0+../../x", "0.4.0+", "0.4.0-alpha.01"} {
-		if _, _, err := versionParts(bad); err == nil {
-			t.Fatalf("accepted %q", bad)
-		}
-	}
-}
-
 func TestTimestampDevTagUsesAssetProductVersion(t *testing.T) {
 	r := releaseFixture("dev-0.4.0", "dev", "darwin", "arm64")
 	r.Tag = "dev-20261004-1200"

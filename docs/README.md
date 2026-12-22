@@ -27,6 +27,6 @@ Water 由共享会话服务与独立客户端组成。server 管理 workspace/ta
 | 终端内前端 | [TUI 终端界面](terminal-ui.md) | `internal/gotui/` |
 | 控制命令与自动化 | [控制命令与自动化](control-api.md) | `cmd/water/ctl.go`、dispatcher |
 | 构建、变体、更新、签名与发布 | [构建打包与发布](build-and-release.md) | `internal/gobuild/`、`internal/goupdate/`、`scripts/` |
-| 回归选择、证据与实例所有权 | [测试与验证](testing.md) | `scripts/run-go-regression.py`、`scripts/run-go-regression-windows.ps1`、`scripts/water_test.py` |
+| 回归选择、形式化验证、证据与实例所有权 | [测试与验证](testing.md) | `scripts/run-go-regression.py`、`scripts/run-go-regression-windows.ps1`、`scripts/formal/check.py`、`scripts/water_test.py` |
 
 完整配置字段见 [config.example.json](../config.example.json)，已发布版本说明见 [releases](releases/)。模块中的命令用于落实与验证相应规则，不再维护另一份全局操作手册。

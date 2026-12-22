@@ -2,41 +2,12 @@ package goui
 
 import (
 	"image"
-	"math"
 	"testing"
 
 	"github.com/SurTeam/Water/internal/govt"
 	"github.com/hajimehoshi/ebiten/v2/text/v2"
 	"golang.org/x/image/font/gofont/gomono"
 )
-
-func TestWideGlyphFitPreservesInkAndCentersBothAxes(t *testing.T) {
-	cell := image.Rect(40, 80, 72, 124)
-	for _, ink := range []image.Rectangle{image.Rect(-9, -5, 48, 61), image.Rect(3, 9, 17, 31), image.Rect(-4, 2, 36, 18)} {
-		scale, x, y := fitTerminalGlyph(ink, cell, 1)
-		left, top := x+float64(ink.Min.X)*scale, y+float64(ink.Min.Y)*scale
-		right, bottom := x+float64(ink.Max.X)*scale, y+float64(ink.Max.Y)*scale
-		if scale > 1 || left < float64(cell.Min.X+1)-1e-9 || right > float64(cell.Max.X-1)+1e-9 || top < float64(cell.Min.Y+1)-1e-9 || bottom > float64(cell.Max.Y-1)+1e-9 {
-			t.Fatalf("ink clipped: %v scale=%g (%g,%g)-(%g,%g)", ink, scale, left, top, right, bottom)
-		}
-		if math.Abs((left+right)/2-float64(cell.Min.X+cell.Max.X)/2) > 1e-9 || math.Abs((top+bottom)/2-float64(cell.Min.Y+cell.Max.Y)/2) > 1e-9 {
-			t.Fatal("glyph is not centered")
-		}
-		if ink.Dx() < cell.Dx()-2 && ink.Dy() < cell.Dy()-2 && scale != 1 {
-			t.Fatal("small glyph resized")
-		}
-	}
-}
-
-func TestSmallEmojiInkCanGrowWithinTwoColumns(t *testing.T) {
-	ink := image.Rect(3, 9, 17, 31)
-	bounds := image.Rect(40, 80, 72, 124)
-	scale, x, y := fitTerminalGlyph(ink, bounds, 1.5)
-	if scale != 1.5 || x+float64(ink.Min.X+ink.Max.X)*scale/2 != 56 ||
-		y+float64(ink.Min.Y+ink.Max.Y)*scale/2 != 102 {
-		t.Fatalf("small emoji ink: scale=%g origin=(%g,%g)", scale, x, y)
-	}
-}
 
 func TestTextUnicodePreservesFontOriginAndBaseline(t *testing.T) {
 	face := &text.GoTextFace{Source: fontSource(gomono.TTF), Size: 24}

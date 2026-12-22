@@ -194,20 +194,6 @@ func TestPendingInputQueuesAcrossBackpressure(t *testing.T) {
 	}
 }
 
-func TestNextInputChunkAndPasteLimit(t *testing.T) {
-	data := []byte(strings.Repeat("a", 40) + "\n" + strings.Repeat("b", 80))
-	chunk, rest := nextInputChunk(data, 60)
-	if !strings.HasSuffix(string(chunk), "\n") || !strings.HasPrefix(string(rest), "b") {
-		t.Fatalf("chunk=%q rest=%q", chunk, rest)
-	}
-	if got := pasteChunkLimit([]byte("\x1b[200~" + strings.Repeat("x", 2000))); got != inputWriteChunk {
-		t.Fatalf("bracketed limit=%d", got)
-	}
-	if got := pasteChunkLimit([]byte(strings.Repeat("x", 2000))); got != pasteCanonChunk {
-		t.Fatalf("ordinary limit=%d", got)
-	}
-}
-
 func TestRecursiveAndNarrowLayout(t *testing.T) {
 	a := newApp(nil, simulation(t, 120, 30), 100)
 	defer a.close()

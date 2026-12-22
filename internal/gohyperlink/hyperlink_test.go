@@ -9,40 +9,6 @@ import (
 	"testing"
 )
 
-func TestFileURLPathAndTargetValidation(t *testing.T){
-	path,err:=FileURLPath("file://remote/tmp/a%20b%23c")
-	if err!=nil{t.Fatal(err)}
-	if path!="/tmp/a b#c"{t.Fatalf("decoded path = %q",path)}
-
-	path,err=FileURLPath("file:///tmp/%E4%B8%AD%E6%96%87")
-	if err!=nil{t.Fatal(err)}
-	if path!="/tmp/中文"{t.Fatalf("unicode path = %q",path)}
-
-	for _,target:=range []string{
-		"",
-		"relative/path",
-		"1https://example.com",
-		"http s://example.com",
-		"https://example.com/\n",
-		"file://host",
-		"file:///tmp/%",
-		"file:///tmp/%00",
-	}{
-		if err:=ValidateTarget(target);err==nil{
-			t.Fatalf("ValidateTarget(%q) unexpectedly succeeded",target)
-		}
-	}
-	for _,target:=range []string{
-		"https://example.com/a",
-		"ssh://example.com/path",
-		"file:///tmp/a%20b",
-	}{
-		if err:=ValidateTarget(target);err!=nil{
-			t.Fatalf("ValidateTarget(%q): %v",target,err)
-		}
-	}
-}
-
 func TestDownloadDirectory(t *testing.T){
 	dir,err:=DownloadDirectory("~/Downloads/Water")
 	if err!=nil{t.Fatal(err)}

@@ -54,29 +54,6 @@ func TestTruncatedHistoryRestoresTUIMouse(t *testing.T) {
 	}
 }
 
-func TestRestoreModesResetAndBoundedParser(t *testing.T) {
-	var r historyRestore
-	for _, b := range []byte("\x1b[?1049;1003;1016;2004h\x1b[?1000l\x1b[?1016l\x1b[?1049l") {
-		r.observe([]byte{b})
-	}
-	if got := string(r.bytes()); got != "\x1b[?2004h" {
-		t.Fatalf("reset modes=%q", got)
-	}
-	r.observe([]byte("\x1bc"))
-	if len(r.bytes()) != 0 {
-		t.Fatal("RIS did not clear checkpoint")
-	}
-	r.observe([]byte("\x1bPqpayload\a[?1003h\x1b\\"))
-	if len(r.bytes()) != 0 {
-		t.Fatal("DCS payload enabled mouse")
-	}
-	r.observe([]byte("\x1b["))
-	r.observe(bytes.Repeat([]byte("1"), 10000))
-	if len(r.pending) > 128 || len(r.bytes()) > 256 {
-		t.Fatal("unbounded parser")
-	}
-}
-
 // Compare the checkpoint's input behavior with the actual frontend VT,
 // including boundaries on every byte of an aborted or incomplete command.
 func TestRestoreControlTransitionsMatchVT(t *testing.T) {

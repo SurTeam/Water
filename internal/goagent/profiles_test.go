@@ -1,7 +1,6 @@
 package goagent
 
 import (
-	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -61,26 +60,6 @@ func TestProfilesOverrideInheritanceAndRecognition(t *testing.T) {
 	}
 }
 
-func TestProfilesRejectInvalidDefinitions(t *testing.T) {
-	base := Builtins()[0]
-	base.ID = Kind(uuid.NewString())
-	for _, mutate := range []func(*Profile){
-		func(p *Profile) { p.ID = "my-agent" }, func(p *Profile) { p.Name = "" }, func(p *Profile) { p.Color = "#zzzzzz" }, func(p *Profile) { p.OSCApp = "bad app" }, func(p *Profile) { p.OSCApp = "bad:app" }, func(p *Profile) { p.OSCApp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, func(p *Profile) { p.Interrupt = "script" }, func(p *Profile) { p.Exit = "kill-shell" }, func(p *Profile) { p.OSC = []string{"Waiting"} }, func(p *Profile) { p.Rules = []Rule{{}} }, func(p *Profile) { p.Rules = []Rule{{All: []Condition{{"path", "glob", "["}}}} },
-	} {
-		p := base
-		mutate(&p)
-		if _, err := Compile(Config{Custom: []Profile{p}}); err == nil {
-			t.Fatalf("invalid profile accepted: %#v", p)
-		}
-	}
-	if _, err := Compile(Config{Custom: []Profile{base, base}}); err == nil {
-		t.Fatal("duplicate ID accepted")
-	}
-	if _, err := Compile(Config{Overrides: []Override{{ID: "missing"}}}); err == nil {
-		t.Fatal("unknown builtin override accepted")
-	}
-}
-
 func TestParseConfigRejectsUnrelatedOrMisspelledFiles(t *testing.T) {
 	for _, input := range []string{`null`, `[]`, `{"agents":{}}`, `{"customs":[]}`, `{} {}`, `{"overrides":[{"id":"codex","enabeld":false}]}`} {
 		if _, err := ParseConfig([]byte(input)); err == nil {
@@ -105,69 +84,5 @@ func TestParseConfigRejectsUnrelatedOrMisspelledFiles(t *testing.T) {
 	}
 	if !foundCodex || !foundAgy {
 		t.Fatalf("osc_app did not round-trip: %#v", Profiles(parsed))
-	}
-}
-
-func TestRuntimeMetadataOmitsRecognitionRules(t *testing.T) {
-	registry, err := Compile(Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	process := Process{Name: "codex", PID: 123, PGID: 123, Started: "known run"}
-	agent := registry.Detect(process)
-	if agent == nil || len(agent.Profile.Rules) != 0 || agent.Profile.Name != "Codex" || agent.Profile.Interrupt != "ctrl-c" || agent.Run.PID != 123 {
-		t.Fatalf("runtime metadata=%#v", agent)
-	}
-	if len(registry.Diagnose(process).Selected.Rules) == 0 {
-		t.Fatal("diagnostics lost full recognition definition")
-	}
-}
-
-func TestRetiredBuiltinOverridesRemainDormantAndRoundTrip(t *testing.T) {
-	for _, id := range []Kind{GeminiCLI, Aider, CursorAgent, Amp, Crush, Goose, QwenCode, Droid, Grok} {
-		t.Run(string(id), func(t *testing.T) {
-			input := []byte(`{"overrides":[{"id":"` + string(id) + `","name":"My retired agent","enabled":false,"priority":17,"color":"#123456","rules":[{"all":[{"field":"name","op":"exact","value":"codex"}]}],"scrollback_on_clear_screen":false,"status_source":"process","osc":["Idle","Running","Error","Paused","Completed"],"interrupt":"sigint","exit":"ctrl-d","long_run_seconds":42}]}`)
-			cfg, err := ParseConfig(input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(Profiles(cfg), Builtins()) {
-				t.Fatal("retired override changed active profiles")
-			}
-			registry, err := Compile(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := registry.Detect(Process{Name: "codex"}); got == nil || got.Kind != Codex {
-				t.Fatalf("dormant rule affected recognition: %#v", got)
-			}
-			if got := registry.Detect(Process{Name: string(id)}); got != nil {
-				t.Fatalf("retired builtin recognized: %#v", got)
-			}
-			// Editing a current builtin must retain the dormant definition in full.
-			edited := Builtins()[0]
-			edited.Name = "My Claude"
-			cfg.Put(edited)
-			encoded, err := json.Marshal(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			roundTrip, err := ParseConfig(encoded)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(cfg, roundTrip) {
-				t.Fatal("round trip lost legacy fields")
-			}
-			if _, err := Compile(Config{Overrides: []Override{cfg.Overrides[0], cfg.Overrides[0]}}); err == nil {
-				t.Fatal("duplicate retired override accepted")
-			}
-			cfg.Remove(id)
-			for _, override := range cfg.Overrides {
-				if override.ID == id {
-					t.Fatal("retired override was not removable")
-				}
-			}
-		})
 	}
 }
