@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,9 +31,10 @@ type webService struct {
 	server        *Server
 	cfg           goconfig.WebConfig
 	publicOrigin  string
+	publicURLs    []string
 	origins       map[string]struct{}
 	http          *http.Server
-	listener      net.Listener
+	listeners     []net.Listener
 	state         string
 	lastError     string
 	auth          webAuthStore
@@ -58,11 +60,19 @@ func newWebService(s *Server, cfg goconfig.WebConfig) *webService {
 func (w *webService) status() goprotocol.WebStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	address, _ := w.cfg.BindAddress()
-	if w.listener != nil {
-		address = w.listener.Addr().String()
+	addrs, _ := w.cfg.BindAddresses()
+	if len(w.listeners) > 0 {
+		addrs = make([]string, 0, len(w.listeners))
+		for _, ln := range w.listeners {
+			addrs = append(addrs, ln.Addr().String())
+		}
 	}
-	return goprotocol.WebStatus{State: w.state, ListenAddress: address, PublicURL: w.originLocked(), Error: w.lastError}
+	address := strings.Join(addrs, ", ")
+	var publicURLs []string
+	if len(w.publicURLs) > 0 {
+		publicURLs = append([]string(nil), w.publicURLs...)
+	}
+	return goprotocol.WebStatus{State: w.state, ListenAddress: address, ListenAddresses: addrs, PublicURL: w.originLocked(), PublicURLs: publicURLs, Error: w.lastError}
 }
 func (w *webService) config() goconfig.WebConfig { w.mu.Lock(); defer w.mu.Unlock(); return w.cfg }
 func (w *webService) configure(cfg goconfig.WebConfig) error {
@@ -72,7 +82,7 @@ func (w *webService) configure(cfg goconfig.WebConfig) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.http != nil && (cfg.Origin() != w.cfg.Origin() || cfg.TLSCertFile != w.cfg.TLSCertFile || cfg.TLSKeyFile != w.cfg.TLSKeyFile) {
+	if w.http != nil && (cfg.ListenAddress != w.cfg.ListenAddress || cfg.ListenPort != w.cfg.ListenPort || cfg.TLS != w.cfg.TLS || cfg.TLSCertFile != w.cfg.TLSCertFile || cfg.TLSKeyFile != w.cfg.TLSKeyFile) {
 		return errors.New("stop the Web service before changing its configuration")
 	}
 	// ConfigPath is owned by the target server. A remote command never saves the
@@ -85,6 +95,7 @@ func (w *webService) configure(cfg goconfig.WebConfig) error {
 	w.cfg = cfg
 	if w.http == nil {
 		w.publicOrigin = ""
+		w.publicURLs = nil
 		w.origins = nil
 	}
 	return nil
@@ -110,13 +121,14 @@ func (w *webService) start() (err error) {
 	if err = w.cfg.Validate(); err != nil {
 		return err
 	}
-	origin, origins, err := webAccessOrigins(w.cfg)
+	effectiveCfg := filterActiveListenConfig(w.cfg, webActiveInterfaceIPs())
+	origin, origins, publicURLs, err := webAccessOriginsList(effectiveCfg)
 	if err != nil {
 		return err
 	}
 	var tlsConfig *tls.Config
-	if w.cfg.UsesTLS() {
-		cert, err := tls.LoadX509KeyPair(w.cfg.TLSCertFile, w.cfg.TLSKeyFile)
+	if effectiveCfg.UsesTLS() {
+		cert, err := tls.LoadX509KeyPair(effectiveCfg.TLSCertFile, effectiveCfg.TLSKeyFile)
 		if err != nil {
 			return fmt.Errorf("Web TLS: %w", err)
 		}
@@ -130,43 +142,59 @@ func (w *webService) start() (err error) {
 		}
 		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
 	}
-	address, _ := w.cfg.BindAddress()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	network := "tcp"
-	if ip := net.ParseIP(w.cfg.ListenAddress); ip != nil && ip.To4() != nil {
-		network = "tcp4"
-	}
-	ln, err := (&net.ListenConfig{}).Listen(ctx, network, address)
+	addresses, err := effectiveCfg.BindAddresses()
 	if err != nil {
-		return fmt.Errorf("Web cannot bind %s; check that the Web hostname resolves to this server and the port is available: %w", address, err)
-	}
-	if err = w.loadAuthLocked(); err != nil {
-		_ = ln.Close()
 		return err
 	}
-	w.publicOrigin, w.origins = origin, origins
-	if tlsConfig != nil {
-		ln = tls.NewListener(ln, tlsConfig)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	listeners := make([]net.Listener, 0, len(addresses))
+	closeAll := func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
 	}
+	for _, address := range addresses {
+		host, _, _ := net.SplitHostPort(address)
+		network := "tcp"
+		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+			network = "tcp4"
+		}
+		ln, bindErr := (&net.ListenConfig{}).Listen(ctx, network, address)
+		if bindErr != nil {
+			closeAll()
+			return fmt.Errorf("Web cannot bind %s; check that the Web hostname resolves to this server and the port is available: %w", address, bindErr)
+		}
+		if tlsConfig != nil {
+			ln = tls.NewListener(ln, tlsConfig)
+		}
+		listeners = append(listeners, ln)
+	}
+	if err = w.loadAuthLocked(); err != nil {
+		closeAll()
+		return err
+	}
+	w.publicOrigin, w.publicURLs, w.origins = origin, publicURLs, origins
 	h := &http.Server{Handler: w.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	w.http = h
-	w.listener = ln
+	w.listeners = listeners
 	w.state = "running"
 	w.lastError = ""
 	w.server.webActive.Store(true)
 	w.server.notifySessionsChanged()
-	go func() {
-		err := h.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			w.mu.Lock()
-			if w.http == h {
-				w.lastError = err.Error()
+	for _, ln := range listeners {
+		go func(ln net.Listener) {
+			err := h.Serve(ln)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				w.mu.Lock()
+				if w.http == h {
+					w.lastError = err.Error()
+				}
+				w.mu.Unlock()
+				w.stopInstance(h)
 			}
-			w.mu.Unlock()
-			w.stopInstance(h)
-		}
-	}()
+		}(ln)
+	}
 	return nil
 }
 func (w *webService) stop() { w.stopInstance(nil) }
@@ -179,7 +207,10 @@ func (w *webService) stopInstance(expected *http.Server) {
 	}
 	w.state = "stopping"
 	w.http = nil
-	w.listener = nil
+	for _, ln := range w.listeners {
+		_ = ln.Close()
+	}
+	w.listeners = nil
 	w.invites = map[uuid.UUID]webInvite{}
 	conns := make([]*webConnection, 0, len(w.connections))
 	for c := range w.connections {
@@ -447,7 +478,7 @@ func (s *Server) webRequest(ss *session, msg goprotocol.WireMessage) error {
 	var result any
 	switch msg.Method {
 	case "server.web.inspect":
-		result = map[string]any{"status": s.web.status(), "config": s.web.config()}
+		result = map[string]any{"status": s.web.status(), "config": s.web.config(), "interfaces": webAvailableInterfaces()}
 	case "server.web.configure":
 		var cfg goconfig.WebConfig
 		var files struct {

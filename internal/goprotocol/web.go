@@ -6,11 +6,19 @@ const WebCapability = "web-access/v1"
 const WebTLSImportCapability = "web-tls-import/v1"
 const WebE2EECapability = "web-e2ee/v1"
 
+type WebInterface struct {
+	Name    string `json:"name"`
+	Address string `json:"address"`
+	Kind    string `json:"kind"` // "lan", "vpn", "loopback", "ipv6", "all"
+}
+
 type WebStatus struct {
-	State         string `json:"state"`
-	ListenAddress string `json:"listen_address"`
-	PublicURL     string `json:"public_url"`
-	Error         string `json:"error,omitempty"`
+	State           string   `json:"state"`
+	ListenAddress   string   `json:"listen_address"`
+	ListenAddresses []string `json:"listen_addresses,omitempty"`
+	PublicURL       string   `json:"public_url"`
+	PublicURLs      []string `json:"public_urls,omitempty"`
+	Error           string   `json:"error,omitempty"`
 }
 
 type WebPairing struct {

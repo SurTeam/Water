@@ -71,7 +71,8 @@ func (c *WorkspaceClient) refreshWebTab() {
 		var info goprotocol.ServerInfo
 		_ = c.session.CallTimeout("server.inspect", nil, &info, time.Second)
 		var response struct {
-			Config goconfig.WebConfig `json:"config"`
+			Config     goconfig.WebConfig        `json:"config"`
+			Interfaces []goprotocol.WebInterface `json:"interfaces"`
 		}
 		err := c.session.CallTimeout("server.web.inspect", nil, &response, 3*time.Second)
 		c.layoutMu.Lock()
@@ -81,6 +82,9 @@ func (c *WorkspaceClient) refreshWebTab() {
 		}
 		if err == nil {
 			c.server.webEnabled = response.Config.Enabled
+			if len(response.Interfaces) > 0 {
+				c.server.webInterfaces = response.Interfaces
+			}
 		}
 		inWeb := (c.server.webVisible || c.settings.group == settingsGroupWeb) && c.server.pairGeneration == pairGeneration
 		c.server.mu.Unlock()
@@ -120,6 +124,10 @@ func (c *WorkspaceClient) webServerAction(action string) {
 		if c.invalidate != nil {
 			c.invalidate()
 		}
+		return
+	}
+	if strings.HasPrefix(action, "web-toggle-iface:") {
+		c.toggleWebListenInterface(strings.TrimPrefix(action, "web-toggle-iface:"))
 		return
 	}
 	if action == "web-select-cert" || action == "web-select-key" {
@@ -226,7 +234,8 @@ func (c *WorkspaceClient) webServerAction(action string) {
 				}
 			case action == "web-open" || action == "web-settings":
 				var response struct {
-					Config goconfig.WebConfig `json:"config"`
+					Config     goconfig.WebConfig        `json:"config"`
+					Interfaces []goprotocol.WebInterface `json:"interfaces"`
 				}
 				err = c.session.CallTimeout("server.web.inspect", nil, &response, 3*time.Second)
 				if err == nil {
@@ -235,6 +244,9 @@ func (c *WorkspaceClient) webServerAction(action string) {
 					c.server.mu.Lock()
 					visible := (c.server.webVisible || c.settings.group == settingsGroupWeb) && c.server.pairGeneration == pairGeneration
 					c.server.webEnabled = cfg.Enabled
+					if len(response.Interfaces) > 0 {
+						c.server.webInterfaces = response.Interfaces
+					}
 					if visible {
 						c.server.webConfigVisible = action == "web-settings"
 						c.server.devicesVisible = false
@@ -364,6 +376,66 @@ func (c *WorkspaceClient) webServerAction(action string) {
 			c.invalidate()
 		}
 	}()
+}
+
+// toggleWebListenInterface updates the Web.ListenAddress draft field when the
+// user toggles an interface chip in Web settings. Selecting 0.0.0.0 switches to
+// wildcard mode; toggling a concrete interface switches off wildcard mode and
+// adds/removes that interface (falling back to 127.0.0.1 if none remain).
+func (c *WorkspaceClient) toggleWebListenInterface(addr string) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return
+	}
+	fieldIdx := -1
+	for i := range c.settings.fields {
+		if c.settings.fields[i].group == "Web" && c.settings.fields[i].name == "ListenAddress" {
+			fieldIdx = i
+			break
+		}
+	}
+	if fieldIdx < 0 {
+		return
+	}
+	cur := goconfig.WebConfig{ListenAddress: c.settings.fields[fieldIdx].editor.Text(), ListenPort: 8080}.ListenAddresses()
+	var next []string
+	if addr == "0.0.0.0" || addr == "::" {
+		already := false
+		for _, h := range cur {
+			if h == addr {
+				already = true
+				break
+			}
+		}
+		if already {
+			next = []string{"127.0.0.1"}
+		} else {
+			next = []string{addr}
+		}
+	} else {
+		found := false
+		for _, h := range cur {
+			if h == "0.0.0.0" || h == "::" {
+				continue
+			}
+			if h == addr {
+				found = true
+				continue
+			}
+			next = append(next, h)
+		}
+		if !found {
+			next = append(next, addr)
+		}
+		if len(next) == 0 {
+			next = []string{"127.0.0.1"}
+		}
+	}
+	c.settings.fields[fieldIdx].editor.SetText(strings.Join(next, ","))
+	c.settings.focus = -1
+	if c.invalidate != nil {
+		c.invalidate()
+	}
 }
 
 // Called with layoutMu held; target-server fields must not leak into the

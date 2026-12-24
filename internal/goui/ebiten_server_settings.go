@@ -203,10 +203,29 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 			y += w.dp(28)
 		}
 		step := w.dp(40)
+		ifaceRows := 0
+		if len(state.WebInterfaces) > 0 {
+			ifaceRows = (len(state.WebInterfaces) + 1) / 2
+		}
+		ifaceHeaderH := 0
+		if ifaceRows > 0 {
+			ifaceHeaderH = w.dp(28) + ifaceRows*w.dp(34)
+		}
 		viewport := image.Rect(left, y, r.Max.X-w.dp(40), max(y, footer-w.dp(34)))
 		originalDst := dst
-		dst, scroll := w.beginSettingsScroll(c, dst, viewport, count*step)
+		dst, scroll := w.beginSettingsScroll(c, dst, viewport, count*step+ifaceHeaderH)
 		y -= scroll
+		selectedAddrs := map[string]bool{}
+		for i := range c.settings.fields {
+			f := &c.settings.fields[i]
+			if f.group == "Web" && f.name == "ListenAddress" {
+				for _, raw := range strings.Split(f.editor.Text(), ",") {
+					if addr := strings.ToLower(strings.TrimSpace(raw)); addr != "" {
+						selectedAddrs[addr] = true
+					}
+				}
+			}
+		}
 		for i := range c.settings.fields {
 			f := &c.settings.fields[i]
 			if !webSettingsFieldVisible(c.settings.fields, i) {
@@ -237,6 +256,39 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 			}
 			w.hit(c, fr, hitSettingsControl, uuid.Nil, "field:Web."+f.name)
 			y += step
+		}
+		if len(state.WebInterfaces) > 0 {
+			y += w.dp(4)
+			if y+w.dp(22) > viewport.Min.Y && y < viewport.Max.Y {
+				w.label(dst, c, image.Rect(left, y, viewport.Max.X-w.dp(14), y+w.dp(20)), c.tr("Listen interfaces"), 10, muted, true)
+			}
+			y += w.dp(24)
+			colGap := w.dp(8)
+			colW := max(w.dp(120), (viewport.Max.X-w.dp(14)-left-colGap)/2)
+			for idx, iface := range state.WebInterfaces {
+				row := idx / 2
+				col := idx % 2
+				cy := y + row*w.dp(34)
+				if cy+w.dp(28) <= viewport.Min.Y || cy >= viewport.Max.Y {
+					continue
+				}
+				cx := left + col*(colW+colGap)
+				chipR := image.Rect(cx, cy, cx+colW, cy+w.dp(28))
+				selected := selectedAddrs[strings.ToLower(iface.Address)]
+				name := iface.Name
+				if iface.Kind == "all" {
+					name = c.tr("All interfaces")
+				}
+				prefix := "○ "
+				if selected {
+					prefix = "● "
+				}
+				chipLabel := prefix + name + " · " + iface.Address
+				w.buttonWithFontSize(dst, c, chipR, chipLabel, hitSettingsControl, uuid.Nil, selected, 10)
+				if !state.Busy {
+					c.hitRegions[len(c.hitRegions)-1].Label = "server:web-toggle-iface:" + iface.Address
+				}
+			}
 		}
 		w.endSettingsScroll(c, originalDst)
 		dst = originalDst
@@ -276,6 +328,9 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 				text = "Web: " + webStatus.State
 				if webStatus.PublicURL != "" {
 					text += " · " + webStatus.PublicURL
+				}
+				if len(webStatus.ListenAddresses) > 1 {
+					text += fmt.Sprintf(" (+%d)", len(webStatus.ListenAddresses)-1)
 				}
 			}
 			statusRect := image.Rect(left, y, r.Max.X-w.dp(24), y+w.dp(44))

@@ -163,3 +163,39 @@ func TestWebSettingsPromotedTabAndStatusDot(t *testing.T) {
 		t.Fatal("inline Web tab Close button should close Settings (cancel), not modal dismiss")
 	}
 }
+
+func TestWebListenInterfaceToggleBehavior(t *testing.T) {
+	cfg := goconfig.Default()
+	c := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	c.openSettings()
+
+	readListen := func() string {
+		for _, f := range c.settings.fields {
+			if f.group == "Web" && f.name == "ListenAddress" {
+				return f.editor.Text()
+			}
+		}
+		t.Fatal("Web.ListenAddress field not found")
+		return ""
+	}
+
+	if got := readListen(); got != "127.0.0.1" {
+		t.Fatalf("initial ListenAddress = %q, want 127.0.0.1", got)
+	}
+	c.toggleWebListenInterface("192.0.2.10")
+	if got := readListen(); got != "127.0.0.1,192.0.2.10" {
+		t.Fatalf("after adding LAN iface = %q", got)
+	}
+	c.toggleWebListenInterface("0.0.0.0")
+	if got := readListen(); got != "0.0.0.0" {
+		t.Fatalf("after selecting all interfaces = %q", got)
+	}
+	c.toggleWebListenInterface("192.0.2.10")
+	if got := readListen(); got != "192.0.2.10" {
+		t.Fatalf("selecting specific iface from wildcard = %q", got)
+	}
+	c.toggleWebListenInterface("192.0.2.10")
+	if got := readListen(); got != "127.0.0.1" {
+		t.Fatalf("unchecking last iface should fall back to 127.0.0.1, got %q", got)
+	}
+}

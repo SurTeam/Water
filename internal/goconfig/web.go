@@ -63,11 +63,59 @@ func (c WebConfig) Normalized() WebConfig {
 		c.ListenAddress = "127.0.0.1"
 		c.ListenPort = 8080
 	}
-	c.ListenAddress = strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(c.ListenAddress, "["), "]"))
-	if ip := net.ParseIP(c.ListenAddress); ip != nil {
-		c.ListenAddress = ip.String()
+	if hosts := normalizeListenAddresses(c.ListenAddress); len(hosts) > 0 {
+		c.ListenAddress = strings.Join(hosts, ",")
 	}
 	return c
+}
+
+func normalizeListenAddresses(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		h := strings.TrimSpace(part)
+		if h == "" {
+			continue
+		}
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]"))
+		if ip := net.ParseIP(h); ip != nil {
+			h = ip.String()
+		}
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+func (c WebConfig) ListenAddresses() []string {
+	c = c.Normalized()
+	return normalizeListenAddresses(c.ListenAddress)
+}
+
+func validateListenHost(host string) error {
+	if host == "" || strings.ContainsAny(host, "/@?#\\ \t\r\n,") {
+		return fmt.Errorf("HTTP listen address must be an IP address or hostname, without scheme or port")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsMulticast() {
+			return fmt.Errorf("HTTP listen address cannot be multicast")
+		}
+		return nil
+	}
+	for _, r := range host {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-') {
+			return fmt.Errorf("HTTP listen address must be an IP address or hostname, without scheme or port")
+		}
+	}
+	return nil
 }
 
 func (c WebConfig) Validate() error {
@@ -75,18 +123,16 @@ func (c WebConfig) Validate() error {
 	if c.PublicURL != "" {
 		return fmt.Errorf("legacy Web address must be a valid HTTP or HTTPS origin")
 	}
-	if c.ListenAddress == "" || strings.ContainsAny(c.ListenAddress, "/@?#\\ \t\r\n") {
+	hosts := c.ListenAddresses()
+	if len(hosts) == 0 {
 		return fmt.Errorf("HTTP listen address must be an IP address or hostname, without scheme or port")
 	}
-	if ip := net.ParseIP(c.ListenAddress); ip != nil {
-		if ip.IsMulticast() {
-			return fmt.Errorf("HTTP listen address cannot be multicast")
-		}
-	} else {
-		for _, r := range c.ListenAddress {
-			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-') {
-				return fmt.Errorf("HTTP listen address must be an IP address or hostname, without scheme or port")
-			}
+	if len(hosts) > 32 {
+		return fmt.Errorf("too many HTTP listen addresses (max 32)")
+	}
+	for _, host := range hosts {
+		if err := validateListenHost(host); err != nil {
+			return err
 		}
 	}
 	if c.ListenPort < 1 || c.ListenPort > 65535 {
@@ -98,18 +144,48 @@ func (c WebConfig) Validate() error {
 	return nil
 }
 
-func (c WebConfig) BindAddress() (string, error) {
+func (c WebConfig) BindAddresses() ([]string, error) {
 	c = c.Normalized()
 	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	hosts := c.ListenAddresses()
+	hasWildcardV4 := false
+	hasWildcardV6 := false
+	for _, h := range hosts {
+		if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+			if ip.To4() != nil {
+				hasWildcardV4 = true
+			} else {
+				hasWildcardV6 = true
+			}
+		}
+	}
+	port := strconv.Itoa(c.ListenPort)
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		ip := net.ParseIP(h)
+		if hasWildcardV6 && ip != nil && !ip.IsUnspecified() {
+			continue
+		}
+		if hasWildcardV4 && ip != nil && !ip.IsUnspecified() && ip.To4() != nil {
+			continue
+		}
+		out = append(out, net.JoinHostPort(h, port))
+	}
+	return out, nil
+}
+
+func (c WebConfig) BindAddress() (string, error) {
+	addrs, err := c.BindAddresses()
+	if err != nil {
 		return "", err
 	}
-	return net.JoinHostPort(c.ListenAddress, strconv.Itoa(c.ListenPort)), nil
+	return addrs[0], nil
 }
 func (c WebConfig) UsesTLS() bool { return c.Normalized().TLS }
 
-// Origin is an access address, never the editable listener configuration.
-// A wildcard listener's concrete access origins are chosen on the target server.
-func (c WebConfig) Origin() string {
+func (c WebConfig) OriginForHost(host string) string {
 	c = c.Normalized()
 	scheme := "http"
 	defaultPort := 80
@@ -117,11 +193,29 @@ func (c WebConfig) Origin() string {
 		scheme = "https"
 		defaultPort = 443
 	}
-	host := c.ListenAddress
 	if c.ListenPort != defaultPort {
 		host = net.JoinHostPort(host, strconv.Itoa(c.ListenPort))
 	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
 	return scheme + "://" + host
+}
+
+// Origin is an access address, never the editable listener configuration.
+// A wildcard listener's concrete access origins are chosen on the target server.
+func (c WebConfig) Origin() string {
+	c = c.Normalized()
+	hosts := c.ListenAddresses()
+	if len(hosts) == 0 {
+		return c.OriginForHost(c.ListenAddress)
+	}
+	primary := hosts[0]
+	for _, h := range hosts {
+		ip := net.ParseIP(h)
+		if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() && ip.To4() != nil {
+			primary = h
+			break
+		}
+	}
+	return c.OriginForHost(primary)
 }

@@ -35,6 +35,7 @@ type serverPanel struct {
 	pairTextureSource   image.Image
 	devices             []goprotocol.WebDevice
 	devicesVisible      bool
+	webInterfaces       []goprotocol.WebInterface
 }
 
 type ServerPanelState struct {
@@ -51,9 +52,10 @@ type ServerPanelState struct {
 	PairingURL          string                   `json:"-"`
 	PairingCode         string                   `json:"-"`
 	PairQR              image.Image              `json:"-"`
-	Devices             []goprotocol.WebDevice   `json:"web_devices,omitempty"`
-	DevicesVisible      bool                     `json:"web_devices_visible"`
-	CapabilitiesVisible bool                     `json:"capabilities_visible"`
+	Devices             []goprotocol.WebDevice    `json:"web_devices,omitempty"`
+	DevicesVisible      bool                      `json:"web_devices_visible"`
+	WebInterfaces       []goprotocol.WebInterface `json:"web_interfaces,omitempty"`
+	CapabilitiesVisible bool                      `json:"capabilities_visible"`
 }
 
 func (c *WorkspaceClient) SetServerRecoveryError(path string, err error) {
@@ -72,7 +74,7 @@ func (c *WorkspaceClient) SetServerRecoveryError(path string, err error) {
 func (c *WorkspaceClient) ServerPanelState() ServerPanelState {
 	c.server.mu.Lock()
 	defer c.server.mu.Unlock()
-	state := ServerPanelState{Client: goclient.Descriptor(gobuild.Variant), Server: c.server.info, Compatibility: c.server.compatibility, Busy: c.server.busy, Message: c.server.message, RecoveryPath: c.server.recoveryPath, WebVisible: c.server.webVisible, WebEnabled: c.server.webEnabled, WebConfigVisible: c.server.webConfigVisible, Devices: c.server.devices, DevicesVisible: c.server.devicesVisible, CapabilitiesVisible: c.server.capabilitiesVisible}
+	state := ServerPanelState{Client: goclient.Descriptor(gobuild.Variant), Server: c.server.info, Compatibility: c.server.compatibility, Busy: c.server.busy, Message: c.server.message, RecoveryPath: c.server.recoveryPath, WebVisible: c.server.webVisible, WebEnabled: c.server.webEnabled, WebConfigVisible: c.server.webConfigVisible, Devices: c.server.devices, DevicesVisible: c.server.devicesVisible, WebInterfaces: append([]goprotocol.WebInterface(nil), c.server.webInterfaces...), CapabilitiesVisible: c.server.capabilitiesVisible}
 	if c.server.pairing != nil {
 		expires := c.server.pairing.ExpiresAt
 		state.PairingExpiresAt = &expires

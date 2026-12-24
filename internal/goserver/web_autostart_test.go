@@ -16,14 +16,14 @@ func TestWebAutostartPreferenceKeepsPortAndRunningListener(t *testing.T) {
 	if err := goconfig.Save(s.ConfigPath, cfg); err != nil {
 		t.Fatal(err)
 	}
-	listener := s.web.listener
+	listener := s.web.listeners[0]
 	for _, enabled := range []bool{true, false, true} {
 		web := s.web.config()
 		web.Enabled = enabled
 		if err := s.web.configure(web); err != nil {
 			t.Fatal(err)
 		}
-		if s.web.listener != listener || s.web.status().State != "running" {
+		if len(s.web.listeners) == 0 || s.web.listeners[0] != listener || s.web.status().State != "running" {
 			t.Fatal("saving startup preference restarted the listener")
 		}
 		saved, err := goconfig.Load(s.ConfigPath)
