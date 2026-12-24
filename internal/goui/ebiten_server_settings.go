@@ -11,10 +11,51 @@ import (
 	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/google/uuid"
 	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/text/v2"
+	"github.com/hajimehoshi/ebiten/v2/vector"
 )
 
 func (w *EbitengineWindow) drawServerSettings(c *WorkspaceClient, dst *ebiten.Image, r image.Rectangle, top, footer int) {
 	w.drawServerContent(c, dst, r, top, footer, false)
+}
+
+func (w *EbitengineWindow) drawWebSettingsTab(c *WorkspaceClient, dst *ebiten.Image, r image.Rectangle, top, footer int) {
+	w.drawServerContent(c, dst, r, top, footer, true)
+}
+
+func (w *EbitengineWindow) settingsWebTabButton(dst *ebiten.Image, c *WorkspaceClient, r image.Rectangle, title string, selected, running bool) {
+	cfg := c.currentConfig()
+	fg := configColor(cfg.Theme.UIForeground, 0xe6eaea)
+	chrome := configColor(cfg.Theme.ChromeBackground, 0x171b20)
+	if selected {
+		w.round(dst, r, w.dp(7), configColor(cfg.Theme.SidebarWorkspaceActiveBackground, 0x353539))
+	} else {
+		border := mixColor(chrome, fg, .28)
+		w.round(dst, r, w.dp(5), border)
+		fill := chrome
+		if w.mouse.In(r) {
+			fill = mixColor(fill, fg, .08)
+		}
+		w.round(dst, r.Inset(max(1, w.dp(1))), w.dp(4), fill)
+	}
+	label := c.tr(title)
+	fontSize := float64(cfg.UI.UIFontSize)
+	dotRadius := float32(max(3, w.dp(3.5)))
+	dotGap := w.dp(5)
+	face := w.fonts.face(cfg.UI.UIFontFamily, float64(w.dp(fontSize)), false, selected, false)
+	tw, _ := text.Measure(label, face, 0)
+	totalW := int(dotRadius*2) + dotGap + int(tw+.5)
+	startX := r.Min.X + max(w.dp(6), (r.Dx()-totalW)/2)
+	dotColor := mixColor(chrome, fg, .35)
+	if running {
+		dotColor = configColor("#3fc972", 0x3fc972)
+	}
+	if dst != nil {
+		vector.FillCircle(dst, float32(startX)+dotRadius, float32(r.Min.Y+r.Max.Y)/2, dotRadius, dotColor, true)
+	}
+	textRect := image.Rect(startX+int(dotRadius*2)+dotGap, r.Min.Y, r.Max.X-w.dp(4), r.Max.Y)
+	w.centeredLabel(dst, c, textRect, label, fontSize, fg, selected)
+	w.hit(c, r, hitSettingsControl, uuid.Nil, "")
 }
 
 func (w *EbitengineWindow) drawWebService(c *WorkspaceClient, dst *ebiten.Image) {
@@ -131,13 +172,6 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 			label(y, key+" · "+describe(state.Client, key)+" / "+describe(state.Server.Descriptor, key), true)
 			y += w.dp(24)
 		}
-		if !web {
-			y += w.dp(12)
-			if !state.Busy {
-				label(y, c.tr("Manage browser access, pairing and devices in a separate window."), true)
-				button(left, y+w.dp(30), w.dp(150), "Web service", "web-open")
-			}
-		}
 		if !state.Busy {
 			button(left, footer-w.dp(72), w.dp(90), "Back", "web-close")
 		}
@@ -232,14 +266,6 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 		if !state.Busy && !web {
 			button(left, footer-w.dp(72), w.dp(90), "Back", "web-close")
 		}
-	} else if !web && goprotocol.HasCapability(state.Server.Capabilities, goprotocol.WebCapability) {
-		// The Web service entry sits directly under the header so related
-		// content stays together and the page below is free for content output.
-		y += w.dp(12)
-		if !state.Busy {
-			label(y, c.tr("Manage browser access, pairing and devices in a separate window."), true)
-			button(left, y+w.dp(30), w.dp(150), "Web service", "web-open")
-		}
 	} else if web && goprotocol.HasCapability(state.Server.Capabilities, goprotocol.WebCapability) {
 		// Inline controls render only inside the Web modal.
 		{
@@ -322,7 +348,7 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 				}
 			}
 		}
-	} else {
+	} else if web {
 		label(y, c.tr("This server does not support Web access. Upgrade the server to enable it."), true)
 	}
 	message := state.Message
@@ -354,7 +380,7 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 	}
 	br := image.Rect(r.Max.X-w.dp(98), footer+w.dp(24), r.Max.X-w.dp(24), footer+w.dp(54))
 	w.button(dst, c, br, "Close", hitSettingsControl, uuid.Nil, false)
-	if web {
+	if web && state.WebVisible {
 		c.hitRegions[len(c.hitRegions)-1].Label = "server:web-dismiss"
 	} else {
 		c.hitRegions[len(c.hitRegions)-1].Label = "cancel"

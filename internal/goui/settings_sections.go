@@ -2,7 +2,18 @@ package goui
 
 import "strings"
 
-var settingsGroups = []string{"Terminal", "UI", "Shortcuts", "Theme", "Startup", "Server", "Agents"}
+const (
+	settingsGroupTerminal  = 0
+	settingsGroupUI        = 1
+	settingsGroupShortcuts = 2
+	settingsGroupTheme     = 3
+	settingsGroupStartup   = 4
+	settingsGroupWeb       = 5
+	settingsGroupServer    = 6
+	settingsGroupAgents    = 7
+)
+
+var settingsGroups = []string{"Terminal", "UI", "Shortcuts", "Theme", "Startup", "Web", "Server", "Agents"}
 
 func settingsSection(f settingsField) string {
 	switch f.group {
@@ -101,10 +112,10 @@ type settingsRow struct {
 
 func settingsRows(s *settingsPanel) []settingsRow {
 	groups := settingsGroups
-	if s.group < 0 || s.group >= len(groups) || s.group == 5 {
+	if s.group < 0 || s.group >= len(groups) || s.group == settingsGroupServer {
 		return nil
 	}
-	if s.group == 6 {
+	if s.group == settingsGroupAgents {
 		var rows []settingsRow
 		for i, f := range s.fields {
 			if f.group == "Agents" && f.name != "Rules" {
@@ -115,7 +126,7 @@ func settingsRows(s *settingsPanel) []settingsRow {
 	}
 	bySection := map[string][]int{}
 	for i, f := range s.fields {
-		if f.group != groups[s.group] && !(s.group == 4 && (f.group == "Shell" || f.group == "Server" || f.group == "Features" || f.group == "Web")) {
+		if f.group != groups[s.group] && !(s.group == settingsGroupStartup && (f.group == "Shell" || f.group == "Server" || f.group == "Features")) {
 			continue
 		}
 		section := settingsSection(f)
@@ -127,7 +138,8 @@ func settingsRows(s *settingsPanel) []settingsRow {
 		{"Language and interface", "Tabs", "Window appearance", "Terminal panes", "Sidebar layout", "Sidebar buttons", "Workspaces", "Agents"},
 		{"Windows and settings", "Connections and workspaces", "Tabs", "Panes", "Terminal input"},
 		{"Terminal colors", "ANSI palette", "Interface colors", "Tab colors", "Pane colors", "Connection colors", "Workspace colors", "Agent colors"},
-		{"Initial terminal size", "Minimum terminal size", "Startup behavior", "Shell", "Local server", "Web server", "Terminal behavior"},
+		{"Initial terminal size", "Minimum terminal size", "Startup behavior", "Shell", "Local server", "Terminal behavior"},
+		{"Web server"},
 		{"Local server"},
 	}
 	for _, section := range order[s.group] {

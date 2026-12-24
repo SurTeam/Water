@@ -99,6 +99,11 @@ func runWindowWithConnections(socket, configPath string, cfg goconfig.AppConfig,
 	updates := goupdate.NewManager(gobuild.Version, buildVariant, restartArgs, invalidate)
 	defer updates.Close()
 	w.SetUpdateManager(updates)
+	w.SetBeforeUpdateInstall(func() {
+		if frame := w.CaptureWindowFrame(); frame != nil {
+			_ = goclient.SaveWindowState(goclient.WindowStatePath(configPath, buildVariant), buildVariant, *frame, true)
+		}
+	})
 	w.SetNewWindowHandler(func() error {
 		executable, err := os.Executable()
 		if err != nil {
@@ -231,7 +236,21 @@ func runWindowWithConnections(socket, configPath string, cfg goconfig.AppConfig,
 	ebiten.SetWindowTitle(title)
 	ebiten.SetWindowDecorated(false)
 	initialSize, minimumSize := w.InitialWindowSize(), w.MinimumWindowSize()
-	ebiten.SetWindowSize(initialSize.X, initialSize.Y)
+	savedWindow, _ := goclient.ConsumePendingWindowState(goclient.WindowStatePath(configPath, buildVariant), buildVariant)
+	if savedWindow == nil {
+		savedWindow = goclient.LoadSavedWindowFromRecovery(operations.recoveryPath(localEntry), buildVariant, recoveryEndpoint(localEntry))
+	}
+	if savedWindow != nil {
+		width := max(minimumSize.X, savedWindow.Width)
+		height := max(minimumSize.Y, savedWindow.Height)
+		ebiten.SetWindowSize(width, height)
+		ebiten.SetWindowPosition(savedWindow.X, savedWindow.Y)
+		if savedWindow.Maximized {
+			ebiten.MaximizeWindow()
+		}
+	} else {
+		ebiten.SetWindowSize(initialSize.X, initialSize.Y)
+	}
 	ebiten.SetWindowSizeLimits(minimumSize.X, minimumSize.Y, -1, -1)
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetWindowClosingHandled(true)

@@ -56,13 +56,25 @@ func (o *serverOperations) operate(entry goui.ConnectionEntry, session *goclient
 		return fail(errors.New("software update is in progress; server was left running"))
 	}
 	project := func(d *gomodel.RecoveryLayout) { o.multi.ProjectRecoveryLayout(entry.ID, d) }
+	saveWindow := func() {
+		if o.window == nil {
+			return
+		}
+		if frame := o.window.CaptureWindowFrame(); frame != nil {
+			_ = goclient.SaveWindowState(goclient.WindowStatePath(o.configPath, o.variant), o.variant, *frame, true)
+		}
+	}
 	if action == "backup" {
 		_, err := goclient.PrepareRecovery(session, path, o.variant, endpoint, false, project)
+		if err == nil {
+			saveWindow()
+		}
 		return fail(err)
 	}
 	if action != "restart" && action != "restore" {
 		return fail(errors.New("unknown server operation"))
 	}
+	var restoreWindow *gomodel.RecoveryWindow
 	if action == "restart" {
 		if entry.Kind == "local" {
 			executable, err := os.Executable()
@@ -80,6 +92,7 @@ func (o *serverOperations) operate(entry goui.ConnectionEntry, session *goclient
 		if err != nil {
 			return fail(err)
 		}
+		saveWindow()
 		if o.window.Updating() || goupdate.PreserveServer() {
 			_ = session.CallTimeout("recovery.cancel", map[string]any{"token": p.Token}, nil, time.Second)
 			return fail(errors.New("software update is in progress; server was left running"))
@@ -104,6 +117,7 @@ func (o *serverOperations) operate(entry goui.ConnectionEntry, session *goclient
 		if !a.Pending {
 			return fail(errors.New("no pending recovery; saved backup remains available"))
 		}
+		restoreWindow = a.Layout.Window
 		if info, err := goclient.New(entry.SocketPath).Inspect(time.Second); err == nil {
 			if info.InstanceID == a.Layout.SourceInstance {
 				return fail(errors.New("original server is still running; use Restart server to save and restart"))
@@ -129,6 +143,9 @@ func (o *serverOperations) operate(entry goui.ConnectionEntry, session *goclient
 					_ = existingTunnel.Close()
 				}
 				return fail(err)
+			}
+			if restoreWindow != nil && o.window != nil {
+				o.window.QueueRestoreWindowFrame(restoreWindow)
 			}
 			view := o.newView(s, entry)
 			return entry, view, o.closeSession(s, existingTunnel), path, nil
@@ -163,6 +180,9 @@ func (o *serverOperations) operate(entry goui.ConnectionEntry, session *goclient
 			_ = tunnel.Close()
 		}
 		return fail(err)
+	}
+	if restoreWindow != nil && o.window != nil {
+		o.window.QueueRestoreWindowFrame(restoreWindow)
 	}
 	return entry, o.newView(s, entry), cleanup, path, nil
 }

@@ -311,7 +311,12 @@
   const term=new Terminal({cursorBlink:true,fontSize:14,fontFamily:fontChoice.terminal,scrollback:2000,screenReaderMode:true,theme:{background:'#1e1e20',foreground:'#e4e4e4'}});
   const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open($('terminal'));
   term.textarea.addEventListener('focus',()=>{keyboardHidden=false;updateKeyboardButton();});
-  const slot={id,term,fit,seq:0n,ready:false,replaying:true,pending:0,waiting:[],waitingBytes:0};active=slot;
+  const slot={id,term,fit,seq:0n,ready:false,replaying:true,pending:0,waiting:[],waitingBytes:0,sgrMouse:false};active=slot;
+  if(term.parser){
+   term.parser.registerCsiHandler({prefix:'?',final:'h'},params=>{for(let i=0;i<params.length;i++)if(params[i]===1006||params[i]===1016)slot.sgrMouse=true;return false;});
+   term.parser.registerCsiHandler({prefix:'?',final:'l'},params=>{for(let i=0;i<params.length;i++)if(params[i]===1006||params[i]===1016)slot.sgrMouse=false;return false;});
+   term.parser.registerEscHandler({final:'c'},()=>{slot.sgrMouse=false;return false;});
+  }
   // Replay must not send terminal query replies or other input side effects.
   term.onData(data=>{if(active===slot && !slot.replaying)input(data);});
   const replay=await rpc('terminal.attach',{terminal_id:id});
@@ -558,9 +563,173 @@
   window.visualViewport.addEventListener('resize',viewportChanged);
   window.visualViewport.addEventListener('scroll',viewportChanged);
  }
+ function terminalCellAt(clientX,clientY){
+  if(!active)return {col:1,row:1};
+  const term=active.term;
+  const host=term.element?.querySelector('.xterm-screen') || $('terminal');
+  const rect=host.getBoundingClientRect();
+  const cols=Math.max(1,term.cols||80), rows=Math.max(1,term.rows||24);
+  const col=rect.width>0?Math.floor(((clientX-rect.left)/rect.width)*cols)+1:1;
+  const row=rect.height>0?Math.floor(((clientY-rect.top)/rect.height)*rows)+1:1;
+  return {col:Math.max(1,Math.min(cols,col)),row:Math.max(1,Math.min(rows,row))};
+ }
+ function sendRawInput(data){
+  if(!active || active.replaying || !data)return;
+  command({type:'terminal.send_text',terminal_id:active.id,text:data}).catch(fail);
+ }
+ function dispatchScroll(deltaLines,clientX,clientY){
+  if(!active || active.replaying || !deltaLines)return;
+  const slot=active, term=slot.term;
+  const mouseMode=term.modes?.mouseTrackingMode||'none';
+  if(mouseMode!=='none'){
+   const {col,row}=terminalCellAt(clientX,clientY);
+   const btn=deltaLines<0?64:65;
+   const steps=Math.min(Math.abs(deltaLines),8);
+   const seq=slot.sgrMouse
+    ?`\x1b[<${btn};${col};${row}M`
+    :`\x1b[M${String.fromCharCode(32+btn,32+Math.min(col,223),32+Math.min(row,223))}`;
+   sendRawInput(seq.repeat(steps));
+   return;
+  }
+  if(term.buffer?.active?.type==='alternate'){
+   const appCursor=Boolean(term.modes?.applicationCursorKeysMode);
+   const key=deltaLines<0?(appCursor?'\x1bOA':'\x1b[A'):(appCursor?'\x1bOB':'\x1b[B');
+   const steps=Math.min(Math.abs(deltaLines),6);
+   sendRawInput(key.repeat(steps));
+   return;
+  }
+  term.scrollLines(deltaLines);
+ }
+ function initTerminalScroll(){
+  const host=$('terminal');
+  let tracking=false, dragging=false, touchId=null, startX=0, startY=0, prevY=0, lastX=0, lastY=0, lastTime=0;
+  let pixelCarry=0, velocity=0, momentumFrame=0, wheelCarry=0;
+  let tuiPending=0, tuiFrame=0, tuiX=0, tuiY=0;
+  function lineHeight(){
+   if(!active)return 20;
+   const screen=active.term.element?.querySelector('.xterm-screen') || host;
+   const rect=screen.getBoundingClientRect();
+   return Math.max(12,rect.height/Math.max(1,active.term.rows||24));
+  }
+  function stopMomentum(){
+   if(momentumFrame){cancelAnimationFrame(momentumFrame);momentumFrame=0;}
+  }
+  function flushTuiScroll(){
+   tuiFrame=0;
+   const lines=tuiPending;tuiPending=0;
+   if(lines)dispatchScroll(lines,tuiX,tuiY);
+  }
+  function emitLines(lines,clientX,clientY){
+   if(!active || active.replaying || !lines)return;
+   const term=active.term;
+   const isTui=(term.modes?.mouseTrackingMode||'none')!=='none' || term.buffer?.active?.type==='alternate';
+   if(!isTui){
+    term.scrollLines(lines);
+    return;
+   }
+   tuiPending+=lines;tuiX=clientX;tuiY=clientY;
+   if(!tuiFrame)tuiFrame=requestAnimationFrame(flushTuiScroll);
+  }
+  function stepPixels(dy,clientX,clientY){
+   pixelCarry+=dy;
+   const lh=lineHeight();
+   const lines=Math.trunc(pixelCarry/lh);
+   if(lines!==0){
+    pixelCarry-=lines*lh;
+    emitLines(lines,clientX,clientY);
+   }
+  }
+  function findTouch(list){
+   if(touchId===null)return list[0]||null;
+   for(let i=0;i<list.length;i++)if(list[i].identifier===touchId)return list[i];
+   return null;
+  }
+  // Use capture phase so xterm.js's bubble-phase touchstart/touchmove listeners
+  // (which call stopPropagation) never swallow or fight continuous mobile drags.
+  host.addEventListener('touchstart',e=>{
+   stopMomentum();
+   if(e.touches.length!==1){tracking=false;dragging=false;touchId=null;return;}
+   const t=e.touches[0];
+   tracking=true;dragging=false;touchId=t.identifier;
+   startX=t.clientX;startY=t.clientY;
+   prevY=t.clientY;lastX=t.clientX;lastY=t.clientY;
+   lastTime=performance.now();pixelCarry=0;velocity=0;
+  },{capture:true,passive:true});
+  host.addEventListener('touchmove',e=>{
+   if(!tracking || e.touches.length!==1){tracking=false;dragging=false;touchId=null;return;}
+   const t=findTouch(e.touches);
+   if(!t){tracking=false;dragging=false;touchId=null;return;}
+   if(!dragging){
+    const totalX=t.clientX-startX, totalY=t.clientY-startY;
+    if(Math.abs(totalY)<4 && Math.abs(totalX)<4)return;
+    if(Math.abs(totalX)>20 && Math.abs(totalY)<6)return;
+    dragging=true;
+   }
+   e.preventDefault();
+   e.stopPropagation();
+   const now=performance.now();
+   const dt=Math.max(1,now-lastTime);
+   // Natural mobile scroll: dragging finger up (curY < prevY) scrolls down (newer).
+   const dy=prevY-t.clientY;
+   prevY=t.clientY;lastX=t.clientX;lastY=t.clientY;lastTime=now;
+   if(dy!==0){
+    velocity=velocity*0.55+(dy/dt)*0.45;
+    stepPixels(dy,lastX,lastY);
+   }
+  },{capture:true,passive:false});
+  function finishTouch(e){
+   if(!tracking)return;
+   const wasDragging=dragging;
+   const shouldCoast=dragging && Math.abs(velocity)>0.12 && active;
+   const slot=active;
+   tracking=false;dragging=false;touchId=null;
+   if(wasDragging)e.stopPropagation();
+   if(!shouldCoast)return;
+   let prevFrameTime=performance.now();
+   function coast(now){
+    momentumFrame=0;
+    if(active!==slot || !active || active.replaying){velocity=0;return;}
+    const dt=Math.min(48,Math.max(1,now-prevFrameTime));
+    prevFrameTime=now;
+    stepPixels(velocity*dt,lastX,lastY);
+    velocity*=Math.pow(0.92,dt/16);
+    if(Math.abs(velocity)>=0.08)momentumFrame=requestAnimationFrame(coast);
+    else velocity=0;
+   }
+   momentumFrame=requestAnimationFrame(coast);
+  }
+  host.addEventListener('touchend',finishTouch,{capture:true,passive:true});
+  host.addEventListener('touchcancel',()=>{tracking=false;dragging=false;touchId=null;velocity=0;stopMomentum();},{capture:true,passive:true});
+  // Desktop wheel/trackpad forwarding for alternate-screen TUIs that do not enable mouse tracking.
+  host.addEventListener('wheel',e=>{
+   if(!active || active.replaying)return;
+   const term=active.term;
+   const mouseMode=term.modes?.mouseTrackingMode||'none';
+   if(mouseMode!=='none' || term.buffer?.active?.type!=='alternate')return;
+   e.preventDefault();
+   const lh=lineHeight();
+   const dy=e.deltaMode===1?e.deltaY*lh:e.deltaMode===2?e.deltaY*lh*(term.rows||24):e.deltaY;
+   wheelCarry+=dy;
+   const lines=Math.trunc(wheelCarry/lh);
+   if(lines!==0){
+    wheelCarry-=lines*lh;
+    dispatchScroll(lines,e.clientX,e.clientY);
+   }
+  },{passive:false});
+ }
+ function initZoomGuard(){
+  const block=e=>e.preventDefault();
+  document.addEventListener('gesturestart',block,{passive:false});
+  document.addEventListener('gesturechange',block,{passive:false});
+  document.addEventListener('gestureend',block,{passive:false});
+  document.addEventListener('touchstart',e=>{if(e.touches.length>1)e.preventDefault();},{passive:false});
+  document.addEventListener('touchmove',e=>{if(e.touches.length>1)e.preventDefault();},{passive:false});
+ }
  initSettings();
  initServers();
  initControls();
+ initZoomGuard();
+ initTerminalScroll();
  updateKeyboardButton();
  syncViewport();
  boot().catch(fail);

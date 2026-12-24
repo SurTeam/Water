@@ -26,6 +26,76 @@ type RecoveryPrepared struct {
 	Layout gomodel.RecoveryLayout `json:"layout"`
 }
 
+type WindowStateArtifact struct {
+	Variant string                 `json:"variant"`
+	Pending bool                   `json:"pending"`
+	Window  gomodel.RecoveryWindow `json:"window"`
+}
+
+func WindowStatePath(configPath, variant string) string {
+	return filepath.Join(filepath.Dir(configPath), "recovery", variant+"-window.json")
+}
+
+func SaveWindowState(path, variant string, frame gomodel.RecoveryWindow, pending bool) error {
+	if err := frame.Validate(); err != nil {
+		return err
+	}
+	if err := goplatform.MkdirPrivate(filepath.Dir(path)); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".window-state-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	a := WindowStateArtifact{Variant: variant, Pending: pending, Window: frame}
+	if err = json.NewEncoder(f).Encode(a); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return goplatform.PublishFile(tmp, path)
+}
+
+func ConsumePendingWindowState(path, variant string) (*gomodel.RecoveryWindow, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	var a WindowStateArtifact
+	if err := json.NewDecoder(f).Decode(&a); err != nil {
+		return nil, err
+	}
+	if a.Variant != variant || !a.Pending {
+		return nil, nil
+	}
+	if err := a.Window.Validate(); err != nil {
+		return nil, err
+	}
+	_ = SaveWindowState(path, variant, a.Window, false)
+	frame := a.Window
+	return &frame, nil
+}
+
+func LoadSavedWindowFromRecovery(path, variant, endpoint string) *gomodel.RecoveryWindow {
+	a, err := LoadRecovery(path, variant, endpoint)
+	if err != nil || !a.Pending || a.Layout.Window == nil {
+		return nil
+	}
+	frame := *a.Layout.Window
+	return &frame
+}
+
 func RecoveryPath(configPath, variant, endpoint string) string {
 	sum := sha256.Sum256([]byte(endpoint))
 	return filepath.Join(filepath.Dir(configPath), "recovery", variant+"-"+hex.EncodeToString(sum[:16])+".json")

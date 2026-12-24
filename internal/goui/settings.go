@@ -78,7 +78,7 @@ type settingsPanel struct {
 	draft                         goconfig.AppConfig
 	base                          *goconfig.AppConfig
 	fields                        []settingsField
-	tabs                          [7]widget.Clickable
+	tabs                          [8]widget.Clickable
 	save, cancel, defaults, scrim widget.Clickable
 	list                          widget.List
 	result                        chan settingsSave
@@ -121,6 +121,7 @@ func (c *WorkspaceClient) openSettings() {
 		return
 	}
 	c.openSettingsConfig(c.currentConfig())
+	c.refreshServerInfoAsync()
 }
 func (c *WorkspaceClient) openSettingsConfig(cfg goconfig.AppConfig) {
 	if c.settings.saving {

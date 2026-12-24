@@ -13,7 +13,7 @@ func TestWebModalIsolatesSettingsAndEscapeReturns(t *testing.T) {
 	cfg := goconfig.Default()
 	c := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
 	c.openSettings()
-	c.settings.group = 5
+	c.settings.group = settingsGroupServer
 	c.server.info.Capabilities = []string{goprotocol.WebCapability, "recovery/v1"}
 	w := &EbitengineWindow{scale: 2, views: map[*WorkspaceClient]*nativeView{}, size: image.Pt(1700, 1176), fonts: &nativeFonts{ui: fontSource(goregular.TTF)}}
 	r := image.Rect(0, 0, w.dp(680), w.dp(492))
@@ -21,25 +21,16 @@ func TestWebModalIsolatesSettingsAndEscapeReturns(t *testing.T) {
 	check := func() {
 		c.hitRegions = c.hitRegions[:0]
 		w.drawServerSettings(c, nil, r, w.dp(112), r.Max.Y-w.dp(72))
-		found := false
 		var labels []string
 		for _, h := range c.hitRegions {
 			labels = append(labels, h.Label)
-			if h.Label == "server:web-open" {
-				found = true
+			if h.Label == "server:web-open" || h.Label == "server:web-start" || h.Label == "server:web-settings" {
+				t.Fatalf("Web control %q should not remain on Server page; all: %v", h.Label, labels)
 			}
-			if h.Label == "server:web-start" || h.Label == "server:web-settings" {
-				t.Fatalf("inline Web control %q remains on Server page; all: %v", h.Label, labels)
-			}
-		}
-		if !found {
-			t.Fatalf("Web service entry missing; all: %v", labels)
 		}
 	}
 	check()
 
-	// The entry also sits under the capability list so related content stays
-	// together and the page below is free for content output.
 	c.server.mu.Lock()
 	c.server.capabilitiesVisible = true
 	c.server.mu.Unlock()
@@ -64,46 +55,28 @@ func TestWebModalIsolatesSettingsAndEscapeReturns(t *testing.T) {
 	}
 }
 
-// TestWebServiceEntrySitsUnderCapabilityList verifies the Web service button
-// renders directly under the capability list (no inline Web status controls
-// between them) so related content stays together and the page below is free
-// for content output.
-func TestWebServiceEntrySitsUnderCapabilityList(t *testing.T) {
+// TestServerTabOmitsWebServiceEntry verifies Web controls live exclusively in
+// the top-level Web tab and no longer clutter the Server tab.
+func TestServerTabOmitsWebServiceEntry(t *testing.T) {
 	cfg := goconfig.Default()
 	c := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
 	c.openSettings()
-	c.settings.group = 5
+	c.settings.group = settingsGroupServer
 	c.server.info.Capabilities = []string{goprotocol.WebCapability, "recovery/v1"}
 	w := &EbitengineWindow{scale: 2, views: map[*WorkspaceClient]*nativeView{}, size: image.Pt(1700, 1176), fonts: &nativeFonts{ui: fontSource(goregular.TTF)}}
 	r := image.Rect(0, 0, w.dp(680), w.dp(492))
 	c.hitRegions = c.hitRegions[:0]
 	w.drawServerSettings(c, nil, r, w.dp(112), r.Max.Y-w.dp(72))
 	var labels []string
-	openIdx := -1
-	for i, h := range c.hitRegions {
+	for _, h := range c.hitRegions {
 		labels = append(labels, h.Label)
 		switch h.Label {
-		case "server:web-open":
-			openIdx = i
-		case "server:web-start", "server:web-settings", "server:web-devices", "server:web-autostart":
-			t.Fatalf("inline Web control %q remains on the Server page; all: %v", h.Label, labels)
+		case "server:web-open", "server:web-start", "server:web-settings", "server:web-devices", "server:web-autostart":
+			t.Fatalf("Web control %q should not appear on the Server page; all: %v", h.Label, labels)
 		}
 	}
-	if openIdx == -1 {
-		t.Fatalf("Web service entry missing; all: %v", labels)
-	}
-	// The entry must directly follow the Capabilities header button.
-	if openIdx != 1 || c.hitRegions[0].Label != "server:web-capabilities" {
-		t.Fatalf("Web service entry not directly under the capability list: got index %d after %q", openIdx, c.hitRegions[0].Label)
-	}
-	// Below the entry, the page must be free of content other than the
-	// footer actions, leaving the space for content output.
-	for _, h := range c.hitRegions[openIdx+1:] {
-		switch h.Label {
-		case "server:web-close", "server:inspect", "server:backup", "server:restart", "server:restore", "cancel":
-		default:
-			t.Fatalf("unexpected content below the Web service entry: %q", h.Label)
-		}
+	if len(c.hitRegions) == 0 || c.hitRegions[0].Label != "server:web-capabilities" {
+		t.Fatalf("Capabilities button missing from Server page: %v", labels)
 	}
 }
 
@@ -144,5 +117,49 @@ func TestWebAutostartPanelPersistsPreference(t *testing.T) {
 	c.layoutMu.Unlock()
 	if c.ServerPanelState().WebVisible || !c.settings.visible {
 		t.Fatal("close did not return to Settings")
+	}
+}
+
+func TestWebSettingsPromotedTabAndStatusDot(t *testing.T) {
+	cfg := goconfig.Default()
+	c := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
+	c.openSettings()
+	c.server.info.Capabilities = []string{goprotocol.WebCapability, "recovery/v1"}
+	w := &EbitengineWindow{scale: 2, views: map[*WorkspaceClient]*nativeView{}, size: image.Pt(1700, 1176), fonts: &nativeFonts{ui: fontSource(goregular.TTF)}}
+
+	// Startup tab must no longer include Web config fields.
+	c.settings.group = settingsGroupStartup
+	for _, row := range settingsRows(&c.settings) {
+		if row.field >= 0 && c.settings.fields[row.field].group == "Web" {
+			t.Fatalf("Web field %s should not remain under Startup tab", c.settings.fields[row.field].name)
+		}
+	}
+
+	// Switch to top-level Web tab and verify inline controls + running status.
+	w.settingsAction(c, "category:Web")
+	if c.settings.group != settingsGroupWeb {
+		t.Fatalf("expected settingsGroupWeb (%d), got %d", settingsGroupWeb, c.settings.group)
+	}
+	if c.ServerPanelState().WebVisible {
+		t.Fatal("inline Web tab should not open floating modal")
+	}
+
+	c.server.mu.Lock()
+	c.server.info.Web = &goprotocol.WebStatus{State: "running", PublicURL: "http://127.0.0.1:8080"}
+	c.server.mu.Unlock()
+	c.hitRegions = c.hitRegions[:0]
+	w.drawSettings(c, nil)
+
+	seen := map[string]bool{}
+	for _, h := range c.hitRegions {
+		seen[h.Label] = true
+	}
+	for _, want := range []string{"category:Startup", "category:Web", "category:Server", "server:web-stop", "server:web-settings", "server:web-devices", "server:web-pair", "server:web-autostart", "cancel"} {
+		if !seen[want] {
+			t.Fatalf("missing expected control %q in Web tab", want)
+		}
+	}
+	if seen["server:web-dismiss"] {
+		t.Fatal("inline Web tab Close button should close Settings (cancel), not modal dismiss")
 	}
 }

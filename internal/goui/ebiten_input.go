@@ -185,7 +185,7 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 				return true
 			}
 			if strings.HasPrefix(h.Label, "field:") {
-				if c.ServerPanelState().WebVisible && (h.Label == "field:Web.TLSCertFile" || h.Label == "field:Web.TLSKeyFile") {
+				if (c.ServerPanelState().WebVisible || c.settings.group == settingsGroupWeb) && (h.Label == "field:Web.TLSCertFile" || h.Label == "field:Web.TLSKeyFile") {
 					c.settings.focus = -1
 					return true
 				}
@@ -921,7 +921,7 @@ func (w *EbitengineWindow) settingsAction(c *WorkspaceClient, label string) {
 		}
 		return
 	}
-	if s.saving || s.group == 6 && s.agents.busy {
+	if s.saving || s.group == settingsGroupAgents && s.agents.busy {
 		return
 	}
 	if label == "agent:edit-rules" {
@@ -955,7 +955,7 @@ func (w *EbitengineWindow) settingsAction(c *WorkspaceClient, label string) {
 		c.agentSettingsAction(action)
 		return
 	}
-	if c.ServerPanelState().WebVisible && (label == "field:Web.TLSCertFile" || label == "field:Web.TLSKeyFile") {
+	if (c.ServerPanelState().WebVisible || s.group == settingsGroupWeb) && (label == "field:Web.TLSCertFile" || label == "field:Web.TLSKeyFile") {
 		action := "web-select-cert"
 		if label == "field:Web.TLSKeyFile" {
 			action = "web-select-key"
@@ -1023,16 +1023,24 @@ func (w *EbitengineWindow) settingsAction(c *WorkspaceClient, label string) {
 			return
 		}
 		if strings.HasPrefix(label, "category:") {
-			if label != "category:Server" {
+			if label != "category:Server" && label != "category:Web" {
 				c.cancelWebPairing()
-				if s.group == 5 {
+				if s.group == settingsGroupServer || s.group == settingsGroupWeb {
+					c.server.mu.Lock()
+					c.server.webConfigVisible = false
+					c.server.devicesVisible = false
+					c.server.capabilitiesVisible = false
+					c.server.mu.Unlock()
 					c.setWebConfigFields(c.currentConfig().Web)
 				}
 			}
 			for i, name := range settingsGroups {
 				if label == "category:"+name {
 					s.group = i
-					if i == 6 {
+					if i == settingsGroupWeb {
+						c.refreshWebTab()
+					}
+					if i == settingsGroupAgents {
 						c.loadAgentSettings()
 					}
 					s.focus = -1
@@ -1344,16 +1352,17 @@ func (w *EbitengineWindow) key(c *WorkspaceClient, spec string) bool {
 			}
 			return true
 		}
-		if c.settings.saving || c.settings.group == 6 && c.settings.agents.busy {
+		if c.settings.saving || c.settings.group == settingsGroupAgents && c.settings.agents.busy {
 			return true
 		}
 		webState := c.ServerPanelState()
-		if webState.WebVisible && !webState.WebConfigVisible {
+		inWebPanel := webState.WebVisible || c.settings.group == settingsGroupWeb
+		if inWebPanel && !webState.WebConfigVisible {
 			return true
 		}
 		if strings.EqualFold(spec, "Tab") || strings.EqualFold(spec, "shift-Tab") {
 			indices := []int{}
-			if webState.WebVisible && webState.WebConfigVisible {
+			if inWebPanel && webState.WebConfigVisible {
 				for i := range c.settings.fields {
 					if webSettingsFieldVisible(c.settings.fields, i) {
 						indices = append(indices, i)

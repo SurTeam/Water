@@ -64,7 +64,7 @@ func (c *WorkspaceClient) SetServerRecoveryError(path string, err error) {
 	c.server.mu.Unlock()
 	c.layoutMu.Lock()
 	c.openSettings()
-	c.settings.group = 5
+	c.settings.group = settingsGroupServer
 	c.settings.focus = -1
 	c.layoutMu.Unlock()
 }

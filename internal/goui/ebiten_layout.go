@@ -969,19 +969,29 @@ func (w *EbitengineWindow) drawSettings(c *WorkspaceClient, dst *ebiten.Image) {
 	top := r.Min.Y + w.dp(90)
 	tabWidth := (r.Dx() - w.dp(48)) / len(groups)
 	w.round(dst, image.Rect(r.Min.X+w.dp(24), top-w.dp(3), r.Max.X-w.dp(24), top+w.dp(33)), w.dp(8), mixColor(configColor(cfg.Theme.ChromeBackground, 0), fg, .045))
+	webState := c.ServerPanelState()
+	webRunning := webState.Server.Web != nil && webState.Server.Web.State == "running"
 	for i, name := range groups {
 		tr := image.Rect(r.Min.X+w.dp(24)+i*tabWidth, top, r.Min.X+w.dp(24)+(i+1)*tabWidth-w.dp(8), top+w.dp(32))
-		w.button(dst, c, tr, name, hitSettingsControl, uuid.Nil, s.group == i)
+		if i == settingsGroupWeb {
+			w.settingsWebTabButton(dst, c, tr, name, s.group == i, webRunning)
+		} else {
+			w.button(dst, c, tr, name, hitSettingsControl, uuid.Nil, s.group == i)
+		}
 		c.hitRegions[len(c.hitRegions)-1].Label = "category:" + name
 	}
 	listTop := top + w.dp(52)
 	footer := r.Max.Y - w.dp(72)
-	if s.group == 6 {
+	if s.group == settingsGroupAgents {
 		w.drawAgentSettings(c, dst, r, listTop, footer)
 		return
 	}
-	if s.group == 5 {
+	if s.group == settingsGroupServer {
 		w.drawServerSettings(c, dst, r, listTop, footer)
+		return
+	}
+	if s.group == settingsGroupWeb {
+		w.drawWebSettingsTab(c, dst, r, listTop, footer)
 		return
 	}
 	rowHeight := w.dp(44)

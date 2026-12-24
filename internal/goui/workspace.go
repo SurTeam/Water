@@ -407,7 +407,7 @@ func NewWorkspaceClientWithConnection(session *goclient.Session, invalidate func
 		// local servers open the Server panel for the same recommendation.
 		if session.Server.ProtocolVersion != 0 && (session.Diagnostic || session.Compatibility.RestartRecommended) && c.remoteDestination == "" {
 			c.openSettingsConfig(c.config)
-			c.settings.group = 5
+			c.settings.group = settingsGroupServer
 			c.settings.focus = -1
 		}
 	}

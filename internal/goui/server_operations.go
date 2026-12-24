@@ -77,6 +77,11 @@ func (m *MultiWorkspaceClient) ProjectRecoveryLayout(id uuid.UUID, d *gomodel.Re
 		return
 	}
 	c := connection.view
+	if w := c.native.Load(); w != nil {
+		if frame := w.CaptureWindowFrame(); frame != nil {
+			d.Window = frame
+		}
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var contains func(*gomodel.RecoveryNode, uuid.UUID) bool

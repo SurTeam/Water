@@ -55,7 +55,7 @@ func webPanelFixture(t *testing.T, remote string) (*WorkspaceClient, *goserver.S
 	t.Cleanup(func() { _ = session.Close() })
 	c := NewWorkspaceClientWithConnection(session, nil, cfg, remote)
 	c.openSettings()
-	c.settings.group = 5
+	c.settings.group = settingsGroupServer
 	return c, s, configPath
 }
 func panelAction(t *testing.T, c *WorkspaceClient, action string) {

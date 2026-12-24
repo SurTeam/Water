@@ -12,12 +12,31 @@ import (
 
 const RecoverySchema = 1
 
+type RecoveryWindow struct {
+	X         int  `json:"x"`
+	Y         int  `json:"y"`
+	Width     int  `json:"width"`
+	Height    int  `json:"height"`
+	Maximized bool `json:"maximized,omitempty"`
+}
+
+func (w *RecoveryWindow) Validate() error {
+	if w == nil {
+		return nil
+	}
+	if w.Width <= 0 || w.Height <= 0 || w.Width > 32768 || w.Height > 32768 {
+		return errors.New("invalid recovery window dimensions")
+	}
+	return nil
+}
+
 type RecoveryLayout struct {
 	Schema          int                 `json:"schema"`
 	ID              uuid.UUID           `json:"id"`
 	SourceInstance  string              `json:"source_instance"`
 	Revision        uint64              `json:"revision"`
 	ActiveWorkspace *uuid.UUID          `json:"active_workspace"`
+	Window          *RecoveryWindow     `json:"window,omitempty"`
 	Workspaces      []RecoveryWorkspace `json:"workspaces"`
 }
 type RecoveryWorkspace struct {
@@ -155,6 +174,9 @@ func (d RecoveryLayout) Validate() error {
 	}
 	if d.ID == uuid.Nil || len(d.Workspaces) > 128 {
 		return errors.New("invalid recovery identity or workspace count")
+	}
+	if err := d.Window.Validate(); err != nil {
+		return err
 	}
 	seen := map[uuid.UUID]bool{}
 	claim := func(id uuid.UUID) error {

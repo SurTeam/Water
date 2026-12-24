@@ -38,6 +38,62 @@ func (c *WorkspaceClient) closeWebService() {
 	c.server.mu.Unlock()
 }
 
+func (c *WorkspaceClient) refreshServerInfoAsync() {
+	if c.session == nil {
+		return
+	}
+	go func() {
+		var info goprotocol.ServerInfo
+		if err := c.session.CallTimeout("server.inspect", nil, &info, time.Second); err != nil || info.ProtocolVersion == 0 {
+			return
+		}
+		c.server.mu.Lock()
+		c.server.info = info
+		c.server.mu.Unlock()
+		if c.invalidate != nil {
+			c.invalidate()
+		}
+	}()
+}
+
+func (c *WorkspaceClient) refreshWebTab() {
+	c.server.mu.Lock()
+	c.server.webConfigVisible = false
+	c.server.devicesVisible = false
+	c.server.capabilitiesVisible = false
+	if c.server.busy || c.session == nil {
+		c.server.mu.Unlock()
+		return
+	}
+	pairGeneration := c.server.pairGeneration
+	c.server.mu.Unlock()
+	go func() {
+		var info goprotocol.ServerInfo
+		_ = c.session.CallTimeout("server.inspect", nil, &info, time.Second)
+		var response struct {
+			Config goconfig.WebConfig `json:"config"`
+		}
+		err := c.session.CallTimeout("server.web.inspect", nil, &response, 3*time.Second)
+		c.layoutMu.Lock()
+		c.server.mu.Lock()
+		if info.ProtocolVersion != 0 {
+			c.server.info = info
+		}
+		if err == nil {
+			c.server.webEnabled = response.Config.Enabled
+		}
+		inWeb := (c.server.webVisible || c.settings.group == settingsGroupWeb) && c.server.pairGeneration == pairGeneration
+		c.server.mu.Unlock()
+		if err == nil && inWeb {
+			c.setWebConfigFields(response.Config)
+		}
+		c.layoutMu.Unlock()
+		if c.invalidate != nil {
+			c.invalidate()
+		}
+	}()
+}
+
 func (c *WorkspaceClient) webServerAction(action string) {
 	if action == "web-copy-pair" || action == "web-copy-code" {
 		c.server.mu.Lock()
@@ -177,7 +233,7 @@ func (c *WorkspaceClient) webServerAction(action string) {
 					cfg = response.Config
 					c.layoutMu.Lock()
 					c.server.mu.Lock()
-					visible := c.server.webVisible && c.server.pairGeneration == pairGeneration
+					visible := (c.server.webVisible || c.settings.group == settingsGroupWeb) && c.server.pairGeneration == pairGeneration
 					c.server.webEnabled = cfg.Enabled
 					if visible {
 						c.server.webConfigVisible = action == "web-settings"
@@ -213,7 +269,7 @@ func (c *WorkspaceClient) webServerAction(action string) {
 						// invitation instead of leaving an invisible authorization token alive.
 						c.layoutMu.Lock()
 						c.server.mu.Lock()
-						visible := c.settings.visible && c.server.webVisible
+						visible := c.settings.visible && (c.server.webVisible || c.settings.group == settingsGroupWeb)
 						c.server.mu.Unlock()
 						c.layoutMu.Unlock()
 						if !visible {
@@ -277,7 +333,7 @@ func (c *WorkspaceClient) webServerAction(action string) {
 				}
 			}
 			c.server.mu.Lock()
-			visible := c.server.webVisible
+			visible := c.server.webVisible || c.settings.group == settingsGroupWeb
 			c.server.webEnabled = cfg.Enabled
 			c.server.mu.Unlock()
 			if visible {

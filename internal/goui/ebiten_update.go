@@ -41,6 +41,9 @@ func (w *EbitengineWindow) updateAction(action string) {
 		if !w.updateRestartAllowed.Load() || w.updateResult != nil || w.quitResult != nil || goupdate.PreserveServer() || w.multi != nil && w.multi.serverOperationBusy() {
 			return
 		}
+		if w.beforeUpdateInstall != nil {
+			w.beforeUpdateInstall()
+		}
 		result := make(chan error, 1)
 		w.updateResult = result
 		w.updating.Store(true)

@@ -18,7 +18,7 @@ func TestWebSettingsActionsDoNotOverlapStatus(t *testing.T) {
 					cfg.UI.Language = language
 					c := NewWorkspaceClientWithConnection(nil, nil, cfg, "")
 					c.openSettings()
-					c.settings.group = 5
+					c.settings.group = settingsGroupServer
 					c.server.webVisible = true
 					c.server.webConfigVisible = true
 					c.server.message = "Server operation completed"

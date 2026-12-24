@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SurTeam/Water/internal/goconfig"
+	"github.com/SurTeam/Water/internal/gomodel"
 	"github.com/SurTeam/Water/internal/goupdate"
 	"github.com/SurTeam/Water/internal/govt"
 	"github.com/google/uuid"
@@ -216,6 +217,9 @@ type EbitengineWindow struct {
 	updateRestartAllowed    atomic.Bool
 	updateResult            chan error
 	updating                atomic.Bool
+	beforeUpdateInstall     func()
+	lastWindowFrame         atomic.Pointer[gomodel.RecoveryWindow]
+	pendingWindowFrame      atomic.Pointer[gomodel.RecoveryWindow]
 	startupAcknowledged     bool
 	startupFrameDrawn       bool
 	frameRevision           atomic.Uint64
@@ -530,6 +534,46 @@ func (w *EbitengineWindow) scheduleFrames() {
 
 // SetTestInstance names the owned test fixture that launched this window.
 func (w *EbitengineWindow) SetTestInstance(instance string) { w.testInstance = instance }
+func (w *EbitengineWindow) SetBeforeUpdateInstall(fn func()) { w.beforeUpdateInstall = fn }
+func (w *EbitengineWindow) CaptureWindowFrame() *gomodel.RecoveryWindow {
+	frame := w.lastWindowFrame.Load()
+	if frame == nil {
+		return nil
+	}
+	copy := *frame
+	return &copy
+}
+func (w *EbitengineWindow) QueueRestoreWindowFrame(frame *gomodel.RecoveryWindow) {
+	if frame == nil || frame.Validate() != nil {
+		return
+	}
+	copy := *frame
+	w.pendingWindowFrame.Store(&copy)
+	w.Invalidate()
+}
+func (w *EbitengineWindow) applyPendingWindowFrame() {
+	frame := w.pendingWindowFrame.Swap(nil)
+	if frame == nil || frame.Validate() != nil {
+		return
+	}
+	minimum := w.MinimumWindowSize()
+	width := max(minimum.X, frame.Width)
+	height := max(minimum.Y, frame.Height)
+	if frame.Maximized {
+		ebiten.SetWindowSize(width, height)
+		ebiten.SetWindowPosition(frame.X, frame.Y)
+		ebiten.MaximizeWindow()
+	} else {
+		if ebiten.IsWindowMaximized() {
+			ebiten.RestoreWindow()
+		}
+		ebiten.SetWindowSize(width, height)
+		ebiten.SetWindowPosition(frame.X, frame.Y)
+	}
+	copy := *frame
+	copy.Width, copy.Height = width, height
+	w.lastWindowFrame.Store(&copy)
+}
 
 // testUnfocused is true when WATER_TEST_UNFOCUSED=1: the window started
 // InitUnfocused and the regression runner drives all input via the control
@@ -648,10 +692,17 @@ func (w *EbitengineWindow) Update() error {
 	now := time.Now()
 	w.frameStartedAt = now
 	w.frameFocused = ebiten.IsFocused()
+	w.applyPendingWindowFrame()
 	if !w.frameStateValid || w.size != w.lastFrameSize || w.frameFocused != w.lastFocus || now.Sub(w.lastWindowStateCheck) >= 250*time.Millisecond {
 		w.frameMinimized = ebiten.IsWindowMinimized()
 		w.frameFullscreen = ebiten.IsFullscreen()
 		w.lastWindowStateCheck = now
+		wx, wy := ebiten.WindowPosition()
+		if ww, wh := ebiten.WindowSize(); ww > 0 && wh > 0 {
+			w.lastWindowFrame.Store(&gomodel.RecoveryWindow{
+				X: wx, Y: wy, Width: ww, Height: wh, Maximized: ebiten.IsWindowMaximized(),
+			})
+		}
 	}
 	w.frameStateValid = true
 	w.pressedKeys = inpututil.AppendPressedKeys(w.pressedKeys[:0])
