@@ -21,7 +21,8 @@ const webDeviceLifetime = 30 * 24 * time.Hour
 
 type webStoredDevice struct {
 	goprotocol.WebDevice
-	Digest string `json:"digest"`
+	Digest  string `json:"digest"`
+	E2EEKey string `json:"e2ee_key,omitempty"`
 }
 type webAuthStore struct {
 	ID      uuid.UUID         `json:"id"`
@@ -31,6 +32,7 @@ type webAuthStore struct {
 type webInvite struct {
 	id      uuid.UUID
 	digest  string
+	e2eeKey string
 	expires time.Time
 }
 
@@ -158,14 +160,28 @@ func (w *webService) createInvite() (goprotocol.WebPairing, error) {
 	if err != nil {
 		return goprotocol.WebPairing{}, err
 	}
-	inv := webInvite{id: uuid.New(), digest: webDigest(token), expires: now.Add(5 * time.Minute)}
+	e2eeKey, err := webSecret()
+	if err != nil {
+		return goprotocol.WebPairing{}, err
+	}
+	inv := webInvite{id: uuid.New(), digest: webDigest(token), e2eeKey: e2eeKey, expires: now.Add(5 * time.Minute)}
 	w.invites[inv.id] = inv
-	return goprotocol.WebPairing{ID: inv.id.String(), URL: w.originLocked() + "/#pair=" + token, ExpiresAt: inv.expires}, nil
+	return goprotocol.WebPairing{
+		ID:        inv.id.String(),
+		URL:       w.originLocked() + "/#pair=" + token + "&k=" + e2eeKey,
+		Code:      token + "." + e2eeKey,
+		ExpiresAt: inv.expires,
+	}, nil
 }
 
 func (w *webService) exchangeInvite(token, name string) (string, error) {
+	secret, _, err := w.exchangeInviteWithE2EE(token, name, false)
+	return secret, err
+}
+
+func (w *webService) exchangeInviteWithE2EE(token, name string, enableE2EE bool) (string, bool, error) {
 	if len(token) != 43 {
-		return "", errors.New("invalid or expired pairing invitation")
+		return "", false, errors.New("invalid or expired pairing invitation")
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -183,7 +199,7 @@ func (w *webService) exchangeInvite(token, name string) (string, error) {
 		}
 	}
 	if found == nil {
-		return "", errors.New("invalid or expired pairing invitation")
+		return "", false, errors.New("invalid or expired pairing invitation")
 	}
 	// Prune expired authorizations before enforcing the persistent device limit.
 	kept := make([]webStoredDevice, 0, len(w.auth.Devices))
@@ -193,11 +209,11 @@ func (w *webService) exchangeInvite(token, name string) (string, error) {
 		}
 	}
 	if len(kept) >= 64 {
-		return "", errors.New("device limit reached; revoke an existing device")
+		return "", false, errors.New("device limit reached; revoke an existing device")
 	}
 	secret, err := webSecret()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(name) > 80 {
 		name = name[:80]
@@ -205,15 +221,31 @@ func (w *webService) exchangeInvite(token, name string) (string, error) {
 	if name == "" {
 		name = "Browser"
 	}
-	device := webStoredDevice{WebDevice: goprotocol.WebDevice{ID: uuid.NewString(), Name: name, CreatedAt: now, ExpiresAt: now.Add(webDeviceLifetime)}, Digest: webDigest(secret)}
+	e2eeKey := ""
+	e2eeActive := false
+	if enableE2EE && found.e2eeKey != "" {
+		e2eeKey = found.e2eeKey
+		e2eeActive = true
+	}
+	device := webStoredDevice{
+		WebDevice: goprotocol.WebDevice{
+			ID:        uuid.NewString(),
+			Name:      name,
+			E2EE:      e2eeActive,
+			CreatedAt: now,
+			ExpiresAt: now.Add(webDeviceLifetime),
+		},
+		Digest:  webDigest(secret),
+		E2EEKey: e2eeKey,
+	}
 	previous := w.auth.Devices
 	w.auth.Devices = append(kept, device)
 	if err := w.saveAuthLocked(); err != nil {
 		w.auth.Devices = previous
-		return "", err
+		return "", false, err
 	}
 	delete(w.invites, found.id)
-	return secret, nil
+	return secret, e2eeActive, nil
 }
 func (w *webService) deviceLocked(token string) (webStoredDevice, bool) {
 	if len(token) != 43 {

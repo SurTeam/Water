@@ -39,6 +39,33 @@ func (c *WorkspaceClient) closeWebService() {
 }
 
 func (c *WorkspaceClient) webServerAction(action string) {
+	if action == "web-copy-pair" || action == "web-copy-code" {
+		c.server.mu.Lock()
+		pair := c.server.pairing
+		var text, msg string
+		if pair != nil && time.Now().Before(pair.ExpiresAt) {
+			if action == "web-copy-code" && pair.Code != "" {
+				text = pair.Code
+				msg = "Pairing code copied to clipboard"
+			} else {
+				text = pair.URL
+				msg = "Pairing link copied to clipboard"
+			}
+		} else {
+			msg = "Pairing invitation is no longer active"
+		}
+		c.server.message = msg
+		c.server.mu.Unlock()
+		if text != "" {
+			c.oscClipboardMu.Lock()
+			c.oscClipboardWrite = []byte(text)
+			c.oscClipboardMu.Unlock()
+		}
+		if c.invalidate != nil {
+			c.invalidate()
+		}
+		return
+	}
 	if action == "web-select-cert" || action == "web-select-key" {
 		c.selectWebTLSFile(action)
 		return

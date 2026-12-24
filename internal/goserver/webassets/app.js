@@ -8,12 +8,14 @@
   {id:'monospace',label:'System monospace',ui:systemMono,terminal:systemMono},
   ...['Menlo','Monaco','SF Mono','Consolas','Cascadia Mono','Courier New','DejaVu Sans Mono','Liberation Mono','Ubuntu Mono','Noto Sans Mono','Droid Sans Mono'].map(name=>({id:name,label:name,ui:`"${name}", monospace`,terminal:`"${name}", monospace`,name}))
  ];
- const settingsKey='water.web.settings';
+ const settingsKey='water.web.settings', serversKey='water.web.servers';
  let availableFonts=[],fontChoice=fontChoices[0];
  let socket, descriptor, requestID=0, requests=new Map(), panes=[], selected='', active=null;
- let generation=0, reconnectTimer, ctrl=false, retry=0, userClosed=false;
+ let generation=0, reconnectTimer, ctrl=false, retry=0, userClosed=false, connecting=false;
  let keyboardHidden=true, servers=[], controlsCollapsed=false;
  let workspaces=[],workspaceID='',closeTarget='',serverCloseShortcut='ctrl-alt-w',closeShortcutOverride=null;
+ let e2eeSession=null, sendQueue=Promise.resolve();
+
  function closeShortcut(){return closeShortcutOverride??serverCloseShortcut;}
  function saveSettings(){try{localStorage.setItem(settingsKey,JSON.stringify({version:1,font:fontChoice.id,closeWorkspace:closeShortcutOverride}));$('settings-note').textContent='Saved in this browser for this website.';}catch{$('settings-note').textContent='Website storage is unavailable. Changes apply for this visit only.';}}
  function updateShortcut(){ $('close-workspace-shortcut').value=closeShortcut();$('close-workspace').title=`Close workspace (${closeShortcut()||'shortcut disabled'})`; }
@@ -40,13 +42,51 @@
   closeShortcutOverride=value;saveSettings();updateShortcut();
  };
  $('close-workspace-reset').onclick=()=>{closeShortcutOverride=null;saveSettings();updateShortcut();};
- const serversKey='water.web.servers';
  const decoder=new TextDecoder(), encoder=new TextEncoder();
  function fail(error){status(error instanceof Error?error.message:String(error));}
+ function connectedLabel(){return e2eeSession?`Connected · ${e2eeSession.label}`:'Connected';}
+
+ function parsePairingHash(hash){
+  if(!hash)return null;
+  const params=new URLSearchParams(hash.startsWith('#')?hash.slice(1):hash);
+  const token=params.get('pair');
+  const key=params.get('k')||'';
+  if(!token || !/^[A-Za-z0-9_-]{43}$/.test(token))return null;
+  if(key && !/^[A-Za-z0-9_-]{43}$/.test(key))return null;
+  for(const k of params.keys()){
+   if(k!=='pair' && k!=='k' && k!=='servers')return null;
+  }
+  return {token,key};
+ }
+
+ function parsePairingInput(raw){
+  const text=raw.trim();
+  if(!text)throw new Error('Enter a pairing code or link.');
+  // Compact code: "<token>.<e2eeKey>" or bare "<token>" for the current origin.
+  const dotMatch=/^([A-Za-z0-9_-]{43})(?:\.([A-Za-z0-9_-]{43}))?$/.exec(text);
+  if(dotMatch){
+   const target=new URL(location.origin+'/');
+   const fragment=new URLSearchParams({pair:dotMatch[1]});
+   if(dotMatch[2])fragment.set('k',dotMatch[2]);
+   target.hash=fragment.toString();
+   return target;
+  }
+  if(text.startsWith('pair=') || text.startsWith('#pair=')){
+   const parsed=parsePairingHash(text);
+   if(!parsed)throw new Error('Invalid pairing code.');
+   const target=new URL(location.origin+'/');
+   const fragment=new URLSearchParams({pair:parsed.token});
+   if(parsed.key)fragment.set('k',parsed.key);
+   target.hash=fragment.toString();
+   return target;
+  }
+  return serverTarget(text.includes('://')?text:`http://${text}`,true);
+ }
+
  function serverTarget(text,requireInvitation=false){
   let target;try{target=new URL(text);}catch{throw new Error('Enter an http:// or https:// server address.');}
-  const invitation=/^#pair=[A-Za-z0-9_-]{43}$/.test(target.hash);
-  if(!['http:','https:'].includes(target.protocol)||target.username||target.password||target.pathname!=='/'||target.search||(target.hash&&!invitation)||(requireInvitation&&!invitation))throw new Error(requireInvitation?'This is not a Water pairing QR code.':'Use a server address or a Water pairing link.');
+  const parsed=parsePairingHash(target.hash);
+  if(!['http:','https:'].includes(target.protocol)||target.username||target.password||target.pathname!=='/'||target.search||(target.hash&&!parsed)||(requireInvitation&&!parsed))throw new Error(requireInvitation?'This is not a Water pairing QR code or link.':'Use a server address or a Water pairing link.');
   return target;
  }
  function rememberServer(origin){servers=[origin,...servers.filter(value=>value!==origin)].slice(0,16);}
@@ -74,7 +114,11 @@
  function openServer(target){
   rememberServer(location.origin);rememberServer(target.origin);saveServers();
   const fragment=new URLSearchParams();
-  if(target.hash)fragment.set('pair',target.hash.slice(6));
+  const parsed=parsePairingHash(target.hash);
+  if(parsed){
+   fragment.set('pair',parsed.token);
+   if(parsed.key)fragment.set('k',parsed.key);
+  }
   fragment.set('servers',JSON.stringify({version:1,origins:servers}));
   target.hash=fragment.toString();
   // Same-origin hash navigation does not rerun boot or exchange the invitation.
@@ -141,13 +185,29 @@
   try{const value=$('server-address').value.trim();openServer(serverTarget(value.includes('://')?value:`http://${value}`));}
   catch(error){$('server-note').textContent=error.message;}
  };
+ $('pair-code-form').onsubmit=event=>{
+  event.preventDefault();
+  try{
+   const target=parsePairingInput($('pair-code').value);
+   $('pair-code').value='';
+   openServer(target);
+  }catch(error){fail(error);}
+ };
  $('servers').onchange=()=>{try{openServer(serverTarget($('servers').value));}catch(error){fail(error);}};
  $('scan-dismiss').onclick=()=>{$('scan-feedback').hidden=true;};
  function disconnect(){
-  generation++; clearTimeout(reconnectTimer);
+  generation++; clearTimeout(reconnectTimer); connecting=false; e2eeSession=null; sendQueue=Promise.resolve();
   if(socket){socket.onclose=null;socket.close();socket=null;}
   for(const p of requests.values()){clearTimeout(p.timer);p.reject(new Error('Connection closed'));} requests.clear();
   if(active){active.term.dispose();active=null;}
+ }
+ function sendWireBytes(frameBytes){
+  const ws=socket, sess=e2eeSession, gen=generation;
+  sendQueue=sendQueue.then(async()=>{
+   if(gen!==generation || !ws || ws.readyState!==WebSocket.OPEN)return;
+   if(sess){ws.send(await sess.encryptRecord(frameBytes));}
+   else{ws.send(frameBytes);}
+  }).catch(error=>{fail(error);ws?.close();});
  }
  function rpc(method,params={}) {
   return new Promise((resolve,reject)=>{
@@ -157,7 +217,7 @@
    const data=encoder.encode(JSON.stringify({build_variant:descriptor.build_variant,protocol_version:descriptor.protocol_version,request_id:id,method,params}));
    const frame=new Uint8Array(data.length+4); new DataView(frame.buffer).setUint32(0,data.length);frame.set(data,4);
    const timer=setTimeout(()=>{requests.delete(id);reject(new Error('Request timed out'));},10000);
-   requests.set(id,{resolve,reject,timer});socket.send(frame);
+   requests.set(id,{resolve,reject,timer});sendWireBytes(frame);
   });
  }
  async function command(command){
@@ -175,7 +235,7 @@
   if(slot.pending>maxPending){fail('Terminal output exceeded the buffer; reconnect to restore');socket?.close();return;}
   slot.term.write(bytes,()=>{slot.pending-=bytes.length;});
  }
- function event(id,seq,kind,bytes,columns,lines,code){
+ function event(id,seq,kind,bytes,columns,lines,code,isReplay=false){
   const slot=active;
   if(!slot || slot.id!==id)return;
   if(!slot.ready){
@@ -183,10 +243,17 @@
    if(slot.waiting.length>=256 || slot.waitingBytes>maxPending){fail('Terminal output backpressured; reconnecting');socket?.close();return;}
    slot.waiting.push([id,seq,kind,bytes,columns,lines,code]);return;
   }
-  if(seq<=slot.seq)return;
-  if(slot.seq && seq!==slot.seq+1n){fail('Terminal sequence gap; reconnecting');socket?.close();return;}
-  slot.seq=seq;
-  if(kind===1)output(slot,bytes);
+  if(isReplay){
+   // Server replay compacts/coalesces primary bursts, prepends evicted OSC state,
+   // and appends alternate-screen snapshots, so replay seq values are monotonic
+   // rather than strictly contiguous (+1).
+   if(seq>slot.seq)slot.seq=seq;
+  }else{
+   if(seq<=slot.seq)return;
+   if(slot.seq && seq!==slot.seq+1n){fail('Terminal sequence gap; reconnecting');socket?.close();return;}
+   slot.seq=seq;
+  }
+  if(kind===1 && bytes)output(slot,bytes);
   else if(kind===2){
    slot.term.resize(columns,lines);
    // Another client can resize this PTY. Keep replay geometry, then refit
@@ -203,8 +270,8 @@
   const kind=data[4],seq=v.getBigUint64(21);
   if(kind===1 || kind===2){
    if(data.length<33)throw new Error('Invalid terminal geometry');
-   event(id,seq,kind,data.subarray(33),v.getUint16(29),v.getUint16(31),null);
-  }else if(kind===3){if(data.length<34)throw new Error('Invalid terminal exit');event(id,seq,kind,null,0,0,data[29]?v.getInt32(30):null);}
+   event(id,seq,kind,data.subarray(33),v.getUint16(29),v.getUint16(31),null,false);
+  }else if(kind===3){if(data.length<34)throw new Error('Invalid terminal exit');event(id,seq,kind,null,0,0,data[29]?v.getInt32(30):null,false);}
   else throw new Error('Unknown terminal event');
  }
  function frame(data){
@@ -219,7 +286,7 @@
  function leaves(node,workspace,tab,result){
   if(!node)return;
   if(node.type==='split'){leaves(node.first,workspace,tab,result);leaves(node.second,workspace,tab,result);return;}
-  const terminal=node.surface_state?.Terminal;
+  const terminal=node.surface_state?.Terminal || node.terminal?.summary;
   if(terminal)result.push({id:terminal.terminal_id,pane:node.pane_id,workspace:workspace.id,tab:tab.id,label:`${workspace.title||'Workspace'} / ${tab.title||'Tab'} / ${terminal.title||terminal.process_name||'Terminal'}`});
  }
  function render(state){
@@ -250,16 +317,20 @@
   const replay=await rpc('terminal.attach',{terminal_id:id});
   if(active!==slot)return;
   term.resize(replay.size.columns,replay.size.lines);
-  if(replay.first_seq && replay.first_seq>1)term.writeln('[Earlier terminal history is no longer retained]');
+  if(replay.first_seq && BigInt(replay.first_seq)>1n)term.writeln('[Earlier terminal history is no longer retained]');
   slot.ready=true;
   for(const e of replay.replay||[]){
    if(typeof e.seq!=='string' || !/^\d+$/.test(e.seq))throw new Error('Invalid terminal sequence');
    const data=e.bytes?Uint8Array.from(atob(e.bytes),c=>c.charCodeAt(0)):null;
-   event(id,BigInt(e.seq),e.type==='output'?1:e.type==='resize'?2:3,data,e.columns,e.lines,e.code);
+   event(id,BigInt(e.seq),e.type==='output'?1:e.type==='resize'?2:3,data,e.columns,e.lines,e.code,true);
   }
-  term.write('',()=>{if(active===slot){slot.replaying=false;status('Connected');resize();}});
+  if(typeof replay.last_seq==='string' && /^\d+$/.test(replay.last_seq)){
+   const last=BigInt(replay.last_seq);
+   if(last>slot.seq)slot.seq=last;
+  }
+  term.write('',()=>{if(active===slot){slot.replaying=false;status(connectedLabel());resize();}});
   const waiting=slot.waiting;slot.waiting=[];slot.waitingBytes=0;
-  for(const args of waiting)event(...args);
+  for(const args of waiting)event(...args,false);
  }
  function resize(){
   if(!active?.ready || active.replaying || document.hidden || !document.hasFocus())return;
@@ -279,15 +350,22 @@
   $('pairing-panel').hidden=value;
   for(const id of ['terminal-controls','terminal','keyboard-helpers','reconnect','logout'])$(id).hidden=!value;
  }
- async function exchangePairing(token){
+ async function exchangePairing(token,e2eeKey){
   status('Pairing…');
-  const result=await fetch('/api/pair',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,name:navigator.userAgent.slice(0,80)})});
+  const useE2EE=Boolean(e2eeKey && window.WaterE2EE);
+  const result=await fetch('/api/pair',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,name:navigator.userAgent.slice(0,80),e2ee:useE2EE})});
   if(!result.ok)throw new Error('Pairing failed: '+await result.text());
+  const body=await result.json().catch(()=>({}));
+  if(body.e2ee && e2eeKey)await window.WaterE2EE.storeRootKey(location.origin,e2eeKey);
+  else if(!body.e2ee && window.WaterE2EE)await window.WaterE2EE.clearRootKey(location.origin);
  }
- async function pairIfNeeded(token){
+ async function pairIfNeeded(token,e2eeKey){
   const existing=await fetch('/api/session',{credentials:'same-origin',cache:'no-store'});
-  if(existing.status===401)await exchangePairing(token);
-  else if(!existing.ok)throw new Error('Server unavailable');
+  if(existing.status===401)await exchangePairing(token,e2eeKey);
+  else if(existing.ok){
+   const info=await existing.json().catch(()=>({}));
+   if(info.e2ee && window.WaterE2EE && !(await window.WaterE2EE.hasRootKey(location.origin)) && e2eeKey)await window.WaterE2EE.storeRootKey(location.origin,e2eeKey);
+  }else throw new Error('Server unavailable');
  }
  function scanStatus(text){setControlsCollapsed(false);$('scan-feedback').hidden=false;$('scan-message').textContent=text;}
  async function loadPhoto(file){
@@ -295,7 +373,7 @@
   try{return await new Promise((resolve,reject)=>{
    const image=new Image(),timer=setTimeout(()=>reject(new Error('Photo loading timed out. Try a smaller JPEG or PNG.')),10000);
    image.onload=()=>{clearTimeout(timer);resolve(image);};
-   image.onerror=()=>{clearTimeout(timer);reject(new Error('Could not read this photo. Try JPEG/PNG, or paste the pairing link with Add server.'));};
+   image.onerror=()=>{clearTimeout(timer);reject(new Error('Could not read this photo. Try JPEG/PNG, or paste the pairing link or code.'));};
    image.src=url;
   });}finally{URL.revokeObjectURL(url);}
  }
@@ -331,54 +409,114 @@
     try{text=await decodePixels(pixels,deadline-Date.now());}finally{canvas.width=canvas.height=1;}
     if(text)break;
    }
-   if(!text)throw new Error('No QR code found. Move closer, keep the whole code in view, and try again. You can also paste its pairing link with Add server.');
+   if(!text)throw new Error('No QR code found. Move closer, keep the whole code in view, and try again. You can also paste the pairing code or link.');
    const target=serverTarget(text,true);
    scanStatus(`QR recognized. Opening ${target.origin}…`);openServer(target);
   }catch(error){scanStatus(error instanceof Error?error.message:String(error));}
   finally{$('scan-qr').disabled=$('choose-qr').disabled=false;$('scan-dismiss').disabled=false;}
  }
  async function connect(){
-  disconnect();const current=generation;userClosed=false;status('Connecting…');
+  disconnect();const current=generation;userClosed=false;connecting=true;status('Connecting…');
   const info=await fetch('/api/session',{credentials:'same-origin',cache:'no-store'});
-  if(info.status===401){paired(false);status('Not paired. Scan a QR code to connect.');return;}
-  if(!info.ok)throw new Error('Server unavailable');
+  if(info.status===401){connecting=false;paired(false);status('Not paired. Scan a QR code or paste a pairing string to connect.');return;}
+  if(!info.ok){connecting=false;throw new Error('Server unavailable');}
   const data=await info.json();if(current!==generation)return;
+  const requireE2EE=Boolean(data.e2ee);
+  const hasKey=requireE2EE && window.WaterE2EE && await window.WaterE2EE.hasRootKey(location.origin);
+  if(requireE2EE && !hasKey){
+   connecting=false;paired(false);
+   status('Missing local E2EE key for this browser. Unpair or pair again with a new QR/code.');
+   return;
+  }
   paired(true);
   descriptor=data.server;serverCloseShortcut=data.shortcuts?.close_workspace??'ctrl-alt-w';updateShortcut();
-  if(descriptor.api_signature!=='water-control/v6' || descriptor.protocol_version!==5)throw new Error('This Web client and server are incompatible');
+  if(descriptor.api_signature!=='water-control/v6' || descriptor.protocol_version!==5){connecting=false;throw new Error('This Web client and server are incompatible');}
   const ws=new WebSocket(location.origin.replace(/^http/,'ws')+'/ws');ws.binaryType='arraybuffer';socket=ws;
-  let buffer=new Uint8Array(),processing=Promise.resolve();
+  let wireBuffer=new Uint8Array(), plainBuffer=new Uint8Array(), processing=Promise.resolve();
+  let handshakeResolve=null, handshakeReject=null, handshakeDone=!requireE2EE;
+  let lastErrorText='';
+
+  function appendBytes(dst,src){
+   if(dst.length+src.length>maxFrame+1024*1024)throw new Error('Frame buffer limit exceeded');
+   const joined=new Uint8Array(dst.length+src.length);joined.set(dst);joined.set(src,dst.length);return joined;
+  }
+  async function feedPlain(bytes){
+   plainBuffer=appendBytes(plainBuffer,bytes);
+   while(plainBuffer.length>=4){
+    const length=new DataView(plainBuffer.buffer,plainBuffer.byteOffset,4).getUint32(0);
+    if(length>maxFrame)throw new Error('Frame size limit exceeded');
+    if(plainBuffer.length<length+4)break;
+    const payload=plainBuffer.slice(4,length+4);plainBuffer=plainBuffer.slice(length+4);frame(payload);await Promise.resolve();
+   }
+  }
+
   ws.onmessage=e=>{
    processing=processing.then(async()=>{
     if(current!==generation)return;
     const incoming=new Uint8Array(e.data);
-    if(buffer.length+incoming.length>maxFrame+1024*1024)throw new Error('Frame buffer limit exceeded');
-    const joined=new Uint8Array(buffer.length+incoming.length);joined.set(buffer);joined.set(incoming,buffer.length);buffer=joined;
-    while(buffer.length>=4){
-     const length=new DataView(buffer.buffer,buffer.byteOffset,4).getUint32(0);
-     if(length>maxFrame)throw new Error('Frame size limit exceeded');
-     if(buffer.length<length+4)break;
-     const payload=buffer.slice(4,length+4);buffer=buffer.slice(length+4);frame(payload);await Promise.resolve();
+    if(!requireE2EE){
+     await feedPlain(incoming);
+     return;
     }
-   }).catch(error=>{fail(error);ws.close();});
+    wireBuffer=appendBytes(wireBuffer,incoming);
+    while(wireBuffer.length>=4){
+     const length=new DataView(wireBuffer.buffer,wireBuffer.byteOffset,4).getUint32(0);
+     if(length>maxFrame+1024)throw new Error('Encrypted frame size limit exceeded');
+     if(wireBuffer.length<length+4)break;
+     const payload=wireBuffer.slice(4,length+4);wireBuffer=wireBuffer.slice(length+4);
+     if(!handshakeDone){
+      const reply=JSON.parse(decoder.decode(payload));
+      if(reply.type!=='e2ee.hello' || reply.version!==2 || !reply.server_nonce)throw new Error('Invalid WTE2 handshake reply');
+      handshakeDone=true;
+      if(handshakeResolve){const r=handshakeResolve;handshakeResolve=handshakeReject=null;r(reply);}
+     }else{
+      const plain=await e2eeSession.decryptRecord(payload);
+      await feedPlain(plain);
+     }
+    }
+   }).catch(error=>{
+    lastErrorText=error instanceof Error?error.message:String(error);
+    if(handshakeReject){const r=handshakeReject;handshakeResolve=handshakeReject=null;r(error);}
+    fail(error);ws.close();
+   });
   };
   ws.onopen=async()=>{
    try{
+    if(requireE2EE){
+     const helloState=await window.WaterE2EE.createClientHello();
+     if(current!==generation)return;
+     const helloBytes=encoder.encode(JSON.stringify(helloState.message));
+     const helloFrame=new Uint8Array(helloBytes.length+4);
+     new DataView(helloFrame.buffer).setUint32(0,helloBytes.length);helloFrame.set(helloBytes,4);
+     const replyPromise=new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(new Error('E2EE handshake timed out')),8000);
+      handshakeResolve=v=>{clearTimeout(timer);resolve(v);};
+      handshakeReject=err=>{clearTimeout(timer);reject(err);};
+     });
+     ws.send(helloFrame);
+     const reply=await replyPromise;
+     if(current!==generation)return;
+     e2eeSession=await window.WaterE2EE.completeHandshake(location.origin,helloState,reply,data.server_id||'',data.device?.id||'');
+    }
     await rpc('session.open',{role:'web',compact_snapshots:true,client:{build_variant:descriptor.build_variant,protocol_version:5,api_signature:'water-control/v6',capabilities:['terminal-stream/v1','window-selection/v1']}});
-    if(current!==generation)return;retry=0;await focus();render(await rpc('state.dump'));
-   }catch(error){fail(error);ws.close();}
+    if(current!==generation)return;connecting=false;retry=0;await focus();render(await rpc('state.dump'));
+   }catch(error){
+    connecting=false;lastErrorText=error instanceof Error?error.message:String(error);
+    fail(error);ws.close();
+   }
   };
   ws.onclose=()=>{
+   connecting=false;
    if(current!==generation || userClosed)return;
-   status('Disconnected. Reconnecting…');
+   status(lastErrorText?`Disconnected (${lastErrorText}). Reconnecting…`:'Disconnected. Reconnecting…');
    reconnectTimer=setTimeout(()=>connect().catch(fail),Math.min(1000*2**retry++,15000));
   };
   ws.onerror=()=>status('Connection error');
  }
  async function boot(){
-  const fragment=new URLSearchParams(location.hash.slice(1)),token=fragment.get('pair');
+  const fragment=new URLSearchParams(location.hash.slice(1)),token=fragment.get('pair'),e2eeKey=fragment.get('k')||'';
   history.replaceState(null,'',location.pathname);
-  if(token)await pairIfNeeded(token);
+  if(token)await pairIfNeeded(token,e2eeKey);
   await connect();
  }
  $('scan-qr').onclick=()=>$('qr-camera').click();
@@ -387,7 +525,7 @@
  $('workspaces').onchange=()=>{workspaceID=$('workspaces').value;selected='';render({workspaces});};
  $('panes').onchange=()=>{selected=$('panes').value;attach(selected).catch(fail);};
  $('reconnect').onclick=()=>connect().catch(fail);
- $('logout').onclick=async()=>{try{const response=await fetch('/api/logout',{method:'POST'});if(!response.ok)throw new Error('Could not unpair');userClosed=true;disconnect();paired(false);status('Unpaired. Scan a new QR code to reconnect.');}catch(error){fail(error);}};
+ $('logout').onclick=async()=>{try{const response=await fetch('/api/logout',{method:'POST'});if(!response.ok)throw new Error('Could not unpair');userClosed=true;if(window.WaterE2EE)await window.WaterE2EE.clearRootKey(location.origin);disconnect();paired(false);status('Unpaired. Scan a new QR code or paste a pairing string to reconnect.');}catch(error){fail(error);}};
  $('new-workspace').onclick=()=>command({type:'workspace.new'}).catch(fail);
  $('new-tab').onclick=()=>{if(workspaceID)command({type:'tab.new_in_workspace',workspace_id:workspaceID}).catch(fail);};
  $('split').onclick=()=>{const p=panes.find(p=>p.id===selected);if(p)command({type:'pane.split',pane_id:p.pane,direction:'right'}).catch(fail);};
@@ -403,7 +541,7 @@
  document.querySelectorAll('[data-key]').forEach(button=>{button.onclick=()=>{input(JSON.parse('"'+button.dataset.key+'"'));restoreKeyboardFocus();};});
  new ResizeObserver(()=>resize()).observe($('terminal'));
  window.addEventListener('focus',()=>focus().catch(fail));window.addEventListener('blur',()=>focus().catch(fail));
- document.addEventListener('visibilitychange',()=>{if(!document.hidden && socket?.readyState!==WebSocket.OPEN)connect().catch(fail);else focus().catch(fail);});
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden && !connecting && socket?.readyState!==WebSocket.OPEN)connect().catch(fail);else focus().catch(fail);});
  // Mobile keyboards can shrink/pan the visual viewport without changing
  // layout viewport units. Keep the whole flex layout inside the visible area.
  let viewportFrame=0;

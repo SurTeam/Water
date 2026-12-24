@@ -301,10 +301,21 @@ func (w *EbitengineWindow) drawServerContent(c *WorkspaceClient, dst *ebiten.Ima
 						dst.DrawImage(texture, op)
 					}
 					text := c.trf("Expires at %s", state.PairingExpiresAt.Local().Format("15:04:05"))
-					w.label(dst, c, image.Rect(left+size+w.dp(16), y, r.Max.X-w.dp(24), y+w.dp(24)), text, 10, fg, false)
-					w.label(dst, c, image.Rect(left+size+w.dp(16), y+w.dp(28), r.Max.X-w.dp(24), y+w.dp(70)), c.tr("Scan to connect directly to this server."), 10, fg, false)
+					w.label(dst, c, image.Rect(left+size+w.dp(16), y, r.Max.X-w.dp(24), y+w.dp(22)), text, 10, fg, false)
+					w.label(dst, c, image.Rect(left+size+w.dp(16), y+w.dp(24), r.Max.X-w.dp(24), y+w.dp(46)), c.tr("Scan QR or copy pairing string (E2EE enabled)."), 10, muted, false)
+					if state.PairingCode != "" {
+						preview := state.PairingCode
+						if len(preview) > 36 {
+							preview = preview[:18] + "…" + preview[len(preview)-14:]
+						}
+						codeRect := image.Rect(left+size+w.dp(16), y+w.dp(50), r.Max.X-w.dp(24), y+w.dp(76))
+						w.round(dst, codeRect, w.dp(5), mixColor(chrome, fg, .06))
+						w.label(dst, c, image.Rect(codeRect.Min.X+w.dp(8), codeRect.Min.Y+w.dp(4), codeRect.Max.X-w.dp(8), codeRect.Max.Y), preview, 10, fg, false)
+					}
 					if !state.Busy {
-						button(left+size+w.dp(16), y+w.dp(78), w.dp(120), "Cancel pairing", "web-close")
+						button(left+size+w.dp(16), y+w.dp(84), w.dp(120), "Copy link", "web-copy-pair")
+						button(left+size+w.dp(144), y+w.dp(84), w.dp(110), "Copy code", "web-copy-code")
+						button(left+size+w.dp(16), y+w.dp(122), w.dp(120), "Cancel pairing", "web-close")
 					}
 				} else if time.Now().After(*state.PairingExpiresAt) {
 					label(y, c.tr("Pairing expired. Create a new invitation."), true)

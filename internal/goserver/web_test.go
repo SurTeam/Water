@@ -103,6 +103,10 @@ func webPost(t *testing.T, client *http.Client, origin, path string, p any) int 
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode
 }
+func webPairToken(fragment string) string {
+	q, _ := url.ParseQuery(fragment)
+	return q.Get("pair")
+}
 func webPair(t *testing.T, s *Server, client *http.Client, origin string) {
 	t.Helper()
 	p, err := s.web.createInvite()
@@ -110,7 +114,7 @@ func webPair(t *testing.T, s *Server, client *http.Client, origin string) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(p.URL)
-	token := strings.TrimPrefix(u.Fragment, "pair=")
+	token := webPairToken(u.Fragment)
 	if code := webPost(t, client, origin, "/api/pair", map[string]string{"token": token, "name": "Test browser"}); code != 200 {
 		t.Fatalf("pair status %d", code)
 	}
@@ -176,7 +180,7 @@ func TestWebPairingSecurityAndAtomicConsumption(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(p.URL)
-	token := strings.TrimPrefix(u.Fragment, "pair=")
+	token := webPairToken(u.Fragment)
 	// A pairing URL carries the token only in the fragment.
 	if u.RawQuery != "" || u.Fragment == "" {
 		t.Fatal("invitation exposed in URL query")
@@ -219,7 +223,7 @@ func TestWebPairingSecurityAndAtomicConsumption(t *testing.T) {
 	inv.expires = time.Now().Add(-time.Second)
 	s.web.invites[inv.id] = inv
 	s.web.mu.Unlock()
-	if _, err = s.web.exchangeInvite(strings.TrimPrefix(u.Fragment, "pair="), "Expired"); err == nil {
+	if _, err = s.web.exchangeInvite(webPairToken(u.Fragment), "Expired"); err == nil {
 		t.Fatal("expired invitation accepted")
 	}
 	webPair(t, s, client, origin)
@@ -382,7 +386,7 @@ func TestWebRevocationAndAuthorizationRestart(t *testing.T) {
 		t.Fatal("device authorization lost across restart")
 	}
 	u, _ := url.Parse(p.URL)
-	if _, err := replacement.web.exchangeInvite(strings.TrimPrefix(u.Fragment, "pair="), "Old invitation"); err == nil {
+	if _, err := replacement.web.exchangeInvite(webPairToken(u.Fragment), "Old invitation"); err == nil {
 		t.Fatal("invitation survived restart")
 	}
 	// Different build namespaces never share the same authorization identity.

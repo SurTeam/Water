@@ -48,6 +48,8 @@ type ServerPanelState struct {
 	WebEnabled          bool                     `json:"web_enabled"`
 	WebConfigVisible    bool                     `json:"web_config_visible"`
 	PairingExpiresAt    *time.Time               `json:"pairing_expires_at,omitempty"`
+	PairingURL          string                   `json:"-"`
+	PairingCode         string                   `json:"-"`
 	PairQR              image.Image              `json:"-"`
 	Devices             []goprotocol.WebDevice   `json:"web_devices,omitempty"`
 	DevicesVisible      bool                     `json:"web_devices_visible"`
@@ -76,6 +78,8 @@ func (c *WorkspaceClient) ServerPanelState() ServerPanelState {
 		state.PairingExpiresAt = &expires
 		if time.Now().Before(expires) {
 			state.PairQR = c.server.pairQR
+			state.PairingURL = c.server.pairing.URL
+			state.PairingCode = c.server.pairing.Code
 		}
 	}
 	return state

@@ -55,7 +55,7 @@ func TestWebHTTPPairTerminalOriginAndLogout(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(pair.URL)
-	body := fmt.Sprintf(`{"token":%q,"name":"HTTP browser"}`, strings.TrimPrefix(u.Fragment, "pair="))
+	body := fmt.Sprintf(`{"token":%q,"name":"HTTP browser"}`, webPairToken(u.Fragment))
 	req, _ := http.NewRequest("POST", origin+"/api/pair", strings.NewReader(body))
 	req.Header.Set("Origin", "http://attacker.invalid")
 	response, err = client.Do(req)

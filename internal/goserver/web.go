@@ -225,7 +225,7 @@ func (w *webService) handler() http.Handler {
 			http.Error(rw, "method not allowed", 405)
 			return
 		}
-		if r.URL.Path != "/" && r.URL.Path != "/app.js" && r.URL.Path != "/style.css" && r.URL.Path != "/xterm.js" && r.URL.Path != "/xterm.css" && r.URL.Path != "/fit.js" && r.URL.Path != "/qr-worker.js" && r.URL.Path != "/jsqr.js" {
+		if r.URL.Path != "/" && r.URL.Path != "/app.js" && r.URL.Path != "/e2ee.js" && r.URL.Path != "/style.css" && r.URL.Path != "/xterm.js" && r.URL.Path != "/xterm.css" && r.URL.Path != "/fit.js" && r.URL.Path != "/qr-worker.js" && r.URL.Path != "/jsqr.js" {
 			http.NotFound(rw, r)
 			return
 		}
@@ -275,13 +275,14 @@ func (w *webService) pairHTTP(rw http.ResponseWriter, r *http.Request) {
 	var p struct {
 		Token string `json:"token"`
 		Name  string `json:"name"`
+		E2EE  bool   `json:"e2ee"`
 	}
 	r.Body = http.MaxBytesReader(rw, r.Body, 4096)
 	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
 		http.Error(rw, "invalid pairing request", 400)
 		return
 	}
-	secret, err := w.exchangeInvite(p.Token, p.Name)
+	secret, e2eeActive, err := w.exchangeInviteWithE2EE(p.Token, p.Name, p.E2EE)
 	if err != nil {
 		http.Error(rw, err.Error(), 403)
 		return
@@ -292,7 +293,7 @@ func (w *webService) pairHTTP(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Unlock()
 	http.SetCookie(rw, &http.Cookie{Name: name, Value: secret, Path: "/", Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: int(webDeviceLifetime.Seconds())})
 	rw.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(rw).Encode(map[string]bool{"paired": true})
+	_ = json.NewEncoder(rw).Encode(map[string]bool{"paired": true, "e2ee": e2eeActive})
 }
 func (w *webService) authenticate(r *http.Request) (webStoredDevice, bool) {
 	w.mu.Lock()
@@ -316,8 +317,11 @@ func (w *webService) sessionHTTP(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "pair this browser with the server", 401)
 		return
 	}
+	w.mu.Lock()
+	serverID := w.auth.ID.String()
+	w.mu.Unlock()
 	rw.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(rw).Encode(map[string]any{"device": device.WebDevice, "server": w.server.serverInfo(), "shortcuts": map[string]string{"close_workspace": w.server.Config.Shortcuts.CloseWorkspace}})
+	_ = json.NewEncoder(rw).Encode(map[string]any{"device": device.WebDevice, "e2ee": device.E2EEKey != "", "server_id": serverID, "server": w.server.serverInfo(), "shortcuts": map[string]string{"close_workspace": w.server.Config.Shortcuts.CloseWorkspace}})
 }
 func (w *webService) logoutHTTP(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
@@ -367,6 +371,7 @@ func (w *webService) websocketHTTP(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "unauthorized", 401)
 		return
 	}
+	serverID := w.auth.ID.String()
 	ws, err := websocket.Accept(rw, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		w.mu.Unlock()
@@ -379,6 +384,13 @@ func (w *webService) websocketHTTP(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Unlock()
 	defer func() { cancel(); _ = c.Close(); w.mu.Lock(); delete(w.connections, c); w.mu.Unlock() }()
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if device.E2EEKey != "" {
+		encConn, err := serverWebE2EEHandshake(c.Conn, device.E2EEKey, serverID, device.ID)
+		if err != nil {
+			return
+		}
+		c.Conn = encConn
+	}
 	go func() {
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
