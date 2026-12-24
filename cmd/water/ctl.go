@@ -104,6 +104,8 @@ func dispatchCLI(ctx cliContext, args []string) error {
 		return runTerminal(ctx, args[1:])
 	case "agent":
 		return runAgent(ctx, args[1:])
+	case "worktree":
+		return runWorktree(args[1:])
 	case "operation":
 		return runOperation(ctx, args[1:])
 	case "scenario":
@@ -1363,6 +1365,15 @@ Agent:
   water ctl agent export
   water ctl agent configure --file agents.json
   water ctl agent test [--pane UUID | --terminal UUID] [--file agents.json]
+  water ctl agent run --agent claude|codex|pi --prompt TEXT [--cwd DIR] [--model M] [--provider P] [--sandbox S] [--permission-mode M] [--approval-policy deny|auto_approve] [--no-session] [--worktree] [--worktree-branch B] [--worktree-path P] [--worktree-base R] [--remove-worktree] [--timeout-ms 120000]
+
+Worktree:
+  water ctl worktree create [--repo-dir DIR] [--branch NAME] [--path PATH] [--base-ref REF]
+  water ctl worktree list [--repo-dir DIR]
+  water ctl worktree remove [--repo-dir DIR] --path PATH [--force]
+
+MCP Server (stdio):
+  water mcp [--socket PATH] [--config PATH]
 
 Operations & Scenarios:
   water ctl operation get UUID

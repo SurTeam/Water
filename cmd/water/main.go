@@ -53,6 +53,8 @@ func main() {
 	}
 	if len(args) > 0 && args[0] == "tui" {
 		err = runTUI(args[1:])
+	} else if len(args) > 0 && args[0] == "mcp" {
+		err = runMCP(args[1:])
 	} else if isControlInvocation(args) {
 		err = run(args)
 	} else {
@@ -70,7 +72,7 @@ func isControlArgument(first string) bool {
 	switch first {
 	case "ctl", "state", "info", "version", "--version", "-V", "client",
 		"connections", "connection", "sockets", "socket", "ui", "server", "debug",
-		"workspace", "tab", "pane", "surface", "terminal", "agent", "operation", "scenario", "ping":
+		"workspace", "tab", "pane", "surface", "terminal", "agent", "worktree", "operation", "scenario", "ping":
 		return true
 	default:
 		return false

@@ -118,14 +118,14 @@ func TestIsControlArgumentCoversAllControlSubcommands(t *testing.T) {
 	controlArgs := []string{
 		"ctl", "state", "info", "version", "--version", "-V", "client",
 		"connections", "connection", "sockets", "socket", "ui", "server", "debug",
-		"workspace", "tab", "pane", "surface", "terminal", "agent", "operation", "scenario", "ping",
+		"workspace", "tab", "pane", "surface", "terminal", "agent", "worktree", "operation", "scenario", "ping",
 	}
 	for _, arg := range controlArgs {
 		if !isControlArgument(arg) {
 			t.Errorf("isControlArgument(%q) = false, want true", arg)
 		}
 	}
-	nonControlArgs := []string{"", "tui", "--ssh", "--socket", "--control-socket", "--config", "--help", "-h", "unknown"}
+	nonControlArgs := []string{"", "tui", "mcp", "--ssh", "--socket", "--control-socket", "--config", "--help", "-h", "unknown"}
 	for _, arg := range nonControlArgs {
 		if isControlArgument(arg) {
 			t.Errorf("isControlArgument(%q) = true, want false", arg)

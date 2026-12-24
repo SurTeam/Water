@@ -400,9 +400,54 @@ water ctl server web stop
 | Pane | `pane execute --pane <UUID> --command <CMD> [--timeout-ms N] [--max-rows N] [--max-bytes N]`, `pane content --pane <UUID> [--row N --column N --rows N --columns N]`, `pane input <UUID> --text <S>`, `pane focus (<UUID>\|--left\|--right\|--up\|--down)`, `pane split [--pane UUID] (--left\|--right\|--up\|--down)`, `pane resize [--pane UUID] --ratio <F>`, `pane resize-split --tab <UUID> [--path 0,1,...] --ratio <F>`, `pane rename-agent [--pane UUID] --label <S>`, `pane move-to-workspace <PANE_UUID> --workspace <WS_UUID>`, `pane promote` (`promote-to-tab`) `[<UUID>]`, `pane close [<UUID>]` |
 | Surface | `surface replace --empty [--pane UUID]` |
 | Terminal | `terminal spawn [--pane UUID] [--columns N] [--lines N] [--program P] [args...]`, `terminal send [--terminal UUID\|--pane UUID] <text>`, `terminal send-bytes [--terminal UUID\|--pane UUID] (--hex HEX\|HEX)`, `terminal contains --terminal <UUID> <text> [--timeout-ms N]`, `terminal snapshot --terminal <UUID>`, `terminal wait-exit --terminal <UUID> [--timeout-ms N]`, `terminal resize [--terminal UUID\|--pane UUID] --columns <N> --lines <N>`, `terminal scroll [--terminal UUID\|--pane UUID] --lines <N>`, `terminal attach <UUID>` |
-| Agent | `agent list`, `agent export`, `agent configure --file <PATH>`, `agent test [--pane UUID\|--terminal UUID] [--file PATH]` |
+| Agent | `agent list`, `agent export`, `agent configure --file <PATH>`, `agent test [--pane UUID\|--terminal UUID] [--file PATH]`, `agent run --agent claude\|codex\|pi --prompt <TEXT> [--cwd DIR] [--model M] [--provider P] [--sandbox S] [--permission-mode M] [--approval-policy deny\|auto_approve] [--no-session] [--worktree] [--worktree-branch B] [--worktree-path P] [--worktree-base R] [--remove-worktree] [--timeout-ms N]` |
+| Worktree | `worktree create [--repo-dir DIR] [--branch NAME] [--path PATH] [--base-ref REF]`, `worktree list [--repo-dir DIR]`, `worktree remove [--repo-dir DIR] --path <PATH> [--force]` |
+| MCP Server | `water mcp [--socket PATH] [--config PATH]` (top-level stdio MCP server, not a `ctl` subcommand) |
 | Async operations | `operation get <OP_UUID>`, `operation wait <OP_UUID>` |
 | Repeatable tests | `scenario run <PATH>` |
+
+## MCP server and native agent orchestration (CLI ↔ MCP parity)
+
+Water exposes the same control, worktree, and native agent orchestration surface
+over both `water ctl` (CLI) and `water mcp` (stdio JSON-RPC 2.0 MCP server):
+
+```sh
+# Start the stdio MCP server targeting the default or explicit Water socket
+water mcp [--socket <PATH>] [--config <PATH>]
+
+# Example registration in Claude Code
+claude mcp add --transport stdio water -- water mcp
+```
+
+Every Water server MCP tool accepts an optional `socket` argument that overrides
+the server's default control socket—use `water_connections_list` first and pass
+a remote connection's current `socket_path` to operate on SSH remote servers
+without restarting `water mcp`.
+
+Native daemon/RPC orchestration drives coding agents through their structured
+subprocess protocols rather than scraping PTY text:
+
+- **Claude Code (`claude`)**: `claude -p --input-format stream-json --output-format stream-json --verbose`
+- **Codex (`codex`)**: `codex app-server` (bidirectional JSON-RPC 2.0 over stdio)
+- **Pi Coding Agent (`pi`)**: `pi --mode rpc` (ID-correlated JSONL commands/events, settling on `agent_settled`)
+
+Default headless approval policy is `deny`; pass `approval_policy: "auto_approve"`
+(or `--approval-policy auto_approve`) only when explicitly authorized. Use
+`worktree: true` (or `--worktree`) to isolate parallel agents in separate Git
+worktrees.
+
+| Capability group | `water ctl` (CLI) | `water mcp` (MCP tools) |
+| --- | --- | --- |
+| Introspection & state | `ping`, `info`, `server info`, `connections list`, `state`, `debug memory`, `debug metrics` | `water_ping`, `water_info`, `water_server_info`, `water_connections_list`, `water_state_dump`, `water_debug_memory`, `water_debug_metrics` |
+| Server & Web | `server web status\|start\|stop\|pair\|cancel\|devices\|revoke\|configure`, `server shutdown` | `water_server_web`, `water_server_shutdown` |
+| Workspace & Tab | `workspace list\|new\|activate\|rename\|reorder\|close`, `tab new\|activate\|rename\|move-to-workspace\|close` | `water_workspace`, `water_tab` |
+| Pane & Surface | `pane split\|focus\|resize\|resize-split\|rename-agent\|move-to-workspace\|promote\|close\|execute\|content\|input`, `surface replace --empty` | `water_pane_split`, `water_pane_focus`, `water_pane_resize`, `water_pane_manage`, `water_pane_execute`, `water_pane_content`, `water_pane_input`, `water_surface_replace` |
+| Terminal | `terminal spawn\|send\|send-bytes\|contains\|wait-exit\|snapshot\|resize\|scroll` | `water_terminal_spawn`, `water_terminal_send`, `water_terminal_contains`, `water_terminal_wait_exit`, `water_terminal_snapshot`, `water_terminal_resize`, `water_terminal_scroll` |
+| GUI / UI | `ui state\|content\|key\|click\|drag\|wheel\|menu\|screenshot` | `water_ui_state`, `water_ui_content`, `water_ui_key`, `water_ui_click`, `water_ui_drag`, `water_ui_wheel`, `water_ui_menu`, `water_ui_screenshot` |
+| Agent profiles | `agent list\|export\|configure\|test` | `water_agent_profiles` |
+| Operations & Scenarios | `operation get\|wait`, `scenario run` | `water_operation`, `water_scenario_run` |
+| Agent orchestration | `agent run --agent claude\|codex\|pi --prompt ...` | `water_agent_spawn`, `water_agent_send`, `water_agent_wait`, `water_agent_read`, `water_agent_list`, `water_agent_interrupt`, `water_agent_stop` |
+| Git Worktree | `worktree create\|list\|remove` | `water_worktree_create`, `water_worktree_list`, `water_worktree_remove` |
 
 Notes on invocation and CLI boundaries:
 

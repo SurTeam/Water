@@ -168,3 +168,29 @@ these settings are used. Without recovery support, automatic recovery restart is
 unavailable; arrange an explicit upgrade that accounts for its running tasks.
 Arbitrary action scripts and custom state event transports are outside this
 first implementation.
+
+## Native daemon orchestration (`internal/goagent/orch_*.go`)
+
+Separate from passive PTY recognition and OSC status reporting (which still do
+not inject signals or input into PTY agents), `internal/goagent/` provides an
+explicit subprocess orchestration layer (`Driver`, `Session`, `Manager`, and
+Git worktree helpers) exposed through `water mcp` and `water ctl agent run`:
+
+- **Claude Code (`claude`)**: bidirectional `stream-json` over stdio
+  (`claude -p --input-format stream-json --output-format stream-json --verbose`),
+  handling `system/init`, `stream_event`/`assistant`/`result`, permission
+  `sdk_control_request` responses, and `control_request` interrupts.
+- **Codex (`codex`)**: bidirectional JSON-RPC 2.0 over stdio
+  (`codex app-server`), performing `initialize`/`initialized`, `thread/start`,
+  `turn/start`, streaming `item/*` and `turn/completed`, server-initiated
+  approval responses, and `turn/interrupt`.
+- **Pi Coding Agent (`pi`)**: strict LF-only JSONL RPC over stdio
+  (`pi --mode rpc`), correlating command IDs, honoring `disposition: "handled"`,
+  streaming `message_update` deltas, settling on `agent_settled`, responding to
+  `extension_ui_request`, and aborting via `abort`.
+
+Sessions retain bounded in-memory history (up to 256 events and 64 turns per
+session, 64 KiB stderr ring buffer), default to `approval_policy: "deny"` when
+running headlessly, and shut down via stdin EOF with bounded `SIGTERM`/`SIGKILL`
+fallback.
+

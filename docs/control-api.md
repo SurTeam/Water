@@ -90,3 +90,12 @@ Unix 命令通过当前 pane 的交互 shell 启动前台 `/bin/sh` 子进程，
 Unix 超时先校验本次包装进程的 PID、PGID、开始身份和前台所有权，再向其进程组发送 SIGTERM，250ms 后必要时 SIGKILL；绝不把 pane shell 当作取消目标。包装进程收到 TERM 后保留到宽限期结束以便清理忽略 TERM 的后代，因此通常会记录两种信号，不能据此判断用户命令是否忽略 TERM。执行计时从 replay 重建之后开始，覆盖命令提交与运行；清理最多额外等待约 2s，CLI 给 RPC 额外 5s，因此该时限不保证整个请求的严格墙钟耗时。后台或脱离进程组的后代、SSH 远端任务不保证终止；身份不明时拒绝发信号并报告清理失败。调用方断开连接不构成取消请求，服务端仍受原执行时限约束。
 
 Windows execute 使用 pane 当前 PowerShell 可执行文件启动 `-NoLogo -NoProfile -NonInteractive` 子进程，继承导出环境与 `$PWD.ProviderPath` 文件系统目录；父 shell 的变量、函数及子进程中的目录修改不持久化。仅接受无脚本/命令参数的交互启动（允许 `-NoLogo`、`-NoProfile`、`-NoExit`）。子进程 suspended 创建后加入独立嵌套 Job，再恢复运行；取消或超时通过私有 cancel 文件请求包装器清理该 Job，`signals` 记录 `JOB_KILL`，不是 POSIX 信号。取消后额外等待最多约 3s，清理失败返回错误；这不是整个 RPC 的严格墙钟上限。ConPTY 会重绘、合并输出，因此等待可见开始/结束标记进入模拟器后提取文本，输出仍受行/字节预算和终端显示语义限制。
+
+## MCP 编排服务与 Worktree / Agent Run 双向对齐
+
+`water mcp [--socket PATH] [--config PATH]` 在标准输入/输出上提供零依赖 MCP JSON-RPC 2.0 服务（入口：`cmd/water/mcp.go`），与 `water ctl` 及 `.agents/skills/water-control/SKILL.md` 保持双向能力对齐：
+
+- **全量 Water 控制工具**：覆盖自检与状态（`water_ping`、`water_info`、`water_server_info`、`water_connections_list`、`water_state_dump`、`water_debug_memory`、`water_debug_metrics`）、Server/Web（`water_server_web`、`water_server_shutdown`）、Workspace/Tab/Pane/Surface/Terminal、GUI/UI（`water_ui_*`）、Agent 识别配置（`water_agent_profiles`）及操作/场景（`water_operation`、`water_scenario_run`）。所有服务端工具均支持可选 `socket` 参数覆写默认连接，用于配合 `water_connections_list` 控制 SSH 远端服务端。
+- **原生 Daemon Agent 编排**：MCP 提供 `water_agent_spawn`、`water_agent_send`、`water_agent_wait`、`water_agent_read`、`water_agent_list`、`water_agent_interrupt`、`water_agent_stop`，CLI 对应提供单次编排入口 `water ctl agent run --agent claude|codex|pi --prompt ...`。
+- **Git Worktree 隔离**：MCP 提供 `water_worktree_create`、`water_worktree_list`、`water_worktree_remove`，CLI 对应提供 `water ctl worktree create|list|remove`。
+
