@@ -55,7 +55,10 @@ func runMCP(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
 }
 
 type mcpServer struct {
@@ -121,36 +124,61 @@ type mcpToolDefinition struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
+type mcpReadResult struct {
+	line []byte
+	err  error
+}
+
 func (s *mcpServer) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
 	reader := bufio.NewReaderSize(r, 64*1024)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		line, err := reader.ReadBytes('\n')
-		if len(line) > mcpMaxLineBytes {
-			return fmt.Errorf("mcp frame exceeded %d bytes", mcpMaxLineBytes)
-		}
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			var req mcpRPCRequest
-			if unmarshalErr := json.Unmarshal(trimmed, &req); unmarshalErr != nil {
-				_ = s.writeResponse(w, mcpRPCResponse{
-					JSONRPC: "2.0",
-					ID:      json.RawMessage("null"),
-					Error:   &mcpRPCError{Code: -32700, Message: "parse error: " + unmarshalErr.Error()},
-				})
-			} else if resp := s.handleRequest(ctx, req); resp != nil {
-				if writeErr := s.writeResponse(w, *resp); writeErr != nil {
-					return writeErr
-				}
+	lines := make(chan mcpReadResult, 1)
+	go func() {
+		defer close(lines)
+		for {
+			line, err := reader.ReadBytes('\n')
+			select {
+			case lines <- mcpReadResult{line: line, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
 			}
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case res, ok := <-lines:
+			if !ok {
 				return nil
 			}
-			return err
+			if len(res.line) > mcpMaxLineBytes {
+				return fmt.Errorf("mcp frame exceeded %d bytes", mcpMaxLineBytes)
+			}
+			trimmed := bytes.TrimSpace(res.line)
+			if len(trimmed) > 0 {
+				var req mcpRPCRequest
+				if unmarshalErr := json.Unmarshal(trimmed, &req); unmarshalErr != nil {
+					_ = s.writeResponse(w, mcpRPCResponse{
+						JSONRPC: "2.0",
+						ID:      json.RawMessage("null"),
+						Error:   &mcpRPCError{Code: -32700, Message: "parse error: " + unmarshalErr.Error()},
+					})
+				} else if resp := s.handleRequest(ctx, req); resp != nil {
+					if writeErr := s.writeResponse(w, *resp); writeErr != nil {
+						return writeErr
+					}
+				}
+			}
+			if res.err != nil {
+				if errors.Is(res.err, io.EOF) {
+					return nil
+				}
+				return res.err
+			}
 		}
 	}
 }

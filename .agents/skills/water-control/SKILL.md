@@ -402,7 +402,7 @@ water ctl server web stop
 | Terminal | `terminal spawn [--pane UUID] [--columns N] [--lines N] [--program P] [args...]`, `terminal send [--terminal UUID\|--pane UUID] <text>`, `terminal send-bytes [--terminal UUID\|--pane UUID] (--hex HEX\|HEX)`, `terminal contains --terminal <UUID> <text> [--timeout-ms N]`, `terminal snapshot --terminal <UUID>`, `terminal wait-exit --terminal <UUID> [--timeout-ms N]`, `terminal resize [--terminal UUID\|--pane UUID] --columns <N> --lines <N>`, `terminal scroll [--terminal UUID\|--pane UUID] --lines <N>`, `terminal attach <UUID>` |
 | Agent | `agent list`, `agent export`, `agent configure --file <PATH>`, `agent test [--pane UUID\|--terminal UUID] [--file PATH]`, `agent run --agent claude\|codex\|pi --prompt <TEXT> [--cwd DIR] [--model M] [--provider P] [--sandbox S] [--permission-mode M] [--approval-policy deny\|auto_approve] [--no-session] [--worktree] [--worktree-branch B] [--worktree-path P] [--worktree-base R] [--remove-worktree] [--timeout-ms N]` |
 | Worktree | `worktree create [--repo-dir DIR] [--branch NAME] [--path PATH] [--base-ref REF]`, `worktree list [--repo-dir DIR]`, `worktree remove [--repo-dir DIR] --path <PATH> [--force]` |
-| MCP Server | `water mcp [--socket PATH] [--config PATH]` (top-level stdio MCP server, not a `ctl` subcommand) |
+| Top-level CLI & MCP | `water help` / `water --help` / `water -h`, `water tui [--socket PATH] [--config PATH] [--ssh DEST]`, `water mcp [--socket PATH] [--config PATH]` (top-level entrypoints, not `ctl` subcommands) |
 | Async operations | `operation get <OP_UUID>`, `operation wait <OP_UUID>` |
 | Repeatable tests | `scenario run <PATH>` |
 

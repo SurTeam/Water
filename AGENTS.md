@@ -7,6 +7,17 @@
 - 只推进当前任务；不顺手扩展文件浏览器、图片预览或独立 Agent Surface。尊重用户限定的读取与修改范围，明确未验证结论。
 - 修改相应模块必须遵守其文档中的硬性规则；测试与进程所有权遵守 [测试策略](docs/testing.md)，构建和发布遵守 [构建与发布](docs/build-and-release.md)。
 
+## CLI / Help / MCP / Skill 四端同步规范
+
+Water 的对外控制与编排能力在四个界面保持严格双向对齐：
+
+1. **CLI 实现**：`cmd/water/main.go`、`cmd/water/ctl.go`、`cmd/water/ctl_*.go`
+2. **CLI 帮助输出**：`water help` / `water --help` / `water -h`（`usageText()`）
+3. **MCP 服务**：`water mcp`（`cmd/water/mcp.go`）
+4. **Skill 与模块文档**：`.agents/skills/water-control/SKILL.md`、`docs/control-api.md`、`docs/agent-integration.md`
+
+**硬性规则**：只要上述任意一处（无论是代码还是文档/Skill）发生新增、重命名、参数变更或删除，必须在同一次修改中检查并同步其余三处，并运行 `go test ./cmd/water/...` 通过自动化一致性校验 `TestControlSurfaceParity`（校验顶层入口、Help 覆盖、MCP 工具与 `SKILL.md` 双向无遗漏/无残留幽灵工具）。不得只改单侧实现或只改单侧文档。
+
 ## 文档更新时机
 
 - 开发过程中允许持续头脑风暴和调整。候选设计、临时决定和未确认的实现先保留在会话上下文，不自动写入长期设计文档、新增 spark 草案或改写模块契约。

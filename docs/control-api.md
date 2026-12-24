@@ -91,9 +91,11 @@ Unix 超时先校验本次包装进程的 PID、PGID、开始身份和前台所�
 
 Windows execute 使用 pane 当前 PowerShell 可执行文件启动 `-NoLogo -NoProfile -NonInteractive` 子进程，继承导出环境与 `$PWD.ProviderPath` 文件系统目录；父 shell 的变量、函数及子进程中的目录修改不持久化。仅接受无脚本/命令参数的交互启动（允许 `-NoLogo`、`-NoProfile`、`-NoExit`）。子进程 suspended 创建后加入独立嵌套 Job，再恢复运行；取消或超时通过私有 cancel 文件请求包装器清理该 Job，`signals` 记录 `JOB_KILL`，不是 POSIX 信号。取消后额外等待最多约 3s，清理失败返回错误；这不是整个 RPC 的严格墙钟上限。ConPTY 会重绘、合并输出，因此等待可见开始/结束标记进入模拟器后提取文本，输出仍受行/字节预算和终端显示语义限制。
 
-## MCP 编排服务与 Worktree / Agent Run 双向对齐
+## MCP 编排服务、Help 与四端同步规范
 
-`water mcp [--socket PATH] [--config PATH]` 在标准输入/输出上提供零依赖 MCP JSON-RPC 2.0 服务（入口：`cmd/water/mcp.go`），与 `water ctl` 及 `.agents/skills/water-control/SKILL.md` 保持双向能力对齐：
+`water help` / `water --help` / `water -h` 输出统一的 CLI 顶层入口（GUI、`water tui`、`water mcp`、`water ctl`）与完整子命令说明。`water mcp [--socket PATH] [--config PATH]` 在标准输入/输出上提供零依赖 MCP JSON-RPC 2.0 服务（入口：`cmd/water/mcp.go`），支持 `Ctrl+C`（`SIGINT`）与 `SIGTERM` 优雅退出并自动关闭受管子 Agent 进程。
+
+Water 的 **CLI 实现（`water ctl`）、CLI 帮助（`water help` / `water --help`）、MCP 服务（`water mcp`）与 Skill（`.agents/skills/water-control/SKILL.md`）** 遵循严格的四端双向对齐规范：任意一处新增、修改或删除命令、参数、工具或行为时，必须在同一次变更中检查并同步其余三处，并通过 `cmd/water/parity_test.go` 中的 `TestControlSurfaceParity` 自动化校验：
 
 - **全量 Water 控制工具**：覆盖自检与状态（`water_ping`、`water_info`、`water_server_info`、`water_connections_list`、`water_state_dump`、`water_debug_memory`、`water_debug_metrics`）、Server/Web（`water_server_web`、`water_server_shutdown`）、Workspace/Tab/Pane/Surface/Terminal、GUI/UI（`water_ui_*`）、Agent 识别配置（`water_agent_profiles`）及操作/场景（`water_operation`、`water_scenario_run`）。所有服务端工具均支持可选 `socket` 参数覆写默认连接，用于配合 `water_connections_list` 控制 SSH 远端服务端。
 - **原生 Daemon Agent 编排**：MCP 提供 `water_agent_spawn`、`water_agent_send`、`water_agent_wait`、`water_agent_read`、`water_agent_list`、`water_agent_interrupt`、`water_agent_stop`，CLI 对应提供单次编排入口 `water ctl agent run --agent claude|codex|pi --prompt ...`。

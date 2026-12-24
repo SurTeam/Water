@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +113,33 @@ func TestMCPServerAgentOrchestrationFlow(t *testing.T) {
 	}
 	if !strings.Contains(listEnvelope.Result.Content[0].Text, `"agent": "codex"`) {
 		t.Fatalf("expected codex session in list response: %s", listEnvelope.Result.Content[0].Text)
+	}
+}
+
+func TestMCPServerStopsPromptlyOnContextCancel(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	srv := newMCPServer("")
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeStdio(ctx, pr, io.Discard)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ServeStdio blocked on stdin after context cancel (Ctrl+C/SIGTERM regression)")
 	}
 }
 

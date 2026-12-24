@@ -1285,7 +1285,12 @@ func printUsage() {
 }
 
 func usageText() string {
-	return `water ctl [--socket|--control-socket PATH] [--config PATH] <command> ...
+	return `Usage:
+  water [--ssh DEST ...]                         Start the desktop GUI (local or attached to remote SSH hosts)
+  water tui [--socket PATH] [--config PATH] [--ssh DEST]
+  water mcp [--socket PATH] [--config PATH]      Start the stdio MCP server (Ctrl+C / SIGTERM to exit)
+  water help | --help | -h                       Show this help message
+  water ctl [--socket|--control-socket PATH] [--config PATH] <command> ...
 
 Introspection:
   water ctl ping

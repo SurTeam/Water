@@ -51,6 +51,10 @@ func main() {
 		}
 		return
 	}
+	if len(args) > 0 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
+		printUsage()
+		return
+	}
 	if len(args) > 0 && args[0] == "tui" {
 		err = runTUI(args[1:])
 	} else if len(args) > 0 && args[0] == "mcp" {
