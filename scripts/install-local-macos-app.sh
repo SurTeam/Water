@@ -138,16 +138,23 @@ rm -rf "$backup_app"
 echo "Installed $target_app"
 codesign -dv "$target_app" 2>&1 | grep -E '^(Executable|Identifier|Authority|Signature)=' || true
 
+target_exec="${target_app}/Contents/MacOS/${gui_binary}"
+
 list_gui_pids() {
-  local pid cmd
-  while read -r pid; do
-    [[ -z "$pid" ]] && continue
-    cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    case "$cmd" in
-      *" --server"*|*" --pty-supervisor"*) ;;
-      *) [[ -n "$cmd" ]] && echo "$pid" ;;
+  local pid cmd args first_arg
+  while read -r pid cmd; do
+    [[ -z "$pid" || -z "$cmd" ]] && continue
+    if [[ "$cmd" != "$target_exec" && "$cmd" != "$target_exec "* ]]; then
+      continue
+    fi
+    args="${cmd#"$target_exec"}"
+    read -r first_arg _ <<<"$args" || first_arg=""
+    case "$first_arg" in
+      ""|-psn_*|--foreground|--control-socket|--control-socket=*|--socket|--socket=*|--config|--config=*|--ssh|--ssh=*)
+        echo "$pid"
+        ;;
     esac
-  done < <(pgrep -f "^${target_app}/Contents/MacOS/${gui_binary}([[:space:]]|$)" 2>/dev/null || true)
+  done < <(ps -axo pid=,command= 2>/dev/null || true)
 }
 
 if [[ "$relaunch" == "1" ]]; then

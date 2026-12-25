@@ -341,6 +341,22 @@ func launchAndWaitOptions(plan Plan, ack, message string, legacy bool, timeout t
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	exited := false
+	if cmd.Path == "/usr/bin/open" {
+		// /usr/bin/open -n -W stays alive until the launched app exits.
+		// Terminate the wrapper once the handshake ends so it never lingers
+		// as an orphaned process; LaunchServices owns the launched app.
+		defer func() {
+			if exited {
+				return
+			}
+			_ = cmd.Process.Kill()
+			select {
+			case <-done:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}()
+	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -392,6 +408,7 @@ func launchAndWaitOptions(plan Plan, ack, message string, legacy bool, timeout t
 		}
 		select {
 		case err := <-done:
+			exited = true
 			if cmd.Path == "/usr/bin/open" && err != nil {
 				if stopErr := stop(); stopErr != nil {
 					return stopErr
