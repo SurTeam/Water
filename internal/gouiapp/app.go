@@ -102,19 +102,17 @@ func Run(arguments []string, buildVariant string) error {
 	}
 	socket = resolveGUISocket(socket, cfg, buildVariant)
 
-	// When invoked interactively from a terminal (not in isolated tests or
-	// --foreground mode), act as a one-shot launcher: ask an already-running
-	// GUI to open a new window, or spawn a detached GUI process so Ctrl-C in
-	// the terminal cannot kill Water.
-	if !foreground && !isIsolatedTestLaunch() {
+	// When invoked interactively from a terminal (not in isolated tests,
+	// in-app update restarts, or --foreground mode), act as a one-shot
+	// launcher: ask an already-running GUI to open a new window, or spawn a
+	// detached GUI process so Ctrl-C in the terminal cannot kill Water.
+	if !foreground && !isIsolatedTestLaunch() && !goupdate.PreserveServer() && shouldDetachFromTerminal() {
 		if len(sshDestinations) == 0 {
 			if err := requestExistingGUINewWindow(socket); err == nil {
 				return nil
 			}
 		}
-		if shouldDetachFromTerminal() {
-			return launchDetachedGUI(arguments)
-		}
+		return launchDetachedGUI(arguments)
 	}
 
 	return runWindowWithConnections(socket, configPath, cfg, buildVariant, sshDestinations)
@@ -142,7 +140,7 @@ func runWindowWithConnections(socket, configPath string, cfg goconfig.AppConfig,
 	multi := goui.NewMultiWorkspaceClient(invalidate)
 	w = goui.NewEbitengineWindow(multi, cfg)
 	w.SetTestInstance(os.Getenv("WATER_TEST_INSTANCE"))
-	restartArgs := []string{"--control-socket", socket, "--config", configPath}
+	restartArgs := []string{"--foreground", "--control-socket", socket, "--config", configPath}
 	for _, destination := range sshDestinations {
 		restartArgs = append(restartArgs, "--ssh", destination)
 	}
@@ -296,9 +294,9 @@ func runWindowWithConnections(socket, configPath string, cfg goconfig.AppConfig,
 		height := max(minimumSize.Y, savedWindow.Height)
 		ebiten.SetWindowSize(width, height)
 		ebiten.SetWindowPosition(savedWindow.X, savedWindow.Y)
-		if savedWindow.Maximized {
-			ebiten.MaximizeWindow()
-		}
+		// Re-apply size/position/maximized state on the first live frame so
+		// macOS GLFW window creation does not override the pre-run position.
+		w.QueueRestoreWindowFrame(savedWindow)
 	} else {
 		ebiten.SetWindowSize(initialSize.X, initialSize.Y)
 	}
@@ -328,7 +326,13 @@ func runWindowWithConnections(socket, configPath string, cfg goconfig.AppConfig,
 		// atomic (see toUIRunOptions in run.go).
 		runOptions.InitUnfocused = true
 	}
-	return ebiten.RunGameWithOptions(w, runOptions)
+	runErr := ebiten.RunGameWithOptions(w, runOptions)
+	if !isIsolatedTestLaunch() {
+		if frame := w.CaptureWindowFrame(); frame != nil {
+			_ = goclient.SaveWindowState(goclient.WindowStatePath(configPath, buildVariant), buildVariant, *frame, true)
+		}
+	}
+	return runErr
 }
 
 func connectOrStart(socket, configPath string, cfg goconfig.AppConfig, buildVariant string) (*goclient.Session, *goserver.Server, bool, error) {

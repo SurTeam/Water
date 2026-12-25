@@ -33,3 +33,12 @@ func TestRequestExistingGUINewWindowFailsCleanlyWithoutServer(t *testing.T) {
 		t.Fatalf("expected error when no server is listening at %s", socket)
 	}
 }
+
+func TestShouldDetachFromTerminalFalseForNonTTY(t *testing.T) {
+	// Under go test (pipes/non-TTY), shouldDetachFromTerminal must be false
+	// even though ppid != 1, so LaunchServices / open -a / goupdate never
+	// double-spawn a detached child process.
+	if shouldDetachFromTerminal() {
+		t.Fatal("expected shouldDetachFromTerminal() to be false when stdio is not a TTY")
+	}
+}

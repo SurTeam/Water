@@ -692,7 +692,6 @@ func (w *EbitengineWindow) Update() error {
 	now := time.Now()
 	w.frameStartedAt = now
 	w.frameFocused = ebiten.IsFocused()
-	w.applyPendingWindowFrame()
 	if !w.frameStateValid || w.size != w.lastFrameSize || w.frameFocused != w.lastFocus || now.Sub(w.lastWindowStateCheck) >= 250*time.Millisecond {
 		w.frameMinimized = ebiten.IsWindowMinimized()
 		w.frameFullscreen = ebiten.IsFullscreen()
@@ -769,6 +768,7 @@ func (w *EbitengineWindow) Update() error {
 		// drop). RegisterFileDrop does not receive AppKit callbacks on macOS.
 		w.platform.RegisterFileDrop(nil)
 	}
+	w.applyPendingWindowFrame()
 	c := w.active()
 	if c == nil {
 		return nil
@@ -840,6 +840,12 @@ func (w *EbitengineWindow) Update() error {
 		}
 	}
 	if w.closing || ebiten.IsWindowBeingClosed() {
+		wx, wy := ebiten.WindowPosition()
+		if ww, wh := ebiten.WindowSize(); ww > 0 && wh > 0 {
+			w.lastWindowFrame.Store(&gomodel.RecoveryWindow{
+				X: wx, Y: wy, Width: ww, Height: wh, Maximized: ebiten.IsWindowMaximized(),
+			})
+		}
 		return ebiten.Termination
 	}
 	x, y := ebiten.CursorPosition()

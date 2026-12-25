@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+
+	"golang.org/x/term"
 )
 
 func detachCommand(cmd *exec.Cmd) {
@@ -17,19 +19,17 @@ func detachCommand(cmd *exec.Cmd) {
 	}
 }
 
-func isCharDevice(f *os.File) bool {
+func isTerminalFile(f *os.File) bool {
 	if f == nil {
 		return false
 	}
-	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(f.Fd()))
 }
 
-// shouldDetachFromTerminal returns true when water is invoked interactively
-// from a shell/terminal rather than macOS LaunchServices (ppid == 1, non-TTY).
+// shouldDetachFromTerminal returns true only when water is invoked directly
+// from an interactive terminal (real TTY on stdin/stdout/stderr, not /dev/null
+// or pipes), so macOS LaunchServices, `open -a`, and in-app updates never
+// double-spawn a detached child process.
 func shouldDetachFromTerminal() bool {
-	if isCharDevice(os.Stdin) || isCharDevice(os.Stdout) || isCharDevice(os.Stderr) {
-		return true
-	}
-	return os.Getppid() != 1
+	return isTerminalFile(os.Stdin) || isTerminalFile(os.Stdout) || isTerminalFile(os.Stderr)
 }
