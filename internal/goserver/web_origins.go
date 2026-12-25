@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/goprotocol"
@@ -124,8 +126,11 @@ func filterActiveListenConfig(cfg goconfig.WebConfig, activeIPs map[string]bool)
 	return cfg.Normalized()
 }
 
-// Wildcard listeners only accept origins for addresses owned by this server.
-// Multi-interface listeners accept origins for every selected interface.
+// The startup origin set covers addresses owned by this server: wildcard
+// listeners include every local interface address, and multi-interface
+// listeners include every selected interface. Wildcard handlers additionally
+// accept IP-literal Host/Origin values on the listening port via
+// wildcardHostAllowed for addresses that are not on a local interface.
 // Resolve this once on startup, outside both HTTP handling and the GUI frame.
 func webAccessOrigins(cfg goconfig.WebConfig) (string, map[string]struct{}, error) {
 	origin, origins, _, err := webAccessOriginsList(cfg)
@@ -249,6 +254,32 @@ func webAccessOriginsList(cfg goconfig.WebConfig) (string, map[string]struct{}, 
 		publicURLs = append(publicURLs, cfg.OriginForHost(h))
 	}
 	return publicURLs[0], origins, publicURLs, nil
+}
+
+// wildcardHostAllowed accepts IP-literal Host headers for wildcard listeners.
+// A wildcard listener can be reached through addresses that are not present on
+// a local interface (userspace Tailscale/sing-box endpoints, port forwarding,
+// or interfaces added after startup), so the startup snapshot of local
+// interface addresses cannot enumerate every valid Host. DNS rebinding needs a
+// hostname, so allowing IP literals on the listening port keeps hostname
+// rebinding rejected while supporting those transports.
+func wildcardHostAllowed(scheme, host string, listenPort int) bool {
+	defaultPort := "80"
+	if scheme == "https" {
+		defaultPort = "443"
+	}
+	name := host
+	port := defaultPort
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		name, port = h, p
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		name = host[1 : len(host)-1]
+	}
+	if port != strconv.Itoa(listenPort) {
+		return false
+	}
+	ip := net.ParseIP(name)
+	return ip != nil && !ip.IsUnspecified() && !ip.IsMulticast()
 }
 
 func (w *webService) originLocked() string {

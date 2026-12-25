@@ -27,22 +27,24 @@ import (
 var webAssets embed.FS
 
 type webService struct {
-	mu            sync.Mutex
-	server        *Server
-	cfg           goconfig.WebConfig
-	publicOrigin  string
-	publicURLs    []string
-	origins       map[string]struct{}
-	http          *http.Server
-	listeners     []net.Listener
-	state         string
-	lastError     string
-	auth          webAuthStore
-	authPath      string
-	invites       map[uuid.UUID]webInvite
-	connections   map[*webConnection]string
-	attempts      int
-	attemptWindow time.Time
+	mu             sync.Mutex
+	lifecycleMu    sync.Mutex
+	server         *Server
+	cfg            goconfig.WebConfig
+	publicOrigin   string
+	publicURLs     []string
+	origins        map[string]struct{}
+	wildcardListen bool
+	http           *http.Server
+	listeners      []net.Listener
+	state          string
+	lastError      string
+	auth           webAuthStore
+	authPath       string
+	invites        map[uuid.UUID]webInvite
+	connections    map[*webConnection]string
+	attempts       int
+	attemptWindow  time.Time
 }
 
 // net.Conn carries the existing length-prefixed protocol. Each binary WebSocket
@@ -80,27 +82,69 @@ func (w *webService) configure(cfg goconfig.WebConfig) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.http != nil && (cfg.ListenAddress != w.cfg.ListenAddress || cfg.ListenPort != w.cfg.ListenPort || cfg.TLS != w.cfg.TLS || cfg.TLSCertFile != w.cfg.TLSCertFile || cfg.TLSKeyFile != w.cfg.TLSKeyFile) {
+	running := w.http != nil
+	previous := w.cfg
+	listenChanged := cfg.ListenAddress != previous.ListenAddress || cfg.ListenPort != previous.ListenPort
+	tlsChanged := cfg.TLS != previous.TLS || cfg.TLSCertFile != previous.TLSCertFile || cfg.TLSKeyFile != previous.TLSKeyFile
+	if running && tlsChanged {
+		w.mu.Unlock()
 		return errors.New("stop the Web service before changing its configuration")
 	}
-	// ConfigPath is owned by the target server. A remote command never saves the
-	// desktop's config or replaces unrelated settings from that server's file.
-	if w.server.ConfigPath != "" {
-		if err := goconfig.SaveWeb(w.server.ConfigPath, cfg); err != nil {
+	if !running || !listenChanged {
+		if err := w.saveConfig(cfg); err != nil {
+			w.mu.Unlock()
 			return err
 		}
+		w.cfg = cfg
+		if !running {
+			w.publicOrigin = ""
+			w.publicURLs = nil
+			w.origins = nil
+			w.wildcardListen = false
+		}
+		w.mu.Unlock()
+		return nil
+	}
+	// Switching the listening interface or port restarts a running listener
+	// instead of requiring a manual stop and start.
+	if err := w.saveConfig(cfg); err != nil {
+		w.mu.Unlock()
+		return err
 	}
 	w.cfg = cfg
-	if w.http == nil {
-		w.publicOrigin = ""
-		w.publicURLs = nil
-		w.origins = nil
+	w.mu.Unlock()
+	w.stopInstance(nil)
+	if err := w.startLocked(); err != nil {
+		// Keep the previous listener running when the new one cannot start.
+		w.mu.Lock()
+		w.cfg = previous
+		_ = w.saveConfig(previous)
+		w.mu.Unlock()
+		if restoreErr := w.startLocked(); restoreErr != nil {
+			return fmt.Errorf("%w; restoring previous listener failed: %v", err, restoreErr)
+		}
+		return err
 	}
 	return nil
 }
-func (w *webService) start() (err error) {
+
+// ConfigPath is owned by the target server. A remote command never saves the
+// desktop's config or replaces unrelated settings from that server's file.
+func (w *webService) saveConfig(cfg goconfig.WebConfig) error {
+	if w.server.ConfigPath == "" {
+		return nil
+	}
+	return goconfig.SaveWeb(w.server.ConfigPath, cfg)
+}
+func (w *webService) start() error {
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
+	return w.startLocked()
+}
+func (w *webService) startLocked() (err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	select {
@@ -122,6 +166,13 @@ func (w *webService) start() (err error) {
 		return err
 	}
 	effectiveCfg := filterActiveListenConfig(w.cfg, webActiveInterfaceIPs())
+	wildcardListen := false
+	for _, h := range effectiveCfg.ListenAddresses() {
+		if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+			wildcardListen = true
+			break
+		}
+	}
 	origin, origins, publicURLs, err := webAccessOriginsList(effectiveCfg)
 	if err != nil {
 		return err
@@ -174,7 +225,7 @@ func (w *webService) start() (err error) {
 		closeAll()
 		return err
 	}
-	w.publicOrigin, w.publicURLs, w.origins = origin, publicURLs, origins
+	w.publicOrigin, w.publicURLs, w.origins, w.wildcardListen = origin, publicURLs, origins, wildcardListen
 	h := &http.Server{Handler: w.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	w.http = h
 	w.listeners = listeners
@@ -197,7 +248,11 @@ func (w *webService) start() (err error) {
 	}
 	return nil
 }
-func (w *webService) stop() { w.stopInstance(nil) }
+func (w *webService) stop() {
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
+	w.stopInstance(nil)
+}
 func (w *webService) stopInstance(expected *http.Server) {
 	w.mu.Lock()
 	h := w.http
@@ -232,16 +287,22 @@ func (w *webService) cookieName() string {
 	}
 	return prefix + w.server.Build + "-" + w.auth.ID.String()
 }
+func (w *webService) hostAllowed(scheme, host string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, allowed := w.origins[scheme+"://"+host]; allowed {
+		return true
+	}
+	return w.wildcardListen && wildcardHostAllowed(scheme, host, w.cfg.ListenPort)
+}
 func (w *webService) sameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
-	w.mu.Lock()
-	expected := "http://" + r.Host
+	scheme := "http"
 	if r.TLS != nil {
-		expected = "https://" + r.Host
+		scheme = "https"
 	}
-	_, allowed := w.origins[origin]
-	w.mu.Unlock()
-	return allowed && origin == expected
+	expected := scheme + "://" + r.Host
+	return origin == expected && w.hostAllowed(scheme, r.Host)
 }
 func (w *webService) handler() http.Handler {
 	assets, _ := fs.Sub(webAssets, "webassets")
@@ -272,10 +333,7 @@ func (w *webService) handler() http.Handler {
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
 		rw.Header().Set("Referrer-Policy", "no-referrer")
 		rw.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-		w.mu.Lock()
-		_, allowed := w.origins[scheme+"://"+r.Host]
-		w.mu.Unlock()
-		if !allowed {
+		if !w.hostAllowed(scheme, r.Host) {
 			http.Error(rw, "unexpected host", 421)
 			return
 		}

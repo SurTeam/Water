@@ -3,6 +3,7 @@ package goserver
 import (
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 
@@ -171,5 +172,66 @@ func TestWebServiceIgnoresMissingSavedInterfacesOnStart(t *testing.T) {
 	filtered := filterActiveListenConfig(onlyMissing, map[string]bool{"127.0.0.1": true})
 	if filtered.ListenAddress != "127.0.0.1" {
 		t.Fatalf("expected fallback to 127.0.0.1, got %q", filtered.ListenAddress)
+	}
+}
+
+func TestWebWildcardAcceptsIPLiteralHosts(t *testing.T) {
+	cfg := goconfig.WebConfig{ListenAddress: "0.0.0.0", ListenPort: 8080}
+	origin, origins, _, err := webAccessOriginsList(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if origin == "" {
+		t.Fatal("missing wildcard origin")
+	}
+	wild := &webService{cfg: cfg, origins: origins, wildcardListen: true}
+	handler := wild.handler()
+	for _, tc := range []struct {
+		host string
+		want int
+	}{
+		{"100.64.1.2:8080", http.StatusOK},
+		{"[fd7a:115c:a1e0::1]:8080", http.StatusOK},
+		{"evil.example:8080", http.StatusMisdirectedRequest},
+		{"100.64.1.2:9090", http.StatusMisdirectedRequest},
+		{"0.0.0.0:8080", http.StatusMisdirectedRequest},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/", nil)
+		r.Host = tc.host
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		if rec.Code != tc.want {
+			t.Fatalf("Host %q: status %d, want %d", tc.host, rec.Code, tc.want)
+		}
+	}
+
+	r := httptest.NewRequest(http.MethodPost, "http://100.64.1.2:8080/api/pair", nil)
+	r.Host = "100.64.1.2:8080"
+	r.Header.Set("Origin", "http://100.64.1.2:8080")
+	if !wild.sameOrigin(r) {
+		t.Fatal("wildcard sameOrigin rejected IP-literal origin")
+	}
+	r.Header.Set("Origin", "http://evil.example:8080")
+	if wild.sameOrigin(r) {
+		t.Fatal("wildcard sameOrigin accepted foreign origin")
+	}
+
+	concrete := &webService{cfg: cfg, origins: origins, wildcardListen: false}
+	r2 := httptest.NewRequest(http.MethodGet, "http://100.64.1.2:8080/", nil)
+	r2.Host = "100.64.1.2:8080"
+	rec := httptest.NewRecorder()
+	concrete.handler().ServeHTTP(rec, r2)
+	if rec.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("concrete listener accepted unlisted Host: %d", rec.Code)
+	}
+
+	if !wildcardHostAllowed("http", "100.64.1.2", 80) || !wildcardHostAllowed("http", "100.64.1.2:80", 80) {
+		t.Fatal("default HTTP port should be accepted")
+	}
+	if wildcardHostAllowed("http", "100.64.1.2:81", 80) {
+		t.Fatal("wrong port should be rejected")
+	}
+	if wildcardHostAllowed("http", "localhost", 8080) || wildcardHostAllowed("http", "100.64.1.2", 8080) {
+		t.Fatal("non-matching default port should be rejected")
 	}
 }

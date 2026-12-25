@@ -1,11 +1,14 @@
 package goserver
 
 import (
-	"github.com/SurTeam/Water/internal/goconfig"
+	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
+
+	"github.com/SurTeam/Water/internal/goconfig"
 )
 
 func TestWebAutostartPreferenceKeepsPortAndRunningListener(t *testing.T) {
@@ -70,5 +73,75 @@ func TestWebAutostartPreferenceKeepsPortAndRunningListener(t *testing.T) {
 	}
 	if restarted.web.status().PublicURL != origin {
 		t.Fatal("restart changed saved address/port")
+	}
+}
+
+func TestWebConfigureRestartsRunningListener(t *testing.T) {
+	dir := t.TempDir()
+	reservation, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reservation.Addr().(*net.TCPAddr).Port
+	_ = reservation.Close()
+	cfg := goconfig.Default()
+	cfg.Shell.Program = "/bin/sh"
+	cfg.Web = goconfig.WebConfig{ListenAddress: "127.0.0.1", ListenPort: port}
+	s := NewWithConfig(filepath.Join(dir, "control.sock"), cfg)
+	s.ConfigPath = filepath.Join(dir, "config.json")
+	if err := goconfig.Save(s.ConfigPath, s.Config); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.web.start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	oldListener := s.web.listeners[0]
+
+	// Switching the listening interface restarts the listener automatically.
+	next := s.web.config()
+	next.ListenAddress = "0.0.0.0"
+	if err := s.web.configure(next); err != nil {
+		t.Fatalf("configure while running: %v", err)
+	}
+	if st := s.web.status(); st.State != "running" || len(s.web.listeners) == 0 || s.web.listeners[0] == oldListener {
+		t.Fatalf("listener did not restart: %+v", st)
+	}
+	saved, err := goconfig.Load(s.ConfigPath)
+	if err != nil || saved.Web.ListenAddress != "0.0.0.0" {
+		t.Fatalf("saved Web=%+v err=%v", saved.Web, err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/", nil)
+	req.Host = "100.64.1.2:" + strconv.Itoa(port)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wildcard IP-literal Host status=%d", resp.StatusCode)
+	}
+
+	// A new listener that cannot bind restores the previous running listener.
+	occupied, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	busyPort := occupied.Addr().(*net.TCPAddr).Port
+	bad := s.web.config()
+	bad.ListenPort = busyPort
+	if err := s.web.configure(bad); err == nil {
+		t.Fatal("occupied port accepted")
+	}
+	if st := s.web.status(); st.State != "running" || st.ListenAddress != net.JoinHostPort("0.0.0.0", strconv.Itoa(port)) {
+		t.Fatalf("previous listener not restored: %+v", st)
+	}
+	if s.web.config().ListenPort != port {
+		t.Fatal("failed configure changed active port")
+	}
+	saved, err = goconfig.Load(s.ConfigPath)
+	if err != nil || saved.Web.ListenPort != port || saved.Web.ListenAddress != "0.0.0.0" {
+		t.Fatalf("failed configure did not restore saved Web=%+v err=%v", saved.Web, err)
 	}
 }
