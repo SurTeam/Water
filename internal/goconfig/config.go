@@ -107,6 +107,7 @@ type UIConfig struct {
 	SidebarWorkspaceRowWidth        float32 `json:"sidebar_workspace_row_width"`
 	Language                        string  `json:"language"`
 	SidebarVisible                  bool    `json:"sidebar_visible"`
+	SidebarShowWorkspaceSubtitle    bool    `json:"sidebar_show_workspace_subtitle"`
 	SidebarShowAgentCount           bool    `json:"sidebar_show_agent_count"`
 	DimInactivePanes                bool    `json:"dim_inactive_panes"`
 	TabBarVerticalWheelScroll       bool    `json:"tab_bar_vertical_wheel_scroll"`
@@ -281,20 +282,20 @@ func Default() AppConfig {
 		},
 		UI: UIConfig{
 			SystemNotifications: true, AgentLongRunNotificationSeconds: 600, ShellLongRunNotificationSeconds: 300,
-			SidebarAgentMode: "workspace", SidebarHostFontSize: 12, SidebarWorkspaceFontSize: 12, SidebarAgentFontSize: 12,
+			SidebarAgentMode: "workspace", SidebarHostFontSize: 11, SidebarWorkspaceFontSize: 11.5, SidebarAgentFontSize: 11,
 			SidebarRemoteButtonHeight: 30, SidebarRemoteButtonFontSize: 12, SidebarWorkspaceButtonHeight: 30, SidebarWorkspaceButtonFontSize: 12,
 			SidebarHostAlignment: "center", SidebarWorkspaceAlignment: "center", SidebarAgentAlignment: "center",
 			SidebarHostRowWidth: 1, SidebarWorkspaceRowWidth: 1,
 			Language:       "en",
-			SidebarVisible: true, SidebarShowAgentCount: true, DimInactivePanes: true,
+			SidebarVisible: true, SidebarShowWorkspaceSubtitle: true, SidebarShowAgentCount: true, DimInactivePanes: true,
 			SidebarMinWidth: 170, SidebarMaxWidth: 420, SidebarResizeHandleWidth: 6,
-			TitlebarHeight: 36, TabHeight: 24, SidebarHeaderHeight: 24,
-			WindowPadding: 10, SidebarMargin: 6, SidebarCardGap: 8, SidebarCardPadding: 8,
+			TitlebarHeight: 36, TabHeight: 24, SidebarHeaderHeight: 52,
+			WindowPadding: 10, SidebarMargin: 10, SidebarCardGap: 6, SidebarCardPadding: 8,
 			SidebarRowPadding: 12, TitlebarPadding: 10, TitlebarGap: 8, TabGap: 5, TabPadding: 12,
-			WindowCornerRadius: 16, SidebarCardRadius: 14, SidebarWorkspaceRadius: 8,
-			SidebarAgentRowGap: 3, SidebarAgentPadding: 6, SidebarHostHeaderHeight: 28,
+			WindowCornerRadius: 16, SidebarCardRadius: 6, SidebarWorkspaceRadius: 9,
+			SidebarAgentRowGap: 2, SidebarAgentPadding: 6, SidebarHostHeaderHeight: 24,
 			SidebarHostWorkspaceGap: 8, SidebarAgentRowWidth: .8,
-			SidebarWorkspaceRowPadding: 10, SidebarAgentRowPadding: 10, SidebarAgentRowHeight: 28,
+			SidebarWorkspaceRowPadding: 10, SidebarAgentRowPadding: 6, SidebarAgentRowHeight: 28,
 			SidebarWorkspaceGap: 4,
 			SidebarWidth:        244,
 			PanePadding:         2,

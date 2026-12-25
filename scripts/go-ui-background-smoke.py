@@ -205,7 +205,7 @@ def main():
         parser.error("background steps must contain 1..20 durations between 0 and 600 seconds")
     hold_gui_lock()
     root = Path(__file__).resolve().parent.parent
-    water = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water"))
+    water = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water-dev"))
     directory = Path(tempfile.mkdtemp(prefix="water-background.", dir="/tmp"))
     socket = str(directory / "water.sock")
     supervisor_socket = str(directory / "pty-supervisor.sock")

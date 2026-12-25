@@ -131,6 +131,7 @@
     "tab_max_title_length": 32,
     "font_size": 14.0,
     "sidebar_visible": true,
+    "sidebar_show_workspace_subtitle": true,
     "sidebar_show_agent_count": true,
     "dim_inactive_panes": true,
     "tab_bar_vertical_wheel_scroll": false,

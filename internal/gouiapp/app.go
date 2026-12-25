@@ -47,15 +47,50 @@ func (values *stringListFlag) Set(value string) error {
 // testUnfocusedStartup is set once at process start when WATER_TEST_UNFOCUSED=1.
 var testUnfocusedStartup = os.Getenv("WATER_TEST_UNFOCUSED") == "1"
 
+func isIsolatedTestLaunch() bool {
+	return os.Getenv("WATER_TEST_INSTANCE") != "" || testUnfocusedStartup
+}
+
+func requestExistingGUINewWindow(socket string) error {
+	client := goclient.New(socket)
+	info, err := client.Inspect(300 * time.Millisecond)
+	if err != nil || info.UISessions <= 0 {
+		return errors.New("no running GUI session")
+	}
+	session, err := client.OpenSession()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = session.Close() }()
+	return session.CallTimeout("ui.menu", map[string]any{"action": "new-window"}, nil, 3*time.Second)
+}
+
+func launchDetachedGUI(arguments []string) error {
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args := append([]string{"--foreground"}, arguments...)
+	cmd := exec.Command(executable, args...)
+	cmd.Env = os.Environ()
+	detachCommand(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
 func Run(arguments []string, buildVariant string) error {
 	var socket string
 	var configPath string
+	var foreground bool
 	var sshDestinations stringListFlag
 	flags := flag.NewFlagSet("water", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	flags.StringVar(&socket, "socket", "", "Unix control socket (compatibility alias)")
 	flags.StringVar(&socket, "control-socket", "", "Unix control socket")
 	flags.StringVar(&configPath, "config", goconfig.ConfiguredLoadPath(buildVariant), "Water config JSON")
+	flags.BoolVar(&foreground, "foreground", false, "run GUI in the foreground (used by app bundles and tests)")
 	flags.Var(&sshDestinations, "ssh", "SSH destination to add to this window (may be repeated)")
 	if err := flags.Parse(arguments); err != nil {
 		return err
@@ -66,6 +101,21 @@ func Run(arguments []string, buildVariant string) error {
 		return fmt.Errorf("config: %w", err)
 	}
 	socket = resolveGUISocket(socket, cfg, buildVariant)
+
+	// When invoked interactively from a terminal (not in isolated tests or
+	// --foreground mode), act as a one-shot launcher: ask an already-running
+	// GUI to open a new window, or spawn a detached GUI process so Ctrl-C in
+	// the terminal cannot kill Water.
+	if !foreground && !isIsolatedTestLaunch() {
+		if len(sshDestinations) == 0 {
+			if err := requestExistingGUINewWindow(socket); err == nil {
+				return nil
+			}
+		}
+		if shouldDetachFromTerminal() {
+			return launchDetachedGUI(arguments)
+		}
+	}
 
 	return runWindowWithConnections(socket, configPath, cfg, buildVariant, sshDestinations)
 }
@@ -109,12 +159,13 @@ func runWindowWithConnections(socket, configPath string, cfg goconfig.AppConfig,
 		if err != nil {
 			return err
 		}
-		args := []string{"--control-socket", socket, "--config", configPath}
+		args := []string{"--foreground", "--control-socket", socket, "--config", configPath}
 		for _, destination := range sshDestinations {
 			args = append(args, "--ssh", destination)
 		}
 		command := exec.Command(executable, args...)
 		command.Env = os.Environ()
+		detachCommand(command)
 		if err := command.Start(); err != nil {
 			return err
 		}

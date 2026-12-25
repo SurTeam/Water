@@ -38,8 +38,8 @@ def main():
     parser.add_argument("--ssh",action="store_true")
     parser.add_argument("--workspace-close-only",action="store_true")
     args=parser.parse_args()
-    binary=os.environ.get("WATER_BIN",str(root/"target/go-ui-smoke/water"))
-    server_binary=os.environ.get("WATER_SERVER_BIN",str(root/"target/go-ui-smoke/water-server"))
+    binary=os.environ.get("WATER_BIN",str(root/"target/go-ui-smoke/water-dev"))
+    server_binary=os.environ.get("WATER_SERVER_BIN",str(root/"target/go-ui-smoke/water-srv-dev"))
     directory=Path(tempfile.mkdtemp(prefix="water-web-browser.",dir="/tmp"))
     cert,key=helpers.certificate(directory)
     with socket.socket() as reserve:

@@ -19,7 +19,7 @@ args = parser.parse_args()
 version = (root / "VERSION").read_text().strip()
 run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
 directory = root / "target/test-runs" / run_id
-binary = directory / "bin/water-test-gui"
+binary = directory / "bin/water-dev"
 server = directory / "bin/water-srv-dev"
 go_packages = ["./cmd/...", "./internal/...", "./scripts/...", "./tests/..."]
 if args.profile == "formal":

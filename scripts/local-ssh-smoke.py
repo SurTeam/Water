@@ -81,18 +81,18 @@ try:
     server_config=directory/"server.json"
     server_config.write_text(json.dumps({"shell":{"program":shell,"args":["-f"]},"server":{"detached":False}}))
     server_log=(directory/"server.log").open("w")
-    server=subprocess.Popen([str(root/"target/go-ui-smoke/water-server"),"--socket",remote_socket,"--config",str(server_config)],stdout=server_log,stderr=subprocess.STDOUT)
+    server=subprocess.Popen([str(root/"target/go-ui-smoke/water-srv-dev"),"--socket",remote_socket,"--config",str(server_config)],stdout=server_log,stderr=subprocess.STDOUT)
     deadline=time.monotonic()+5
     while not Path(remote_socket).exists() and time.monotonic()<deadline:
         if server.poll() is not None: raise RuntimeError((directory/"server.log").read_text())
         time.sleep(.025)
     environment=os.environ.copy()
-    environment.update(WATER_TEST_SSH_DESTINATION=alias,WATER_SSH_CONFIG=str(client_config),WATER_REMOTE_CONTROL_SOCKET=remote_socket,WATER_REMOTE_SERVER_COMMAND=str(root/"target/go-ui-smoke/water-server"))
+    environment.update(WATER_TEST_SSH_DESTINATION=alias,WATER_SSH_CONFIG=str(client_config),WATER_REMOTE_CONTROL_SOCKET=remote_socket,WATER_REMOTE_SERVER_COMMAND=str(root/"target/go-ui-smoke/water-srv-dev"))
     tested=subprocess.run(["go","test","-race","./internal/goui","-run","TestSSHManagedReconnect","-v","-count=1","-timeout","40s"],cwd=root,env=environment,text=True,capture_output=True,timeout=45)
     if tested.returncode: raise RuntimeError(tested.stdout+tested.stderr)
     print(tested.stdout,end="")
     if options.gui:
-        water=str(root/"target/go-ui-smoke/water")
+        water=str(root/"target/go-ui-smoke/water-dev")
         local_socket=str(directory/"gui.sock")
         gui_config=directory/"gui.json"
         gui_config.write_text(json.dumps({"startup":{"default_cwd":str(directory)},"shell":{"program":shell,"args":["-f"]},"server":{"detached":False,"detach_on_quit":False},"ui":{"sidebar_agent_mode":"split"}}))
@@ -135,7 +135,7 @@ try:
     print(json.dumps({"result":"PASS","port":port,"owned_sshd_pid":daemon.pid,"artifacts":str(directory)}))
 finally:
     if gui is not None:
-        subprocess.run([str(root/"target/go-ui-smoke/water"),"ctl","--socket",local_socket,"server","shutdown"],capture_output=True,timeout=3)
+        subprocess.run([str(root/"target/go-ui-smoke/water-dev"),"ctl","--socket",local_socket,"server","shutdown"],capture_output=True,timeout=3)
         if gui.poll() is None:gui.terminate()
         try:gui.wait(timeout=5)
         except subprocess.TimeoutExpired:gui.kill();gui.wait()
@@ -143,7 +143,7 @@ finally:
     if master_path and Path(master_path).exists():
         subprocess.run(["ssh","-F",str(client_config),"-S",master_path,"-O","exit",alias],capture_output=True,timeout=3)
     if server is not None:
-        subprocess.run([str(root/"target/go-ui-smoke/water"),"ctl","--socket",str(directory/"remote.sock"),"server","shutdown"],capture_output=True,timeout=3)
+        subprocess.run([str(root/"target/go-ui-smoke/water-dev"),"ctl","--socket",str(directory/"remote.sock"),"server","shutdown"],capture_output=True,timeout=3)
         if server.poll() is None: server.terminate()
         server.wait(timeout=5)
     if server_log: server_log.close()

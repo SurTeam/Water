@@ -1106,6 +1106,8 @@ func (w *EbitengineWindow) saveSettings(c *WorkspaceClient) {
 			c.settingsStore.saving.Store(false)
 		}
 		result <- settingsSave{cfg, err}
+		w.Invalidate()
+		ebiten.ScheduleFrame()
 	}()
 }
 func (w *EbitengineWindow) connectRemote(c *WorkspaceClient) {
@@ -1154,6 +1156,8 @@ func (w *EbitengineWindow) connectRemote(c *WorkspaceClient) {
 			c.remoteClearEditor = true
 		}
 		c.connectionMu.Unlock()
+		w.Invalidate()
+		ebiten.ScheduleFrame()
 	}()
 }
 

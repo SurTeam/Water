@@ -60,6 +60,8 @@ func (w *EbitengineWindow) menuAction(action string) {
 		return
 	}
 	switch action {
+	case "new-window":
+		w.startNewWindow()
 	case "check-updates":
 		w.updateAction("open")
 	case "hide-window":

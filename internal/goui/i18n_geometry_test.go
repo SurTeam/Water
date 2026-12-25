@@ -15,6 +15,9 @@ func TestAllSettingsHaveChineseLabels(t *testing.T) {
 		if field.group == "Startup" && legacyPixelField(field.name) {
 			t.Fatalf("legacy pixel control exposed: %s", field.name)
 		}
+		if field.group == "UI" && legacySidebarField(field.name) {
+			t.Fatalf("legacy sidebar control exposed: %s", field.name)
+		}
 		translated := localizedField("zh-Hans", field)
 		if translated == field.label {
 			t.Errorf("missing translation for %s.%s", field.group, field.name)

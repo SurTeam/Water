@@ -244,6 +244,17 @@ func workspaceMonogram(title string) string {
 	return strings.ToUpper(string(runes[:1]))
 }
 
+func workspaceCardTextRects(card image.Rectangle, textMinX, textMaxX int, showSubtitle bool, vertPad, titleExtra, centeredPad int) (titleRect, subRect image.Rectangle) {
+	maxX := max(textMinX, textMaxX)
+	if !showSubtitle {
+		return image.Rect(textMinX, card.Min.Y+centeredPad, maxX, card.Max.Y-centeredPad), image.Rectangle{}
+	}
+	midY := card.Min.Y + card.Dy()/2
+	titleRect = image.Rect(textMinX, card.Min.Y+vertPad, maxX, midY+titleExtra)
+	subRect = image.Rect(textMinX, midY, maxX, card.Max.Y-vertPad)
+	return titleRect, subRect
+}
+
 var remoteHostPalette = []color.NRGBA{
 	{R: 0xe0, G: 0xa4, B: 0x58, A: 0xff}, // warm amber
 	{R: 0xb5, G: 0x89, B: 0xe6, A: 0xff}, // violet
@@ -651,7 +662,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	nativeRect(dst, r, bg)
 	nativeRect(dst, image.Rect(r.Max.X-1, r.Min.Y, r.Max.X, r.Max.Y), hairline)
 
-	padX := w.dp(10)
+	padX := w.dp(float64(u.SidebarMargin))
 	hosts := w.hosts()
 	hostPalette := buildHostPalette(hosts, t)
 	activeID := w.multi.ActiveConnectionID()
@@ -679,7 +690,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 
 	sectionsTop := r.Min.Y + w.dp(6)
 	sectionsBottom := max(sectionsTop, footerTop-w.dp(8))
-	sepGap := w.dp(8)
+	sepGap := w.dp(float64(u.SidebarHostWorkspaceGap))
 
 	drawOverflowIndicators := func(secRect image.Rectangle, scroll, maxScroll int, sectionName string) {
 		if secRect.Empty() || maxScroll <= 0 {
@@ -716,7 +727,8 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	}
 
 	// Pre-layout Host switcher pills to measure Hosts content height.
-	pillH := w.dp(24)
+	pillH := w.dp(float64(u.SidebarHostHeaderHeight))
+	pillRadius := w.dp(float64(u.SidebarCardRadius))
 	pillGap := w.dp(4)
 	maxX := r.Max.X - padX
 
@@ -750,7 +762,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	py := 0
 	for i := range pills {
 		pill := &pills[i]
-		tw := w.measureUIText(u.UIFontFamily, 11, true, pill.label)
+		tw := w.measureUIText(u.UIFontFamily, float64(u.SidebarHostFontSize), true, pill.label)
 		pw := tw + w.dp(16)
 		if pill.offline {
 			pw += w.dp(10)
@@ -931,12 +943,13 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 	if sectionW < w.dp(190) {
 		cols = 1
 	}
-	cardGap := w.dp(6)
-	cardH := w.dp(52)
+	cardGap := w.dp(float64(u.SidebarCardGap))
+	cardH := w.dp(float64(u.SidebarHeaderHeight))
+	cardRadius := w.dp(float64(u.SidebarWorkspaceRadius))
 	sectionHdrH := w.dp(22)
 	hdrPad := w.dp(4)
-	agentRowH := w.dp(28)
-	agentRowGap := w.dp(2)
+	agentRowH := w.dp(float64(u.SidebarAgentRowHeight))
+	agentRowGap := w.dp(float64(u.SidebarAgentRowGap))
 	sectionGap := w.dp(10)
 
 	wsHeaderH := sectionHdrH + hdrPad
@@ -1041,16 +1054,16 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		borderW := max(1, w.dp(1))
 		if pill.kind != "all" {
 			if selected {
-				w.roundBordered(hostsImg, pr, w.dp(6), borderW, mixColor(bg, pill.color, .75), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
+				w.roundBordered(hostsImg, pr, pillRadius, borderW, mixColor(bg, pill.color, .75), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
 			} else if w.mouse.In(pr) && pr.Overlaps(hostsRect) {
-				w.roundBordered(hostsImg, pr, w.dp(6), borderW, mixColor(bg, pill.color, .45), mixColor(bg, fg, .06))
+				w.roundBordered(hostsImg, pr, pillRadius, borderW, mixColor(bg, pill.color, .45), mixColor(bg, fg, .06))
 			} else {
-				w.roundBordered(hostsImg, pr, w.dp(6), borderW, mixColor(bg, pill.color, .28), configColor(t.SidebarConnectionBackground, 0x1f1f22))
+				w.roundBordered(hostsImg, pr, pillRadius, borderW, mixColor(bg, pill.color, .28), configColor(t.SidebarConnectionBackground, 0x1f1f22))
 			}
 		} else if selected {
-			w.roundBordered(hostsImg, pr, w.dp(6), borderW, configColor(t.SidebarConnectionActiveBorder, 0x44444d), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
+			w.roundBordered(hostsImg, pr, pillRadius, borderW, configColor(t.SidebarConnectionActiveBorder, 0x44444d), configColor(t.SidebarConnectionActiveBackground, 0x2a2a2f))
 		} else if w.mouse.In(pr) && pr.Overlaps(hostsRect) {
-			w.round(hostsImg, pr, w.dp(6), mixColor(bg, fg, .06))
+			w.round(hostsImg, pr, pillRadius, mixColor(bg, fg, .06))
 		}
 		labelMinX := pr.Min.X + w.dp(7)
 		labelMaxX := pr.Max.X - w.dp(7)
@@ -1072,7 +1085,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 		} else if pill.kind != "all" {
 			lblClr = mixColor(fg, pill.color, .35)
 		}
-		w.sidebarLabel(hostsImg, c, image.Rect(labelMinX, pr.Min.Y, max(labelMinX, labelMaxX), pr.Max.Y), pill.label, 11, lblClr, selected, "left")
+		w.sidebarLabel(hostsImg, c, image.Rect(labelMinX, pr.Min.Y, max(labelMinX, labelMaxX), pr.Max.Y), pill.label, u.SidebarHostFontSize, lblClr, selected, "left")
 		w.hit(c, pr, hitSidebarHostFilter, pill.id, pill.kind)
 		if pill.remote {
 			dr := image.Rect(pr.Max.X-w.dp(18), pr.Min.Y, pr.Max.X-w.dp(2), pr.Max.Y)
@@ -1162,53 +1175,53 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 			if w.drag != nil && w.drag.kind == hitWorkspace && w.drag.moved && w.drag.hit.ID == item.ws.ID && w.drag.hit.Label == item.host.entry.ID.String() {
 				cardBg = mixColor(cardBg, bg, .40)
 			}
-			w.roundBordered(wsImg, card, w.dp(9), max(1, w.dp(1)), cardBorder, cardBg)
+			w.roundBordered(wsImg, card, cardRadius, max(1, w.dp(1)), cardBorder, cardBg)
 
 			// Left monogram icon tile tinted with the host's distinct color.
-			iconSize := w.dp(24)
+			iconSize := min(w.dp(24), max(w.dp(14), card.Dy()-w.dp(10)))
 			iconRect := image.Rect(card.Min.X+w.dp(7), card.Min.Y+(card.Dy()-iconSize)/2, card.Min.X+w.dp(7)+iconSize, card.Min.Y+(card.Dy()+iconSize)/2)
 			iconBg := mixColor(cardBg, hostClr, .20)
 			w.round(wsImg, iconRect, w.dp(6), iconBg)
 			w.centeredLabel(wsImg, c, iconRect, workspaceMonogram(item.ws.Title), 10.5, hostClr, true)
 
-			// Right side: bold high-contrast title on top, subtitle (tabs + host tag) below.
+			// Right side: bold high-contrast title on top, optional subtitle (tabs + host tag) below.
 			textMinX := iconRect.Max.X + w.dp(7)
 			textMaxX := card.Max.X - w.dp(6)
 			if item.offline {
 				textMaxX -= w.dp(8)
 			}
-			midY := card.Min.Y + card.Dy()/2
-			titleRect := image.Rect(textMinX, card.Min.Y+w.dp(5), max(textMinX, textMaxX), midY+w.dp(1))
 			titleClr := mixColor(cardBg, fg, .94)
 			if item.selected {
 				titleClr = fg
 			}
-			w.sidebarLabel(wsImg, c, titleRect, item.ws.Title, 11.5, titleClr, true, "left")
+			titleRect, subRect := workspaceCardTextRects(card, textMinX, textMaxX, u.SidebarShowWorkspaceSubtitle, w.dp(5), w.dp(1), w.dp(4))
+			w.sidebarLabel(wsImg, c, titleRect, item.ws.Title, u.SidebarWorkspaceFontSize, titleClr, true, "left")
 
-			// Subtitle: tab count + running agents + host distinction in All mode.
-			tabCount := len(item.ws.Tabs)
-			subText := c.trf("%d tabs", tabCount)
-			if tabCount == 1 {
-				subText = c.tr("1 tab")
-			} else if tabCount == 0 {
-				subText = c.tr("0 tabs")
-			}
-			if u.SidebarShowAgentCount && item.runningAgents > 0 {
-				subText += fmt.Sprintf(" · %d", item.runningAgents)
-			}
-			if inAllMode {
-				hostLabel := c.tr("Local")
-				if item.host.entry.Kind == "remote" {
-					hostLabel = item.host.entry.Name
+			if u.SidebarShowWorkspaceSubtitle {
+				// Subtitle: tab count + running agents + host distinction in All mode.
+				tabCount := len(item.ws.Tabs)
+				subText := c.trf("%d tabs", tabCount)
+				if tabCount == 1 {
+					subText = c.tr("1 tab")
+				} else if tabCount == 0 {
+					subText = c.tr("0 tabs")
 				}
-				subText += " · " + hostLabel
+				if u.SidebarShowAgentCount && item.runningAgents > 0 {
+					subText += fmt.Sprintf(" · %d", item.runningAgents)
+				}
+				if inAllMode {
+					hostLabel := c.tr("Local")
+					if item.host.entry.Kind == "remote" {
+						hostLabel = item.host.entry.Name
+					}
+					subText += " · " + hostLabel
+				}
+				subClr := muted
+				if item.offline {
+					subClr = configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
+				}
+				w.sidebarLabel(wsImg, c, subRect, subText, 9.5, subClr, false, "left")
 			}
-			subRect := image.Rect(textMinX, midY, max(textMinX, textMaxX), card.Max.Y-w.dp(5))
-			subClr := muted
-			if item.offline {
-				subClr = configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
-			}
-			w.sidebarLabel(wsImg, c, subRect, subText, 9.5, subClr, false, "left")
 
 			// Show status indicator dot only on connection error / offline state.
 			if item.offline && wsImg != nil {
@@ -1340,7 +1353,7 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 							rowBg = mixColor(bg, fg, .04)
 						}
 						if rowBg.A > 0 {
-							w.round(agentsImg, row, w.dp(7), rowBg)
+							w.round(agentsImg, row, min(cardRadius, agentRowH/2), rowBg)
 						}
 						w.drawGroupedAgentRow(c, agentsImg, row, it, groupKind, inAllMode, bg, fg, muted, subtle, accent)
 						if it.managedID != uuid.Nil {
@@ -1395,7 +1408,8 @@ func (w *EbitengineWindow) drawSidebar(c *WorkspaceClient, dst *ebiten.Image, r 
 }
 
 func (w *EbitengineWindow) drawGroupedAgentRow(c *WorkspaceClient, dst *ebiten.Image, row image.Rectangle, it sidebarAgentItem, groupKind string, inAllMode bool, bg, fg, muted, subtle, accent color.NRGBA) {
-	t := c.currentConfig().Theme
+	cfg := c.currentConfig()
+	u, t := cfg.UI, cfg.Theme
 	a := it.agent
 	statusColor := configColor(t.AgentColors[a.kind], 0x8eaeed)
 	if a.profile != nil && a.profile.Color != "" {
@@ -1414,11 +1428,12 @@ func (w *EbitengineWindow) drawGroupedAgentRow(c *WorkspaceClient, dst *ebiten.I
 	}
 
 	// Left status icon.
-	icon := agentStatusIconBounds(row, w.dp(6), w.dp(15))
+	rowPad := min(w.dp(float64(u.SidebarAgentRowPadding)), max(0, row.Dx()/8))
+	icon := agentStatusIconBounds(row, rowPad, w.dp(15))
 	drawAgentStatusIcon(dst, icon, effStatus, statusColor, w.scale)
 
 	// Right-side badge/metadata.
-	rightPad := w.dp(6)
+	rightPad := rowPad
 	rightMinX := row.Max.X - rightPad
 	switch groupKind {
 	case "needs":
@@ -1428,7 +1443,7 @@ func (w *EbitengineWindow) drawGroupedAgentRow(c *WorkspaceClient, dst *ebiten.I
 			tagText = c.tr("Error")
 			tagClr = configColor(t.SidebarConnectionOfflineColor, 0xef7d83)
 		}
-		tw := w.measureUIText(c.currentConfig().UI.UIFontFamily, 9.5, false, tagText)
+		tw := w.measureUIText(u.UIFontFamily, 9.5, false, tagText)
 		tagW := min(w.dp(76), tw+w.dp(12))
 		tagRect := image.Rect(row.Max.X-rightPad-tagW, row.Min.Y, row.Max.X-rightPad, row.Max.Y)
 		if dst != nil {
@@ -1479,7 +1494,7 @@ func (w *EbitengineWindow) drawGroupedAgentRow(c *WorkspaceClient, dst *ebiten.I
 	if it.focused {
 		nameClr = fg
 	}
-	w.sidebarLabel(dst, c, nameRect, a.label, 11, nameClr, it.focused, "left")
+	w.sidebarLabel(dst, c, nameRect, a.label, u.SidebarAgentFontSize, nameClr, it.focused, "left")
 }
 
 func sidebarRowWidth(r image.Rectangle, width float32) image.Rectangle {

@@ -154,6 +154,9 @@ func (c *WorkspaceClient) openSettingsConfig(cfg goconfig.AppConfig) {
 			if group == "Startup" && legacyPixelField(field.Name) {
 				continue
 			}
+			if group == "UI" && legacySidebarField(field.Name) {
+				continue
+			}
 			if group == "Server" && (field.Name == "Detached" || field.Name == "DetachOnQuit") {
 				continue
 			}
@@ -290,12 +293,20 @@ func settingsLabel(name string) string {
 		return "Copy"
 	case "TabMaxTitleLength":
 		return "Maximum tab title characters"
+	case "SidebarShowWorkspaceSubtitle":
+		return "Show workspace subtitle"
 	case "SidebarHeaderHeight":
-		return "Workspace row height"
-	case "SidebarRowPadding":
-		return "Host row padding"
-	case "SidebarAgentPadding":
-		return "Agent list padding"
+		return "Workspace card height"
+	case "SidebarHostHeaderHeight":
+		return "Host pill height"
+	case "SidebarHostWorkspaceGap":
+		return "Sidebar section gap"
+	case "SidebarCardRadius":
+		return "Host pill corner radius"
+	case "SidebarCardGap":
+		return "Workspace card gap"
+	case "SidebarWorkspaceRadius":
+		return "Workspace card radius"
 	case "DefaultColumns":
 		return "New terminal columns"
 	case "DefaultLines":
@@ -485,7 +496,17 @@ func (c *WorkspaceClient) pollSettingsSave() {
 		}
 		c.runtimeConfig = &result.cfg
 		group, focus := c.settings.group, c.settings.focus
+		var savedScroll, savedScrollRow int
+		var savedOffset float64
+		if w := c.native.Load(); w != nil {
+			v := w.view(c)
+			savedScroll, savedScrollRow, savedOffset = v.settingsScroll, v.settingsScrollRow, v.settingsOffset
+		}
 		c.openSettingsConfig(result.cfg)
+		if w := c.native.Load(); w != nil {
+			v := w.view(c)
+			v.settingsScroll, v.settingsScrollRow, v.settingsOffset = savedScroll, savedScrollRow, savedOffset
+		}
 		c.settings.group, c.settings.focus = group, focus
 		c.settings.message = "Settings saved"
 	default:

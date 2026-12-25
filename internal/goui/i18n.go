@@ -209,18 +209,18 @@ var chineseFields = map[string]string{
 	"DefaultColumns": "新终端列数", "DefaultLines": "新终端行数", "ScrollbackLines": "滚动历史行数", "InactiveScrollbackLines": "非活动终端历史行数",
 	"FontFamily": "字体", "FontSize": "字号", "LineHeight": "行高",
 	"Ligatures": "字体连字", "Hyperlinks": "超链接", "HyperlinkCommandClick": "按 Command 点击超链接", "RemoteHyperlinkAutoDownload": "自动下载远程链接文件", "HyperlinkDownloadDirectory": "链接文件下载目录",
-	"SidebarVisible": "显示侧栏", "SidebarShowAgentCount": "显示 Agent 数量", "DimInactivePanes": "调暗非活动窗格", "TabBarVerticalWheelScroll": "标签栏支持纵向滚轮",
+	"SidebarVisible": "显示侧栏", "SidebarShowWorkspaceSubtitle": "显示工作区标签页信息", "SidebarShowAgentCount": "显示 Agent 数量", "DimInactivePanes": "调暗非活动窗格", "TabBarVerticalWheelScroll": "标签栏支持纵向滚轮",
 	"WorkspaceNavigationAcrossHosts": "跨主机切换工作区", "SidebarMinWidth": "侧栏最小宽度", "SidebarMaxWidth": "侧栏最大宽度", "SidebarResizeHandleWidth": "侧栏缩放手柄宽度",
-	"TitlebarHeight": "标题栏高度", "TabHeight": "标签页高度", "SidebarHeaderHeight": "工作区行高", "WindowPadding": "窗口内边距", "SidebarSurfaceMargin": "侧栏外边距",
+	"TitlebarHeight": "标题栏高度", "TabHeight": "标签页高度", "SidebarHeaderHeight": "工作区卡片高度", "WindowPadding": "窗口内边距", "SidebarSurfaceMargin": "侧栏外边距",
 	"SystemNotifications": "系统通知", "AgentLongRunNotificationSeconds": "Agent 长时间运行通知阈值（秒）", "ShellLongRunNotificationSeconds": "后台 Shell 命令通知阈值（秒）",
 	"SidebarAgentMode": "Agent 展示模式", "ChatDefaultAgent": "默认对话 Agent", "Not installed": "未安装", "SidebarHostFontSize": "主机字号", "SidebarWorkspaceFontSize": "工作区字号", "SidebarAgentFontSize": "Agent 字号",
 	"SidebarHostAlignment": "主机文字对齐", "SidebarWorkspaceAlignment": "工作区文字对齐", "SidebarAgentAlignment": "Agent 文字对齐",
 	"SidebarHostRowWidth": "主机行宽比例", "SidebarWorkspaceRowWidth": "工作区行宽比例",
-	"SidebarAgentRowGap": "Agent 行间距", "SidebarAgentPadding": "Agent 列表内边距", "SidebarHostHeaderHeight": "主机标题高度", "SidebarHostWorkspaceGap": "主机与工作区间距", "SidebarAgentRowWidth": "Agent 行宽比例",
+	"SidebarAgentRowGap": "Agent 行间距", "SidebarAgentPadding": "Agent 列表内边距", "SidebarHostHeaderHeight": "主机标签高度", "SidebarHostWorkspaceGap": "侧栏分区间距", "SidebarAgentRowWidth": "Agent 行宽比例",
 	"SidebarWorkspaceRowPadding": "工作区行内边距", "SidebarAgentRowPadding": "Agent 行内边距", "SidebarAgentRowHeight": "Agent 行高", "SidebarWorkspaceGap": "工作区间距",
-	"SidebarMargin": "侧栏边距", "SidebarCardGap": "侧栏卡片间距", "SidebarCardPadding": "侧栏卡片内边距", "SidebarRowPadding": "主机行内边距",
+	"SidebarMargin": "侧栏边距", "SidebarCardGap": "工作区卡片间距", "SidebarCardPadding": "侧栏卡片内边距", "SidebarRowPadding": "主机行内边距",
 	"TitlebarPadding": "标题栏内边距", "TitlebarGap": "标题栏控件间距", "TabGap": "标签页间距", "TabPadding": "标签页内边距", "WindowCornerRadius": "窗口圆角",
-	"SidebarCardRadius": "侧栏卡片圆角", "SidebarWorkspaceRadius": "工作区圆角", "SidebarWidth": "侧栏宽度", "PanePadding": "窗格内边距", "PaneMargin": "窗格间距", "PaneCornerRadius": "窗格圆角", "PaneDividerWidth": "窗格分隔线宽度", "UIFontSize": "界面字号", "UIFontFamily": "界面字体",
+	"SidebarCardRadius": "主机标签圆角", "SidebarWorkspaceRadius": "工作区卡片圆角", "SidebarWidth": "侧栏宽度", "PanePadding": "窗格内边距", "PaneMargin": "窗格间距", "PaneCornerRadius": "窗格圆角", "PaneDividerWidth": "窗格分隔线宽度", "UIFontSize": "界面字号", "UIFontFamily": "界面字体",
 	"NewWindow": "新建窗口", "ConnectRemote": "连接远程主机", "RenameWorkspace": "重命名工作区", "RenameTab": "重命名标签页", "HideWindow": "隐藏窗口", "MinimizeWindow": "最小化窗口", "IgnoreQuit": "忽略退出快捷键", "SwitchTab": "切换标签页",
 	"NextWorkspace": "下一个工作区", "PreviousWorkspace": "上一个工作区", "OpenSettings": "打开设置", "SplitRight": "向右分屏", "SplitDown": "向下分屏", "NextTab": "下一个标签页", "PreviousTab": "上一个标签页", "ToggleSidebar": "切换侧栏", "ToggleRightSidebar": "切换右侧栏", "NewTerminalTab": "新建终端标签页", "NewWorkspace": "新建工作区", "CloseWorkspace": "关闭工作区", "ClosePane": "关闭窗格", "PromotePaneToTab": "将窗格提升为标签页",
 	"PaneNarrower": "窗格变窄一列", "PaneWider": "窗格变宽一列", "PaneShorter": "窗格变矮一行", "PaneTaller": "窗格变高一行",
@@ -254,6 +254,16 @@ func (c *WorkspaceClient) trf(value string, args ...any) string {
 }
 func legacyPixelField(name string) bool {
 	return name == "WindowWidth" || name == "WindowHeight" || name == "WindowMinWidth" || name == "WindowMinHeight"
+}
+func legacySidebarField(name string) bool {
+	switch name {
+	case "SidebarSurfaceMargin", "SidebarCardPadding", "SidebarRowPadding",
+		"SidebarWorkspaceRowPadding", "SidebarWorkspaceGap", "SidebarAgentPadding",
+		"SidebarHostRowWidth", "SidebarWorkspaceRowWidth", "SidebarAgentRowWidth",
+		"SidebarHostAlignment", "SidebarWorkspaceAlignment":
+		return true
+	}
+	return false
 }
 func localizedField(language string, f settingsField) string {
 	if language != "zh-Hans" {

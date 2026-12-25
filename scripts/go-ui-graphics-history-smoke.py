@@ -15,7 +15,7 @@ import time
 os.environ["WATER_TEST_UNFOCUSED"] = "1"
 
 root = Path(__file__).resolve().parent.parent
-water = os.environ.get("WATER_BIN", str(root/"target/go-ui-smoke/water"))
+water = os.environ.get("WATER_BIN", str(root/"target/go-ui-smoke/water-dev"))
 directory = Path(tempfile.mkdtemp(prefix="water-graphics.", dir="/tmp"))
 socket = str(directory/"water.sock")
 shell = next(p for p in ("/opt/homebrew/bin/zsh", "/bin/zsh") if Path(p).exists())

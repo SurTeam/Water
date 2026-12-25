@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Launch a visible Water test GUI without taking macOS focus.
 
-Run on macOS with a built target/go-ui-smoke/water. The script prints the
+Run on macOS with a built target/go-ui-smoke/water-dev. The script prints the
 frontmost app while it sends a short command through Water's own control API,
 then keeps the window open for inspection until Ctrl+C.
 """
@@ -18,7 +18,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-WATER = Path(os.environ.get("WATER_BIN", ROOT / "target/go-ui-smoke/water")).resolve()
+WATER = Path(os.environ.get("WATER_BIN", ROOT / "target/go-ui-smoke/water-dev")).resolve()
 FRONTMOST_SOURCE = r'''import AppKit
 if let app = NSWorkspace.shared.frontmostApplication {
     print("\(app.processIdentifier)\t\(app.localizedName ?? "?")")
@@ -51,7 +51,7 @@ def main():
     if os.uname().sysname != "Darwin":
         raise SystemExit("This focus demo requires macOS.")
     if not WATER.is_file():
-        raise SystemExit(f"Water GUI binary not found: {WATER}\nBuild it first: go build -o target/go-ui-smoke/water ./cmd/water")
+        raise SystemExit(f"Water GUI binary not found: {WATER}\nBuild it first: go build -o target/go-ui-smoke/water-dev ./cmd/water")
 
     directory = Path(tempfile.mkdtemp(prefix="water-unfocused-demo.", dir="/tmp"))
     socket = str(directory / "control.sock")

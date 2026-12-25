@@ -214,7 +214,10 @@ class WaterGUI:
         if variant not in ("dev", "release"):
             raise ValueError("test variant must be dev or release")
         self.root = Path(__file__).resolve().parent.parent
-        self.binary = str(binary or os.environ.get("WATER_BIN", self.root / "target/go-ui-smoke/water"))
+        default_bin = self.root / "target/go-ui-smoke/water-dev"
+        if not default_bin.exists() and (self.root / "target/go-ui-smoke/water").exists():
+            default_bin = self.root / "target/go-ui-smoke/water"
+        self.binary = str(binary or os.environ.get("WATER_BIN", default_bin))
         self.directory = Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
         self.test_instance = self.directory.name if test_instance is None else test_instance
         self.socket = str(self.directory / "water.sock")

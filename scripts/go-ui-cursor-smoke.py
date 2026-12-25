@@ -15,7 +15,7 @@ import time
 os.environ["WATER_TEST_UNFOCUSED"] = "1"
 
 root = Path(__file__).resolve().parent.parent
-water = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water"))
+water = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water-dev"))
 if platform.system() == "Linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
     raise RuntimeError("Native display required")
 directory = Path(tempfile.mkdtemp(prefix="water-cursor.", dir="/tmp"))

@@ -1337,8 +1337,13 @@ func (w *EbitengineWindow) handleRequest(r nativeRequest) {
 	case "ui.keystroke":
 		value = map[string]any{"handled": w.key(c, p.Keystroke), "window_count": 1, "keystroke": p.Keystroke}
 	case "ui.menu":
-		err = w.platform.Invoke(p.Action)
-		value = map[string]any{"handled": err == nil, "action": p.Action}
+		if p.Action == "new-window" {
+			w.startNewWindow()
+			value = map[string]any{"handled": true, "action": p.Action}
+		} else {
+			err = w.platform.Invoke(p.Action)
+			value = map[string]any{"handled": err == nil, "action": p.Action}
+		}
 	case "ui.click":
 		point := image.Pt(int(p.X), int(p.Y))
 		handled := w.pointerDown(c, point, max(1, p.ClickCount), p.Shift)

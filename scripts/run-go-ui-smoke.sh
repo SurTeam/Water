@@ -2,7 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WATER_BIN="${WATER_BIN:-$ROOT/target/go-ui-smoke/water}"
+DEFAULT_WATER_BIN="$ROOT/target/go-ui-smoke/water-dev"
+[[ -x "$DEFAULT_WATER_BIN" ]] || DEFAULT_WATER_BIN="$ROOT/target/go-ui-smoke/water"
+WATER_BIN="${WATER_BIN:-$DEFAULT_WATER_BIN}"
 PYTHON="${WATER_PYTHON:-$HOME/.venv/bin/python}"
 [[ -x "$PYTHON" ]] || PYTHON="$(command -v python3)"
 # Re-enter under the shared Python lock; only this shell invocation skips wrapping.

@@ -17,7 +17,7 @@ os.environ["WATER_TEST_UNFOCUSED"] = "1"
 root = Path(__file__).resolve().parent.parent
 if platform.system() == "Linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
     raise RuntimeError("A native display is required for GUI verification")
-water = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water"))
+water = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water-dev"))
 directory = Path(tempfile.mkdtemp(prefix="water-settings.", dir="/tmp"))
 socket = str(directory / "water.sock")
 config = directory / "config.json"

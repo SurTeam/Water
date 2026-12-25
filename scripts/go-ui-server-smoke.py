@@ -19,8 +19,8 @@ os.environ["WATER_TEST_UNFOCUSED"] = "1"
 if platform.system() == "Linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
     raise RuntimeError("native display is required")
 root = Path(__file__).resolve().parent.parent
-binary = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water"))
-server_binary = os.environ.get("WATER_SERVER_BIN", str(root / "target/go-ui-smoke/water-server"))
+binary = os.environ.get("WATER_BIN", str(root / "target/go-ui-smoke/water-dev"))
+server_binary = os.environ.get("WATER_SERVER_BIN", str(root / "target/go-ui-smoke/water-srv-dev"))
 
 def endpoint_ctl(socket, *args):
     result = subprocess.run([binary, "ctl", "--socket", socket, *map(str, args)], capture_output=True, text=True, timeout=5)
