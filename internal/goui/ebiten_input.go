@@ -50,20 +50,7 @@ func (w *EbitengineWindow) pointerDown(c *WorkspaceClient, p image.Point, count 
 	w.pressed = nil
 	w.drag = nil
 	// Border hit testing is independent of content and native decorations.
-	edges := 0
-	border := w.dp(5)
-	if p.X < border {
-		edges |= 1
-	}
-	if p.X >= w.size.X-border {
-		edges |= 2
-	}
-	if p.Y < border {
-		edges |= 4
-	}
-	if p.Y >= w.size.Y-border {
-		edges |= 8
-	}
+	edges := windowResizeEdges(p, w.size, w.dp(windowResizeBorderDP), w.dp(windowResizeCornerDP))
 	if edges != 0 && !ebiten.IsWindowMaximized() {
 		x, y := ebiten.WindowPosition()
 		width, height := ebiten.WindowSize()
@@ -270,8 +257,14 @@ func (w *EbitengineWindow) pointerMove(c *WorkspaceClient, p image.Point) {
 			}
 			height = minH
 		}
-		ebiten.SetWindowPosition(x, y)
-		ebiten.SetWindowSize(width, height)
+		currentW, currentH := ebiten.WindowSize()
+		if x != currentX || y != currentY {
+			ebiten.SetWindowPosition(x, y)
+		}
+		if width != currentW || height != currentH {
+			ebiten.SetWindowSize(width, height)
+		}
+		w.invalidateOutput()
 		return
 	}
 	switch d.kind {
@@ -752,17 +745,20 @@ func (w *EbitengineWindow) updateCursor(c *WorkspaceClient) {
 		}
 		break
 	}
-	border := w.dp(5)
-	horizontal := w.mouse.X < border || w.mouse.X >= w.size.X-border
-	vertical := w.mouse.Y < border || w.mouse.Y >= w.size.Y-border
-	if horizontal {
-		shape = ebiten.CursorShapeEWResize
-	}
-	if vertical {
-		shape = ebiten.CursorShapeNSResize
-	}
-	if horizontal && vertical {
-		shape = ebiten.CursorShapeNWSEResize
+	if !ebiten.IsWindowMaximized() {
+		edges := windowResizeEdges(w.mouse, w.size, w.dp(windowResizeBorderDP), w.dp(windowResizeCornerDP))
+		horizontal := edges&(1|2) != 0
+		vertical := edges&(4|8) != 0
+		switch {
+		case (edges&1 != 0 && edges&4 != 0) || (edges&2 != 0 && edges&8 != 0):
+			shape = ebiten.CursorShapeNWSEResize
+		case (edges&2 != 0 && edges&4 != 0) || (edges&1 != 0 && edges&8 != 0):
+			shape = ebiten.CursorShapeNESWResize
+		case horizontal:
+			shape = ebiten.CursorShapeEWResize
+		case vertical:
+			shape = ebiten.CursorShapeNSResize
+		}
 	}
 	ebiten.SetCursorShape(shape)
 }

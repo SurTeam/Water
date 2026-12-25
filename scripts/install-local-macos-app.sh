@@ -17,6 +17,13 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
+for extra_bin in /opt/homebrew/bin /usr/local/bin; do
+  if [[ -d "$extra_bin" && ":$PATH:" != *":$extra_bin:"* ]]; then
+    PATH="$extra_bin:$PATH"
+  fi
+done
+export PATH
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: local macOS installation must run on macOS" >&2
   exit 1
@@ -144,23 +151,36 @@ list_gui_pids() {
 }
 
 if [[ "$relaunch" == "1" ]]; then
-  echo "Requesting running $app_name GUI to quit (preserving water-server and terminals)..."
-  osascript -e "tell application \"$app_name\" to quit" >/dev/null 2>&1 || true
-  for _ in $(seq 1 30); do
-    if [[ -z "$(list_gui_pids)" ]]; then
-      break
-    fi
-    sleep 0.1
-  done
-  remaining_pids="$(list_gui_pids || true)"
-  if [[ -n "$remaining_pids" ]]; then
-    echo "$remaining_pids" | xargs kill -TERM >/dev/null 2>&1 || true
-    for _ in $(seq 1 20); do
-      if [[ -z "$(list_gui_pids)" ]]; then
+  if [[ -n "$(list_gui_pids || true)" ]]; then
+    echo "Requesting running $app_name GUI to quit (preserving water-server and terminals)..."
+    osascript -e 'with timeout of 2 seconds' -e "tell application \"$app_name\" to quit" -e 'end timeout' >/dev/null 2>&1 || true
+    for _ in $(seq 1 25); do
+      if [[ -z "$(list_gui_pids || true)" ]]; then
         break
       fi
       sleep 0.1
     done
+    remaining_pids="$(list_gui_pids || true)"
+    if [[ -n "$remaining_pids" ]]; then
+      echo "$remaining_pids" | xargs kill -TERM >/dev/null 2>&1 || true
+      for _ in $(seq 1 20); do
+        if [[ -z "$(list_gui_pids || true)" ]]; then
+          break
+        fi
+        sleep 0.1
+      done
+    fi
+    remaining_pids="$(list_gui_pids || true)"
+    if [[ -n "$remaining_pids" ]]; then
+      echo "Force-stopping unresponsive $app_name GUI (preserving water-server and terminals)..."
+      echo "$remaining_pids" | xargs kill -KILL >/dev/null 2>&1 || true
+      for _ in $(seq 1 10); do
+        if [[ -z "$(list_gui_pids || true)" ]]; then
+          break
+        fi
+        sleep 0.1
+      done
+    fi
   fi
   open -a "$target_app"
   echo "Relaunched $target_app"

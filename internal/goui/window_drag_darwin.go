@@ -118,7 +118,16 @@ func startNativeTitlebarDrag(view, event objc.ID) bool {
 	}
 	frame := objc.Send[macRect](view, objc.RegisterName("frame"))
 	loc := objc.Send[macPoint](event, objc.RegisterName("locationInWindow"))
-	kind := topDragTarget(snapshot.targets, loc.x, frame.size.height-loc.y)
+	topY := frame.size.height - loc.y
+	window := macSend(view, "window")
+	if window != 0 && macSend(window, "isZoomed") == 0 {
+		pt := image.Pt(int(math.Round(loc.x)), int(math.Round(topY)))
+		sz := image.Pt(int(math.Round(frame.size.width)), int(math.Round(frame.size.height)))
+		if windowResizeEdges(pt, sz, windowResizeBorderDP, windowResizeCornerDP) != 0 {
+			return false
+		}
+	}
+	kind := topDragTarget(snapshot.targets, loc.x, topY)
 	if kind != hitTitlebar {
 		return false
 	}
@@ -126,7 +135,6 @@ func startNativeTitlebarDrag(view, event objc.ID) bool {
 		w.titlebarZoom.Store(true)
 		return true
 	}
-	window := macSend(view, "window")
 	// isZoomed only means the frame matches the screen's zoomed frame.
 	// Refusing the drag left a filled window stuck in place.
 	if window == 0 {
@@ -138,8 +146,11 @@ func startNativeTitlebarDrag(view, event objc.ID) bool {
 	}
 	macSend(window, "setMovable:", true)
 	macSend(window, "performWindowDragWithEvent:", event)
+	w.Invalidate()
 	return true
 }
+
+func isNativeWindowDragging() bool { return nativeDragActive.Load() }
 
 func titlebarDragSuppressed() bool { return false }
 

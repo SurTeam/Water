@@ -243,6 +243,7 @@ type EbitengineWindow struct {
 	keyRepeat               nativeKeyRepeater
 	layoutRevision          uint64
 	drawnRevision           uint64
+	lastDrawnScreenSize     image.Point
 	lastLayout              time.Time
 	overlayBounds           image.Rectangle
 	lastFrameSize           image.Point
@@ -1059,7 +1060,10 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 		w.wasInvisible = true
 		return
 	}
-	if revision == w.drawnRevision && !w.wasInvisible && !w.catchingUp && len(w.shots) == 0 {
+	screenSize := screen.Bounds().Size()
+	sizeChanged := screenSize != w.lastDrawnScreenSize
+	resizingOrDragging := (w.drag != nil && w.drag.edges != 0) || isNativeWindowDragging()
+	if revision == w.drawnRevision && !sizeChanged && !resizingOrDragging && !w.wasInvisible && !w.catchingUp && len(w.shots) == 0 {
 		return
 	}
 	// Acknowledge consumption after rendering: the worker may publish the next
@@ -1088,6 +1092,7 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 		w.catchingUp = false
 	}
 	w.drawnRevision = revision
+	w.lastDrawnScreenSize = screenSize
 	if end := traceNativeWork("native.present"); end != nil {
 		defer end()
 	}

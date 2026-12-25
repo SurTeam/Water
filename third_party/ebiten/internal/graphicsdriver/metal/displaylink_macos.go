@@ -318,7 +318,10 @@ func (v *view) updatePresentationState() {
 	// synced presentations keep the content from being distorted. The toggle at the beginning
 	// of resizing can show the window background for a moment, which is less noticeable than
 	// the content being distorted during the entire resizing.
-	presentsWithTransaction := !v.isFullscreen() && (!v.vsyncDisabled.Load() || inLiveResize)
+	// Keep presentsWithTransaction enabled across windowed FPSModeVsyncOn <->
+	// FPSModeVsyncOffMinimum transitions so toggling event-driven pacing never
+	// calls SetPresentsWithTransaction and drops the CAMetalLayer content (#3478).
+	presentsWithTransaction := !v.isFullscreen()
 	if v.presentsWithTransaction != presentsWithTransaction {
 		if presentsWithTransaction {
 			// Wait until all the drawables queued for asynchronous presentation are presented.

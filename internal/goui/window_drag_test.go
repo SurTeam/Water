@@ -1,6 +1,9 @@
 package goui
 
-import "testing"
+import (
+	"image"
+	"testing"
+)
 
 func TestTopDragTargetPrefersLaterHits(t *testing.T) {
 	targets := []dragTarget{
@@ -80,5 +83,30 @@ func TestFitFrameToVisibleHeight(t *testing.T) {
 	}
 	if _, ok = fitFrameToVisibleHeight(tall, screenFrame{}); ok {
 		t.Fatal("unknown screen was changed")
+	}
+}
+
+func TestWindowResizeEdgesAndCorners(t *testing.T) {
+	size := image.Pt(800, 600)
+	if got := windowResizeEdges(image.Pt(400, 300), size, 8, 16); got != 0 {
+		t.Fatalf("interior point should not resize, got %d", got)
+	}
+	if got := windowResizeEdges(image.Pt(7, 300), size, 8, 16); got != 1 {
+		t.Fatalf("left edge = %d, want 1", got)
+	}
+	if got := windowResizeEdges(image.Pt(792, 300), size, 8, 16); got != 2 {
+		t.Fatalf("right edge = %d, want 2", got)
+	}
+	if got := windowResizeEdges(image.Pt(400, 7), size, 8, 16); got != 4 {
+		t.Fatalf("top edge = %d, want 4", got)
+	}
+	if got := windowResizeEdges(image.Pt(400, 592), size, 8, 16); got != 8 {
+		t.Fatalf("bottom edge = %d, want 8", got)
+	}
+	if got := windowResizeEdges(image.Pt(6, 14), size, 8, 16); got != (1 | 4) {
+		t.Fatalf("expanded top-left corner = %d, want %d", got, 1|4)
+	}
+	if got := windowResizeEdges(image.Pt(788, 595), size, 8, 16); got != (2 | 8) {
+		t.Fatalf("expanded bottom-right corner = %d, want %d", got, 2|8)
 	}
 }

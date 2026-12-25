@@ -1,6 +1,52 @@
 package goui
 
-import "math"
+import (
+	"image"
+	"math"
+)
+
+const (
+	windowResizeBorderDP = 8
+	windowResizeCornerDP = 16
+)
+
+// windowResizeEdges returns a bitmask of resize edges (1=left, 2=right, 4=top, 8=bottom)
+// for point p inside a window of size s. Corners get a wider grab zone (corner)
+// whenever the pointer is already within border of either adjacent edge.
+func windowResizeEdges(p, s image.Point, border, corner int) int {
+	if s.X <= 0 || s.Y <= 0 || border <= 0 {
+		return 0
+	}
+	edges := 0
+	if p.X < border {
+		edges |= 1
+	} else if p.X >= s.X-border {
+		edges |= 2
+	}
+	if p.Y < border {
+		edges |= 4
+	} else if p.Y >= s.Y-border {
+		edges |= 8
+	}
+	if edges == 0 || corner <= border {
+		return edges
+	}
+	if edges&(1|2) != 0 {
+		if p.Y < corner {
+			edges |= 4
+		} else if p.Y >= s.Y-corner {
+			edges |= 8
+		}
+	}
+	if edges&(4|8) != 0 {
+		if p.X < corner {
+			edges |= 1
+		} else if p.X >= s.X-corner {
+			edges |= 2
+		}
+	}
+	return edges
+}
 
 // dragTarget is one hit region in window points, origin at the top left.
 // Later entries win, matching the framebuffer hit test.
