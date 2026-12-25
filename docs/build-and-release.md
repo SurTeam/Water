@@ -1,6 +1,6 @@
 # 构建打包与发布
 
-实现入口：`internal/gobuild/`、`internal/goupdate/`、`scripts/build-go-*.sh`、`scripts/build-go-windows.ps1`、`scripts/publish-unsigned-macos.sh` 和 `.github/workflows/macos-signed.yml`。构建命令、更新安装限制与签名流程在本文统一维护。
+实现入口：`internal/gobuild/`、`internal/goupdate/`、`scripts/build-go-*.sh`、`scripts/build-go-windows.ps1`、`scripts/publish-unsigned-macos.sh`、`scripts/generate-release-metadata.py` 和 `.github/workflows/macos-signed.yml`。构建命令、更新安装限制与签名流程在本文统一维护。
 
 版本、提交、push、tag 与发布分别需要相应用户授权。文档随已确认实现更新的时机见 [AGENTS.md](../AGENTS.md#文档更新时机)。
 
@@ -114,6 +114,14 @@ A release publishes `SHA256SUMS` and `release-build.json` (see [发布元数据�
 cd dist
 shasum -a 256 -c SHA256SUMS
 ```
+
+在 14 个安装包全部进入 `dist/`、对应 tag 已创建后，由 `scripts/generate-release-metadata.py` 生成两份元数据文件：
+
+```sh
+python3 scripts/generate-release-metadata.py
+```
+
+脚本从 `VERSION` 读取版本，从 `git rev-parse vVERSION^{commit}` 解析 `commit`，从 `go env GOHOSTOS GOHOSTARCH` 与 `go version` 获取 `host` 和 `go`，并读取 `target/go-windows/release/<arch>/package/payload-manifest.json` 作为 `embedded_servers`。它先检查 `dist/` 中 14 个安装包是否齐全，缺失时列出缺失文件名并以非零状态退出且不写入元数据；齐全时依次写入 `release-build.json` 和基于该文件最终字节计算的 `SHA256SUMS`。可用 `--dist-dir`、`--version`、`--tag`、`--commit`、`--host`、`--go`、`--payload-manifest` 覆盖对应来源。生成后按上述命令校验，再上传。
 
 ## 上传后的发布资产验证
 
