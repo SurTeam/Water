@@ -86,11 +86,38 @@ The build produces three files in `dist/` for each architecture and variant.
 
 The `.deb` and single-file portable packages record the bundled runtime package versions, checksums, declared licenses and source locations from `scripts/linux-musl-runtime-packages.json`. Include all Linux files in the asset inventory and verify each uploaded file's size and SHA256 when publishing.
 
-A release may additionally publish `SHA256SUMS`, its detached SHA256/RSA signature `SHA256SUMS.sig`, and the public signing certificate `release-signing-certificate.pem`. This binds the archive bytes, including Linux archives, to the signer. Verify the manifest signature using the public key extracted from a separately trusted copy of the certificate, then verify archive hashes. This supplements platform signatures; it is not an OS trust-store installation or notarization claim.
+A release publishes `SHA256SUMS` and `release-build.json` (see [发布元数据与资产清单](#发布元数据与资产清单)); it may additionally publish the detached SHA256/RSA signature `SHA256SUMS.sig` and the public signing certificate `release-signing-certificate.pem`. This binds the archive bytes, including Linux archives, to the signer. Verify the manifest signature using the public key extracted from a separately trusted copy of the certificate, then verify archive hashes. This supplements platform signatures; it is not an OS trust-store installation or notarization claim.
+
+### 发布元数据与资产清单
+
+每个 release 的发布资产固定为 **16 个**：14 个安装包 + `release-build.json` + `SHA256SUMS`。两份元数据文件不在构建脚本的自动产物里，发布时在 `dist/` 中生成，与安装包一起上传到 draft release；缺少任意一个都算发布不完整。
+
+14 个安装包（`VERSION` 为产品版本）：
+
+- `Water-VERSION-macOS-amd64.zip`、`Water-VERSION-macOS-arm64.zip`
+- `Water-VERSION-windows-amd64-setup.exe`、`Water-VERSION-windows-arm64-setup.exe`
+- `water-VERSION-windows-amd64.exe`、`water-VERSION-windows-amd64.zip`
+- `water-VERSION-windows-arm64.exe`、`water-VERSION-windows-arm64.zip`
+- `water-VERSION-aarch64-linux`、`water-VERSION-aarch64-linux.tar.gz`
+- `water-VERSION-x86_64-linux`、`water-VERSION-x86_64-linux.tar.gz`
+- `water_VERSION_amd64.deb`、`water_VERSION_arm64.deb`
+
+`release-build.json` 记录构建身份与资产清单，字段与上一版本保持一致：
+
+- `version`、`tag`（`vVERSION`）、`commit`（该 tag 指向的 commit）、`variant`（`release`）、`host`（构建主机的 `GOOS/GOARCH`）、`go`（`go version` 输出）。
+- `embedded_servers`：本次构建的 payload manifest（`target/go-windows/release/<arch>/package/payload-manifest.json`，含 `schema`、`identity`、`targets`）。
+- `assets`：14 个安装包的 `name`、`size`、`sha256`，按文件名排序；不含两份元数据文件本身。
+
+`SHA256SUMS` 共 15 行：14 个安装包 + `release-build.json`（不含自身），按文件名 C 排序，每行 `<sha256>  <name>`（两个空格）。必须在 `release-build.json` 定稿之后生成，并在上传前本地校验通过：
+
+```sh
+cd dist
+shasum -a 256 -c SHA256SUMS
+```
 
 ## 上传后的发布资产验证
 
-上传完成后通过 GitHub release-assets API 查询资产元数据，将每个资产的 `digest`（`sha256:<hex>`）和 `size` 与本地待发布文件的 SHA256、字节数逐项比较；同时核对完整文件名集合及 `state=uploaded`。不重新下载 GitHub 发布资产计算哈希。摘要缺失或不一致时不得把 release 标记为验证通过，应等待摘要生成或调查上传问题。
+上传完成后通过 GitHub release-assets API 查询资产元数据，将每个资产的 `digest`（`sha256:<hex>`）和 `size` 与本地待发布文件的 SHA256、字节数逐项比较；同时核对完整文件名集合（上节列出的 16 个 release 资产）及 `state=uploaded`。不重新下载 GitHub 发布资产计算哈希。摘要缺失或不一致时不得把 release 标记为验证通过，应等待摘要生成或调查上传问题。
 
 先在 draft release 完成上述检查，再公开发布；发布后再次核对 tag、draft/prerelease 状态、latest 指向及资产元数据。本地归档完整性、平台签名和签名校验清单仍须在上传前验证，API 哈希比较只证明 GitHub 持有的资产与本地文件一致。
 
