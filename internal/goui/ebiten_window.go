@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -252,6 +253,8 @@ type EbitengineWindow struct {
 	lastBlink               bool
 	lastFontGeneration      uint64
 	wasInvisible            bool
+	invisibleSince          time.Time
+	invisibleReclaimed      bool
 	catchingUp              bool
 	rasterPending           bool
 	rasterDeadline          time.Time
@@ -1058,8 +1061,39 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 	// terminal workers keep running. Explicit screenshots still render once.
 	if !windowChromeVisible(w) && len(w.shots) == 0 {
 		w.wasInvisible = true
+		if w.invisibleSince.IsZero() {
+			w.invisibleSince = drawNow
+		} else if !w.invisibleReclaimed && drawNow.Sub(w.invisibleSince) >= 3*time.Second {
+			// Release large offscreen terminal render targets while the window
+			// is hidden or minimized; they rebuild cleanly within the raster
+			// deadline on restore.
+			for id, cache := range w.textures {
+				if cache.surface != nil {
+					cache.surface.Deallocate()
+				}
+				for _, tex := range cache.images {
+					tex.Deallocate()
+				}
+				delete(w.textures, id)
+			}
+			if c := w.active(); c != nil {
+				c.mu.RLock()
+				for _, term := range c.terminals {
+					if term != nil && term.view != nil {
+						term.view.mu.Lock()
+						term.view.cache = map[int]preparedRow{}
+						term.view.mu.Unlock()
+					}
+				}
+				c.mu.RUnlock()
+			}
+			w.invisibleReclaimed = true
+			go debug.FreeOSMemory()
+		}
 		return
 	}
+	w.invisibleSince = time.Time{}
+	w.invisibleReclaimed = false
 	screenSize := screen.Bounds().Size()
 	sizeChanged := screenSize != w.lastDrawnScreenSize
 	resizingOrDragging := (w.drag != nil && w.drag.edges != 0) || isNativeWindowDragging()

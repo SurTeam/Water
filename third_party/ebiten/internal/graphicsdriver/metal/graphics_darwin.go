@@ -250,7 +250,7 @@ func (g *Graphics) availableBuffer(length uintptr) mtl.Buffer {
 	}
 
 	if newBuf == (mtl.Buffer{}) {
-		newBuf = g.view.getMTLDevice().NewBufferWithLength(pow2(length), resourceStorageMode)
+		newBuf = g.view.getMTLDevice().NewBufferWithLength(pow2(length), g.view.resourceStorageMode())
 	}
 
 	if g.buffers == nil {
@@ -264,11 +264,20 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	vbSize := unsafe.Sizeof(vertices[0]) * uintptr(len(vertices))
 	ibSize := unsafe.Sizeof(indices[0]) * uintptr(len(indices))
 
+	shared := g.view.resourceStorageMode() == mtl.ResourceStorageModeShared
 	g.vb = g.availableBuffer(vbSize)
-	g.vb.CopyToContents(unsafe.Pointer(&vertices[0]), vbSize)
+	if shared {
+		g.vb.CopyToContentsShared(unsafe.Pointer(&vertices[0]), vbSize)
+	} else {
+		g.vb.CopyToContents(unsafe.Pointer(&vertices[0]), vbSize)
+	}
 
 	g.ib = g.availableBuffer(ibSize)
-	g.ib.CopyToContents(unsafe.Pointer(&indices[0]), ibSize)
+	if shared {
+		g.ib.CopyToContentsShared(unsafe.Pointer(&indices[0]), ibSize)
+	} else {
+		g.ib.CopyToContents(unsafe.Pointer(&indices[0]), ibSize)
+	}
 
 	return nil
 }
@@ -356,7 +365,7 @@ func (g *Graphics) NewImage(width, height int) (graphicsdriver.Image, error) {
 		PixelFormat: mtl.PixelFormatRGBA8UNorm,
 		Width:       graphics.InternalImageSize(width),
 		Height:      graphics.InternalImageSize(height),
-		StorageMode: storageMode,
+		StorageMode: g.view.storageMode(),
 		Usage:       mtl.TextureUsageShaderRead | mtl.TextureUsageRenderTarget,
 	}
 	t := g.view.getMTLDevice().NewTextureWithDescriptor(td)
@@ -701,16 +710,19 @@ func (i *Image) Dispose() {
 func (i *Image) syncTexture() {
 	i.graphics.flushCommandBufferIfNeeded(false)
 
-	// Calling SynchronizeTexture is ignored on iOS (see mtl.m), but it looks like committing BlitCommandEncoder
-	// is necessary (#1337).
+	// Calling SynchronizeTexture is only valid for StorageModeManaged textures.
+	// Committing a command buffer and waiting still ensures prior GPU work
+	// completes before CPU ReadPixels on unified-memory Shared textures (#1337).
 	if i.graphics.cb != (mtl.CommandBuffer{}) {
 		panic("metal: command buffer must be empty at syncTexture")
 	}
 
 	cb := i.graphics.cq.CommandBuffer()
-	bce := cb.BlitCommandEncoder()
-	bce.SynchronizeTexture(i.texture, 0, 0)
-	bce.EndEncoding()
+	if i.graphics.view.storageMode() == mtl.StorageModeManaged {
+		bce := cb.BlitCommandEncoder()
+		bce.SynchronizeTexture(i.texture, 0, 0)
+		bce.EndEncoding()
+	}
 
 	cb.Commit()
 	// TODO: Are fences available here?
@@ -754,7 +766,7 @@ func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 		PixelFormat: mtl.PixelFormatRGBA8UNorm,
 		Width:       region.Dx(),
 		Height:      region.Dy(),
-		StorageMode: storageMode,
+		StorageMode: g.view.storageMode(),
 		Usage:       mtl.TextureUsageShaderRead | mtl.TextureUsageRenderTarget,
 	}
 	t := g.view.getMTLDevice().NewTextureWithDescriptor(td)

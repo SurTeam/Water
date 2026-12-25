@@ -114,6 +114,8 @@ func Run(args []string, internalServer bool) {
 	}
 
 	if ptySupervisor {
+		stopMemory := configureDaemonMemory(true)
+		defer stopMemory()
 		// Internal role: hold PTYs so a restarted server can resume programs.
 		supervisor := gosupervisor.NewServer()
 		sig := make(chan os.Signal, 2)
@@ -129,6 +131,9 @@ func Run(args []string, internalServer bool) {
 		_ = supervisor.Close()
 		return
 	}
+
+	stopMemory := configureDaemonMemory(false)
+	defer stopMemory()
 
 	cfg, err := goconfig.Load(configPath)
 	if err != nil {

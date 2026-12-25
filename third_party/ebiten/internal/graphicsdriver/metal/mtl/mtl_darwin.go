@@ -474,6 +474,9 @@ type Device struct {
 	// LowPower indicates whether a device is low-power.
 	LowPower bool
 
+	// HasUnifiedMemory indicates whether the GPU shares system memory with the CPU (e.g., Apple Silicon).
+	HasUnifiedMemory bool
+
 	// Name is the name of the device.
 	Name string
 }
@@ -489,6 +492,7 @@ var (
 	sel_length                                                                                                                        = objc.RegisterName("length")
 	sel_isHeadless                                                                                                                    = objc.RegisterName("isHeadless")
 	sel_isLowPower                                                                                                                    = objc.RegisterName("isLowPower")
+	sel_hasUnifiedMemory                                                                                                              = objc.RegisterName("hasUnifiedMemory")
 	sel_name                                                                                                                          = objc.RegisterName("name")
 	sel_supportsFamily                                                                                                                = objc.RegisterName("supportsFamily:")
 	sel_supportsFeatureSet                                                                                                            = objc.RegisterName("supportsFeatureSet:")
@@ -586,21 +590,28 @@ func CreateSystemDefaultDevice() (Device, error) {
 		return Device{}, fmt.Errorf("mtl: MTLCreateSystemDefaultDevice returned 0")
 	}
 	var (
-		headless bool
-		lowPower bool
-		name     string
+		headless         bool
+		lowPower         bool
+		hasUnifiedMemory bool
+		name             string
 	)
 	if runtime.GOOS != "ios" {
 		headless = int(objc.ID(d).Send(sel_isHeadless)) != 0
 		lowPower = int(objc.ID(d).Send(sel_isLowPower)) != 0
+		if objc.ID(d).Send(sel_respondsToSelector, sel_hasUnifiedMemory) != 0 {
+			hasUnifiedMemory = int(objc.ID(d).Send(sel_hasUnifiedMemory)) != 0
+		}
+	} else {
+		hasUnifiedMemory = true
 	}
 	name = cocoa.NSString{ID: objc.ID(d).Send(sel_name)}.String()
 
 	return Device{
-		device:   objc.ID(d),
-		Headless: headless,
-		LowPower: lowPower,
-		Name:     name,
+		device:           objc.ID(d),
+		Headless:         headless,
+		LowPower:         lowPower,
+		HasUnifiedMemory: hasUnifiedMemory,
+		Name:             name,
 	}, nil
 }
 
@@ -1140,6 +1151,13 @@ func (b Buffer) CopyToContents(data unsafe.Pointer, lengthInBytes uintptr) {
 	if runtime.GOOS != "ios" {
 		b.buffer.Send(sel_didModifyRange, 0, lengthInBytes)
 	}
+}
+
+// CopyToContentsShared copies data into a StorageModeShared buffer without
+// calling didModifyRange (which is only valid for StorageModeManaged buffers).
+func (b Buffer) CopyToContentsShared(data unsafe.Pointer, lengthInBytes uintptr) {
+	contents := b.buffer.Send(sel_contents)
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(contents)), lengthInBytes), unsafe.Slice((*byte)(data), lengthInBytes))
 }
 
 func (b Buffer) Retain() {

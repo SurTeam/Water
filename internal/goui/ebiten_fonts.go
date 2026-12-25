@@ -88,8 +88,7 @@ func fontSource(data []byte) *text.GoTextFaceSource {
 	return source
 }
 func newNativeFonts(cfg goconfig.AppConfig) *nativeFonts {
-	f := &nativeFonts{loaded: map[fontKey]*text.GoTextFaceSource{}, resolved: map[fontKey]nativeFontRecord{}, fileSources: map[string]*text.GoTextFaceSource{}, pending: map[fontKey]bool{}, requests: make(chan fontKey, 32), done: make(chan struct{}), ui: fontSource(goregular.TTF)}
-	f.mono = [4]*text.GoTextFaceSource{fontSource(gomono.TTF), fontSource(gomonobold.TTF), fontSource(gomonoitalic.TTF), fontSource(gomonobolditalic.TTF)}
+	f := &nativeFonts{loaded: map[fontKey]*text.GoTextFaceSource{}, resolved: map[fontKey]nativeFontRecord{}, fileSources: map[string]*text.GoTextFaceSource{}, pending: map[fontKey]bool{}, requests: make(chan fontKey, 32), done: make(chan struct{})}
 	home, _ := os.UserHomeDir()
 	for _, root := range []string{filepath.Join(home, "Library/Fonts"), "/Library/Fonts", "/System/Library/Fonts", filepath.Join(home, ".local/share/fonts"), filepath.Join(home, ".fonts"), "/usr/share/fonts", "/usr/local/share/fonts", filepath.Join(os.Getenv("WINDIR"), "Fonts")} {
 		if !filepath.IsAbs(root) {
@@ -153,13 +152,12 @@ func newNativeFonts(cfg goconfig.AppConfig) *nativeFonts {
 			break
 		}
 	}
-	// Emoji must precede patched monospace fonts for emoji cells: some Nerd
-	// Font patches supply a visible placeholder instead of a missing glyph.
+	// Discover the system emoji family without eagerly parsing its sbix/bitmap
+	// strike (~16.5 MiB on macOS). The strike is loaded asynchronously on first
+	// emoji cell draw so terminal sessions without emoji pay zero heap overhead.
 	for _, family := range []string{"Apple Color Emoji", "Noto Color Emoji", "Segoe UI Emoji", "Noto Emoji"} {
-		if source := f.load(fontKey{family: family}); source != nil {
-			f.emoji = source
+		if f.hasFamily(family) {
 			f.emojiFamily = family
-			f.loaded[fontKey{family: family}] = source
 			break
 		}
 	}
@@ -415,14 +413,19 @@ func (f *nativeFonts) faceWithRequest(family string, size float64, mono, bold, i
 			if italic {
 				index += 2
 			}
-			makeFace(f.mono[index])
+			makeFace(f.builtinMono(index))
 		} else {
-			makeFace(f.ui)
+			makeFace(f.builtinUI())
 		}
 	}
 	makeFace(f.fallback)
 	if f.emojiFamily != "" {
-		source := f.source(fontKey{family: f.emojiFamily, bitmapPixels: nativeBitmapPixels(size)}, request)
+		// Only attach the emoji face once it has been loaded on demand; do not
+		// trigger a 16+ MiB bitmap strike load during ordinary ASCII/CJK draws.
+		source := f.source(fontKey{family: f.emojiFamily, bitmapPixels: nativeBitmapPixels(size)}, false)
+		if source == nil {
+			source = f.source(fontKey{family: f.emojiFamily}, false)
+		}
 		if source == nil {
 			source = f.emoji
 		}
@@ -461,6 +464,50 @@ func nativeBitmapPixels(size float64) int {
 		pixels *= 2
 	}
 	return pixels
+}
+
+func (f *nativeFonts) hasFamily(family string) bool {
+	k := fontKey{family: family}
+	for _, record := range f.records {
+		if nativeFontScore(record, k) < 1<<20 {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *nativeFonts) builtinUI() *text.GoTextFaceSource {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ui == nil {
+		f.ui = fontSource(goregular.TTF)
+	}
+	return f.ui
+}
+
+func (f *nativeFonts) builtinMono(index int) *text.GoTextFaceSource {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mono[index] == nil {
+		switch index {
+		case 1:
+			f.mono[index] = fontSource(gomonobold.TTF)
+		case 2:
+			f.mono[index] = fontSource(gomonoitalic.TTF)
+		case 3:
+			f.mono[index] = fontSource(gomonobolditalic.TTF)
+		default:
+			f.mono[index] = fontSource(gomono.TTF)
+		}
+	}
+	return f.mono[index]
+}
+
+func (f *nativeFonts) requestEmoji(size float64) {
+	if f.emojiFamily == "" {
+		return
+	}
+	_ = f.source(fontKey{family: f.emojiFamily, bitmapPixels: nativeBitmapPixels(size)}, true)
 }
 
 func (f *nativeFonts) requestedSource(k fontKey) *text.GoTextFaceSource {

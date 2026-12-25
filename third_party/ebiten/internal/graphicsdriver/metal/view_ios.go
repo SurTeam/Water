@@ -75,10 +75,13 @@ func (v *view) update() {
 	C.setFrame(v.ml.Layer(), unsafe.Pointer(uiview))
 }
 
-const (
-	storageMode         = mtl.StorageModeShared
-	resourceStorageMode = mtl.ResourceStorageModeShared
-)
+func (v *view) storageMode() mtl.StorageMode {
+	return mtl.StorageModeShared
+}
+
+func (v *view) resourceStorageMode() mtl.ResourceOptions {
+	return mtl.ResourceStorageModeShared
+}
 
 func (v *view) nextDrawable() ca.MetalDrawable {
 	d, err := v.ml.NextDrawable()

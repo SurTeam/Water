@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !darwin
+
 package graphics
 
 // InternalImageSize returns a nearest appropriate size as an internal image.

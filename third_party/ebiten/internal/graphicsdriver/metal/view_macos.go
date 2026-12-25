@@ -56,10 +56,19 @@ func (v *view) update() {
 	v.windowChanged = false
 }
 
-const (
-	storageMode         = mtl.StorageModeManaged
-	resourceStorageMode = mtl.ResourceStorageModeManaged
-)
+func (v *view) storageMode() mtl.StorageMode {
+	if v.device.HasUnifiedMemory {
+		return mtl.StorageModeShared
+	}
+	return mtl.StorageModeManaged
+}
+
+func (v *view) resourceStorageMode() mtl.ResourceOptions {
+	if v.device.HasUnifiedMemory {
+		return mtl.ResourceStorageModeShared
+	}
+	return mtl.ResourceStorageModeManaged
+}
 
 func (v *view) initializeOS() error {
 	if err := v.initDisplayLink(); err != nil {

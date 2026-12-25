@@ -964,7 +964,7 @@ func BeginFrame(graphicsDriver graphicsdriver.Graphics) error {
 
 		// min*Size and maxSize can already be set for testings.
 		if minSourceSize == 0 {
-			minSourceSize = 1024
+			minSourceSize = 512
 		}
 		if minDestinationSize == 0 {
 			minDestinationSize = 16

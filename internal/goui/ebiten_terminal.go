@@ -450,6 +450,9 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 						nativeRect(target, rect.Add(bounds.Min), fg)
 					}
 				} else {
+					if terminalEmoji(run.text) {
+						w.fonts.requestEmoji(float64(w.dp(float64(cfg.Terminal.FontSize))))
+					}
 					drawTerminalGlyphCached(target, run.text, face, glyphBounds, cell, fg, &cache.asciiGlyphs[styleIndex])
 				}
 				if run.style.underline {
