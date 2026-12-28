@@ -491,6 +491,7 @@ func NewEbitengineWindow(multi *MultiWorkspaceClient, cfg goconfig.AppConfig) *E
 	w.frameWake = make(chan struct{}, 1)
 	w.clipboardReady = clipboard.Init() == nil
 	w.initComposer()
+	textCommandWindow.Store(w)
 	w.Invalidate()
 	go w.scheduleFrames()
 	return w
@@ -968,6 +969,9 @@ func (w *EbitengineWindow) handleFrameInput(c *WorkspaceClient) error {
 	// Active composition remains owned by the input method until it commits.
 	if w.composition == "" && (ebiten.IsKeyPressed(ebiten.KeyControl) || ebiten.IsKeyPressed(ebiten.KeyMeta) || ebiten.IsKeyPressed(ebiten.KeyAlt)) {
 		w.composer.Cancel()
+		if w.applyTextCommands(c) {
+			w.Invalidate()
+		}
 		w.nativeKeys(c)
 		return nil
 	}
@@ -1004,24 +1008,16 @@ func (w *EbitengineWindow) handleFrameInput(c *WorkspaceClient) error {
 // the key-repeat bookkeeping shared by the timed and untimed IME paths.
 func (w *EbitengineWindow) finishFrameInput(c *WorkspaceClient, handled bool, previousComposition string, end func()) error {
 	// Editing keys arrive as text-command events while the IME view owns the
-	// responder chain. Apply them before the physical-key fallback, and never
-	// while a composition is still marked.
+	// responder chain. Apply them before the physical-key fallback.
 	ensureTextCommandHook()
-	if w.composition == "" {
-		if specs := takeTextCommands(); len(specs) > 0 {
-			for _, spec := range specs {
-				w.key(c, spec)
-			}
-			handled = true
-			// The IME view consumed these editing keys before GLFW, so the
-			// pressed-key sampling in Update never sees them and cannot wake a
-			// frame. Invalidate, or a purely local edit (caret move, backspace
-			// in a dialog or settings field) stays on the stale screen until
-			// the next unrelated keystroke.
-			w.Invalidate()
-		}
-	} else {
-		takeTextCommands()
+	if w.applyTextCommands(c) {
+		handled = true
+		// The IME view consumed these editing keys before GLFW, so the
+		// pressed-key sampling in Update never sees them and cannot wake a
+		// frame. Invalidate, or a purely local edit (caret move, backspace
+		// in a dialog or settings field) stays on the stale screen until
+		// the next unrelated keystroke.
+		w.Invalidate()
 	}
 	if handled || previousComposition != "" {
 		w.keyRepeat.observe(ebiten.IsKeyPressed, true)
@@ -1033,6 +1029,21 @@ func (w *EbitengineWindow) finishFrameInput(c *WorkspaceClient, handled bool, pr
 		end()
 	}
 	return nil
+}
+
+// applyTextCommands applies editing commands queued by the platform view.
+// Commands the input method declined while it owned marked text are skipped
+// while composition is active; commands addressed to the application still
+// apply if composition is marked.
+func (w *EbitengineWindow) applyTextCommands(c *WorkspaceClient) bool {
+	specs := takeTextCommands(w.composition != "")
+	if len(specs) == 0 {
+		return false
+	}
+	for _, spec := range specs {
+		w.key(c, spec)
+	}
+	return true
 }
 
 func (w *EbitengineWindow) Draw(screen *ebiten.Image) {

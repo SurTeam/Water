@@ -39,9 +39,9 @@ Cmd+C 只复制，无选区不发送字节；Ctrl+C 才是中断，Command/Super
 
 Cmd+V 优先处理剪贴板中的原生文件 URL，转成 shell 引用的路径文本，包括同时附带 TIFF 数据的图片文件。其余富剪贴板内容通常优先读取纯文本，保留 Tab 与换行；纯图片，以及同时带有单个图片路径或 `file://` URL 纯文本的图片数据，通过 Ctrl+V 交给前台应用。纯文本图片路径识别要求绝对路径、无 Tab 或换行，并匹配 PNG、TIFF、JPEG、HEIC、HEIF、GIF、BMP 或 WebP 扩展名。
 
-IME composition/caret 使用统一坐标变换，平台缩放只应用一次。控制 API 注入用于验证共享处理器，真实系统键盘、IME 候选窗口仍需人工验收。
+IME composition/caret 使用统一坐标变换，平台缩放只应用一次。macOS 的 marked text 由 `NSTextInputClient` 回调同步记录，按键归属和 IME 查询都读取该平台状态，不等待下一帧才排空的 Go 组合状态；`unmarkText` 清除 preedit，同时保留后续 `insertText` 所需的替换范围映射。macOS app bundle 的 `Info.plist` 设置 `NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac=true`，验证码 AutoFill 只对显式声明一次性验证码内容类型的原生文本字段提供；Water 的自定义文本输入视图不触发该提示，未打包运行不读取 bundle 配置。控制 API 注入用于验证共享处理器，真实系统键盘、IME 候选窗口和 AutoFill 弹窗仍需人工验收。
 
-编辑字段（远程连接表单、Settings 行、rename、Agent rules）的光标与终端光标一致：形状跟随 `cursor_style`（block 反转覆盖字符、bar、underline），颜色使用 `cursor_background`/`cursor_foreground`，闪烁跟随 `cursor_blink` 并与终端光标共享同一相位；空闲窗口在相位边界为聚焦字段唤醒帧。macOS 上 IME 视图先于 GLFW 键采样消费编辑键（Backspace、方向键等），应用这些文本命令后立即触发一次帧失效，空队列不触发；本地编辑因此当帧呈现，不再等待下一次 IME 字符提交。
+编辑字段（远程连接表单、Settings 行、rename、Agent rules）的光标与终端光标一致：形状跟随 `cursor_style`（block 反转覆盖字符、bar、underline），颜色使用 `cursor_background`/`cursor_foreground`，闪烁跟随 `cursor_blink` 并与终端光标共享同一相位；空闲窗口在相位边界为聚焦字段唤醒帧。macOS 上 IME 视图先于 GLFW 键采样消费编辑键（Backspace、方向键等）；文本命令入队即唤醒帧循环。应用命令即使 Go 侧 composition 尚未清空也执行，输入法仅因持有 marked text 而拒绝的 fallback 命令在组合期间丢弃；应用命令后立即触发一次帧失效，空队列不触发。本地编辑因此当帧呈现，不再等待下一次 IME 字符提交。
 
 字体按配置的逗号分隔 family 顺序逐字形 fallback；字体元数据和 collection index 由实际字体文件读取。普通 Unicode 字形在绘制区内时保留字体原点与共同基线，越界时等比适配；emoji 和私用图标走专用适配。字形与选择的列宽语义由 [终端输出与渲染](terminal-rendering.md) 维护。
 

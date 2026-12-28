@@ -6,10 +6,6 @@ import (
 	"sync/atomic"
 )
 
-// imeComposing is set while marked text is on screen. Editing keys then stay
-// with the input method instead of the terminal.
-var imeComposing atomic.Bool
-
 // imeCaretFrame converts a framebuffer caret into AppKit points, top-left
 // origin. macOS text views are in points; the framebuffer is already
 // points times the display scale, so the scale must be divided out once.
@@ -23,11 +19,23 @@ func imeCaretFrame(bounds image.Rectangle, scale float64) (x, bottom, width, hei
 	return float64(bounds.Min.X)/scale + 6, float64(bounds.Max.Y) / scale, float64(max(bounds.Dx(), 1)) / scale, float64(max(bounds.Dy(), 1)) / scale, true
 }
 
+// textCommandWindow wakes the frame loop when a text command arrives. Commands
+// originate on the platform thread while the game loop may be parked waiting
+// for events; the key that produced them was swallowed before GLFW sampled it.
+var textCommandWindow atomic.Pointer[EbitengineWindow]
+
+type textCommandEntry struct {
+	spec        string
+	imeFallback bool
+}
+
 // Text commands are delivered by the platform input method, one OS event at a
-// time. They are not sampled from a key-repeat timer.
+// time. They are not sampled from a key-repeat timer. App-directed commands
+// apply once a frame runs; commands the input method only declined while it
+// owned marked text are dropped if that frame is still composing.
 var textCommandQueue struct {
-	mu    sync.Mutex
-	specs []string
+	mu      sync.Mutex
+	entries []textCommandEntry
 }
 
 // macVirtualKeySpec distinguishes Backspace (left) from Forward Delete (right).
@@ -111,21 +119,41 @@ func noteTextCommand(selector string) {
 }
 
 func noteTextCommandSpec(spec string) {
-	if spec == "" {
+	noteTextCommandEntry(textCommandEntry{spec: spec})
+}
+
+// noteIMEFallbackSpec queues a command the input method declined while it still
+// owned marked text. A frame applies it only once composition has ended.
+func noteIMEFallbackSpec(spec string) {
+	noteTextCommandEntry(textCommandEntry{spec: spec, imeFallback: true})
+}
+
+func noteTextCommandEntry(entry textCommandEntry) {
+	if entry.spec == "" {
 		return
 	}
 	textCommandQueue.mu.Lock()
-	textCommandQueue.specs = append(textCommandQueue.specs, spec)
+	textCommandQueue.entries = append(textCommandQueue.entries, entry)
 	textCommandQueue.mu.Unlock()
+	if w := textCommandWindow.Load(); w != nil {
+		w.invalidateOutput()
+	}
 }
 
-func takeTextCommands() []string {
+func takeTextCommands(composing bool) []string {
 	textCommandQueue.mu.Lock()
 	defer textCommandQueue.mu.Unlock()
-	if len(textCommandQueue.specs) == 0 {
+	if len(textCommandQueue.entries) == 0 {
 		return nil
 	}
-	specs := textCommandQueue.specs
-	textCommandQueue.specs = nil
+	entries := textCommandQueue.entries
+	textCommandQueue.entries = nil
+	var specs []string
+	for _, entry := range entries {
+		if composing && entry.imeFallback {
+			continue
+		}
+		specs = append(specs, entry.spec)
+	}
 	return specs
 }

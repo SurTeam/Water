@@ -59,6 +59,8 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
+    <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>A command running in __APP_NAME__ wants to control other applications via AppleEvents.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>

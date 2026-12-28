@@ -32,6 +32,47 @@ import (
 type textInputImpl struct {
 	events           *textInputEvents
 	imeDiscardNeeded atomic.Bool
+
+	// platformMarkedText mirrors the marked text reported by the platform's
+	// NSTextInputClient callbacks. nil means no marked text. Callbacks update
+	// it synchronously on the main thread so IME queries and the application's
+	// key routing do not wait for the Go session's next Update to drain events.
+	platformMarkedText atomic.Pointer[string]
+
+	// unmarkedText keeps the marked text cleared by unmarkText so a following
+	// insertText can still map its replacement range. Newer marked text or a
+	// completed commit discards it.
+	unmarkedText atomic.Pointer[string]
+}
+
+func (t *textInputImpl) setPlatformMarkedText(text string) {
+	t.unmarkedText.Store(nil)
+	if text == "" {
+		t.platformMarkedText.Store(nil)
+		return
+	}
+	t.platformMarkedText.Store(&text)
+}
+
+func (t *textInputImpl) clearPlatformMarkedText() {
+	t.platformMarkedText.Store(nil)
+	t.unmarkedText.Store(nil)
+}
+
+func (t *textInputImpl) takeUnmarkedText() *string {
+	marked := t.platformMarkedText.Swap(nil)
+	if marked != nil {
+		t.unmarkedText.Store(marked)
+	}
+	return marked
+}
+
+// PlatformMarkedText reports whether the platform input method currently holds
+// marked text. It reads the state updated synchronously by the platform
+// callbacks rather than the Go-side session composition, which is drained once
+// per Update tick.
+func PlatformMarkedText() bool {
+	return theTextInputImpl.platformMarkedText.Load() != nil
 }
 
 func (t *textInputImpl) markIMEDiscardNeeded() {
@@ -133,6 +174,7 @@ type nsRange struct {
 
 func (t *textInputImpl) start(bounds image.Rectangle) (<-chan textInputState, func()) {
 	t.endIfNeeded()
+	t.clearPlatformMarkedText()
 
 	tc := getTextInputClient()
 	window := idNSApplication.Send(sel_sharedApplication).Send(sel_mainWindow)
@@ -294,25 +336,45 @@ func newLineViewFromSession(s *session) lineView {
 	}
 }
 
+// applyMarkedOverlay replaces the lineView's marked text with the platform's
+// synchronously tracked marked text. nil or empty clears the marked region.
+func applyMarkedOverlay(v lineView, marked *string) lineView {
+	if marked == nil || *marked == "" {
+		v.marked = ""
+		v.markedLenInUTF16 = 0
+		return v
+	}
+	v.marked = *marked
+	v.markedLenInUTF16 = convertByteCountToUTF16Count(v.marked, len(v.marked))
+	return v
+}
+
 // withIMEView calls fn with a lineView for the current IME target. It prefers
 // an active session over a focused Field. Returns false if neither exists.
 //
 // Reads are race-free: getActiveSession takes activeSessionM, lineView is
 // built from immutable-after-publish session fields and the compositionM-
 // guarded composition snapshot, and the field path snapshots the field under
-// its own lock. There is, however, a brief staleness window:
-// when the platform forcibly tears down the channel (e.g. resignFirstResponder),
-// the Go-side activeSession pointer is cleared lazily, only when the user's
-// next Update observes the channel close. Between teardown and that Update,
-// withIMEView returns the session's last-seen composition. The IME sees
-// stale-but-valid data; it gets overwritten on the next event.
+// its own lock. The marked text is overlaid from platformMarkedText so IME
+// queries and replacement-range mapping reflect the latest setMarkedText
+// callback even before the Go session drains it. Prefix and suffix can still
+// lag behind a session teardown until the next Update clears the Go-side
+// active session; the IME sees stale-but-valid data that is replaced on the
+// next event.
 func withIMEView(fn func(v lineView)) bool {
+	return withIMEViewMarked(theTextInputImpl.platformMarkedText.Load(), fn)
+}
+
+func withIMEViewMarked(marked *string, fn func(v lineView)) bool {
+	call := func(v lineView) {
+		fn(applyMarkedOverlay(v, marked))
+	}
 	if s := theTextInput.events.getActiveSession(); s != nil {
-		fn(newLineViewFromSession(s))
+		call(newLineViewFromSession(s))
 		return true
 	}
 	return withFocusedField(func(f *Field) {
-		fn(newLineView(f))
+		call(newLineView(f))
 	})
 }
 
@@ -395,11 +457,19 @@ func setMarkedText(_ objc.ID, _ objc.SEL, str objc.ID, selectedRange nsRange, re
 
 	startInBytes := convertUTF16CountToByteCount(t, int(selectedRange.location))
 	endInBytes := convertUTF16CountToByteCount(t, int(selectedRange.location+selectedRange.length))
+	theTextInputImpl.setPlatformMarkedText(t)
 	theTextInputImpl.update(t, startInBytes, endInBytes, noReplacement, noReplacement, commitNone)
 }
 
 func unmarkText(_ objc.ID, _ objc.SEL) {
-	// Do nothing
+	marked := theTextInputImpl.takeUnmarkedText()
+	if marked == nil {
+		return
+	}
+	// The marking is gone. Clear the preedit so a session that only receives
+	// this callback does not keep a stale composition; a following insertText
+	// still maps its replacement range through the retained unmarkedText.
+	theTextInputImpl.update("", 0, 0, noReplacement, noReplacement, commitNone)
 }
 
 func validAttributesForMarkedText(_ objc.ID, _ objc.SEL) objc.ID {
@@ -425,8 +495,12 @@ func insertText(_ objc.ID, _ objc.SEL, str objc.ID, replacementRange nsRange) {
 
 	t := cstrings.NSStringToString(str)
 
+	marked := theTextInputImpl.platformMarkedText.Load()
+	if marked == nil {
+		marked = theTextInputImpl.unmarkedText.Load()
+	}
 	replStartInBytes, replEndInBytes := noReplacement, noReplacement
-	withIMEView(func(v lineView) {
+	withIMEViewMarked(marked, func(v lineView) {
 		if replacementRange.location >= nsNotFound {
 			return
 		}
@@ -446,6 +520,7 @@ func insertText(_ objc.ID, _ objc.SEL, str objc.ID, replacementRange nsRange) {
 			replEndInBytes = v.selectionEndInBytes
 		}
 	})
+	theTextInputImpl.clearPlatformMarkedText()
 	theTextInputImpl.update(t, 0, len(t), replStartInBytes, replEndInBytes, commitRegular)
 }
 
@@ -475,6 +550,7 @@ func doCommandBySelector(_ objc.ID, _ objc.SEL, _ objc.SEL) {
 }
 
 func resignFirstResponder(self objc.ID, cmd objc.SEL) bool {
+	theTextInputImpl.clearPlatformMarkedText()
 	theTextInputImpl.markIMEDiscardNeeded()
 	theTextInputImpl.endIfNeeded()
 	return objc.SendSuper[bool](self, cmd)

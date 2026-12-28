@@ -1849,7 +1849,6 @@ func (w *EbitengineWindow) initComposer() {
 		}
 		w.composer.OnComposition = func(comp *textinput.Composition) {
 			w.composition = comp.Text()
-			imeComposing.Store(w.composition != "")
 			if c := w.active(); c != nil {
 				c.layoutMu.Lock()
 				id := c.frameActiveTerminal

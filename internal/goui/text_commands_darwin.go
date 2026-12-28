@@ -12,6 +12,7 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/exp/textinput"
 )
 
 var textCommandHooked atomic.Bool
@@ -47,7 +48,15 @@ func ensureTextCommandHook() {
 			noteTextCommandSpec(spec)
 			return
 		}
-		noteTextCommand(readCString(selName(command)))
+		spec, ok := textCommandSpec(readCString(selName(command)))
+		if !ok {
+			return
+		}
+		if textinput.PlatformMarkedText() {
+			noteIMEFallbackSpec(spec)
+			return
+		}
+		noteTextCommandSpec(spec)
 	})
 	setImpl(method, callback)
 	addMethod(uintptr(class), uintptr(objc.RegisterName("keyDown:")), purego.NewCallback(func(self, cmd, event uintptr) {
@@ -79,14 +88,26 @@ func editingSpecFromCurrentEvent() (string, bool) {
 }
 
 func editingSpecFromEvent(event objc.ID) (string, bool) {
-	if imeComposing.Load() || event == 0 {
+	if event == 0 {
 		return "", false
 	}
 	flags := objc.Send[uint64](event, objc.RegisterName("modifierFlags"))
+	keyCode := objc.Send[uint16](event, objc.RegisterName("keyCode"))
+	return editingSpecFor(keyCode, flags, textinput.PlatformMarkedText())
+}
+
+// editingSpecFor decides whether an unmodified editing key belongs to the
+// application in this event. platformMarked reports the platform's synchronous
+// marked-text state; using the Go composition state here would race with the
+// next Update and swallow a Return that the IME must commit.
+func editingSpecFor(keyCode uint16, flags uint64, platformMarked bool) (string, bool) {
+	if platformMarked {
+		return "", false
+	}
 	if flags&(nsEventModifierControl|nsEventModifierOption|nsEventModifierCommand) != 0 {
 		return "", false
 	}
-	spec, ok := macVirtualKeySpec(objc.Send[uint16](event, objc.RegisterName("keyCode")))
+	spec, ok := macVirtualKeySpec(keyCode)
 	if !ok {
 		return "", false
 	}

@@ -31,6 +31,12 @@ func TestMacOSBundleTCCMetadataAndSigningConsistency(t *testing.T) {
 				t.Errorf("%s missing required TCC usage description %s", rel, key)
 			}
 		}
+		// Terminals are custom text-input clients, so macOS must not offer
+		// one-time-code AutoFill unless a field opts in with a content type.
+		const autoFillKey = "<key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>"
+		if !strings.Contains(text, autoFillKey+"\n    <true/>") {
+			t.Errorf("%s must set %s to true", rel, autoFillKey)
+		}
 	}
 
 	entitlements, err := os.ReadFile(filepath.Join(root, "assets/macos/entitlements.plist"))
