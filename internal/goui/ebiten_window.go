@@ -966,7 +966,7 @@ func (w *EbitengineWindow) Update() error {
 // It is called before the post-queue layout so a keystroke is written to the
 // PTY as early as possible; the layout that follows observes any state change.
 func (w *EbitengineWindow) handleFrameInput(c *WorkspaceClient) error {
-	w.keyRepeat.observe(ebiten.IsKeyPressed, false)
+	w.keyRepeat.observeReleases(ebiten.IsKeyPressed)
 	// Command chords must not be swallowed or turned into text by the IME.
 	// Active composition remains owned by the input method until it commits.
 	if w.composition == "" && (ebiten.IsKeyPressed(ebiten.KeyControl) || ebiten.IsKeyPressed(ebiten.KeyMeta) || ebiten.IsKeyPressed(ebiten.KeyAlt)) {
@@ -1022,7 +1022,7 @@ func (w *EbitengineWindow) finishFrameInput(c *WorkspaceClient, handled bool, pr
 		w.Invalidate()
 	}
 	if handled || previousComposition != "" {
-		w.keyRepeat.observe(ebiten.IsKeyPressed, true)
+		w.keyRepeat.consumePressed(w.pressedKeys)
 	}
 	if !handled {
 		w.nativeKeys(c)

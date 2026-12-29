@@ -289,31 +289,29 @@ func (r *nativeKeyRepeater) useSystemRepeat(initial, interval time.Duration) {
 
 // Observe releases even on ticks owned by the IME. A consumed press must not
 // become a new physical press on the following tick while it is still held.
-func (r *nativeKeyRepeater) observe(pressed func(ebiten.Key) bool, consume bool) {
-	if !consume {
-		for k := range r.next {
-			if !pressed(k) {
-				delete(r.next, k)
-			}
-		}
-		for k := range r.consumed {
-			if !pressed(k) {
-				delete(r.consumed, k)
-			}
-		}
-		return
-	}
-	for k := ebiten.Key(0); k <= ebiten.KeyMax; k++ {
+func (r *nativeKeyRepeater) observeReleases(pressed func(ebiten.Key) bool) {
+	for k := range r.next {
 		if !pressed(k) {
 			delete(r.next, k)
-			delete(r.consumed, k)
-		} else {
-			if r.consumed == nil {
-				r.consumed = make(map[ebiten.Key]bool)
-			}
-			r.consumed[k] = true
-			delete(r.next, k)
 		}
+	}
+	for k := range r.consumed {
+		if !pressed(k) {
+			delete(r.consumed, k)
+		}
+	}
+}
+
+// Consume the same pressed-key snapshot that Update already sampled. No key
+// from this frame may become a fresh physical press until it is released.
+func (r *nativeKeyRepeater) consumePressed(keys []ebiten.Key) {
+	clear(r.next)
+	clear(r.consumed)
+	if len(keys) != 0 && r.consumed == nil {
+		r.consumed = make(map[ebiten.Key]bool)
+	}
+	for _, k := range keys {
+		r.consumed[k] = true
 	}
 }
 
@@ -346,6 +344,11 @@ func (r *nativeKeyRepeater) ready(k ebiten.Key, pressed bool, now time.Time) boo
 	if now.Before(next) {
 		return false
 	}
-	r.next[k] = now.Add(interval)
+	// Normal polling jitter must not accumulate one partial frame per repeat.
+	// After a stall, discard missed intervals rather than replaying them.
+	if now.Sub(next) >= interval {
+		next = now
+	}
+	r.next[k] = next.Add(interval)
 	return true
 }

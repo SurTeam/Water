@@ -34,23 +34,59 @@ func TestPhysicalKeyRepeatUsesTimeWithoutCatchUpBursts(t *testing.T) {
 	}
 }
 
+func TestPhysicalKeyRepeatPreservesCadenceBetweenPolls(t *testing.T) {
+	const initial, interval = 100 * time.Millisecond, 35 * time.Millisecond
+	for _, poll := range []time.Duration{time.Second / 60, time.Second / 120} {
+		r := nativeKeyRepeater{initial: initial, repeat: interval}
+		start := time.Unix(1, 0)
+		r.ready(ebiten.KeyBackspace, true, start)
+		repeats := 0
+		for elapsed := poll; elapsed < time.Second; elapsed += poll {
+			if r.ready(ebiten.KeyBackspace, true, start.Add(elapsed)) {
+				repeats++
+			}
+			want := 0
+			if elapsed >= initial {
+				want = 1 + int((elapsed-initial)/interval)
+			}
+			if repeats != want {
+				t.Fatalf("poll %v at %v: got %d repeats, want %d", poll, elapsed, repeats, want)
+			}
+		}
+	}
+}
+
 func TestIMEConsumedKeysStaySuppressedUntilRelease(t *testing.T) {
 	for _, k := range []ebiten.Key{ebiten.KeyEnter, ebiten.KeyBackspace, ebiten.KeyArrowDown} {
 		var r nativeKeyRepeater
 		now := time.Unix(1, 0)
 		pressed := func(key ebiten.Key) bool { return key == k }
-		r.observe(pressed, true)
+		r.consumePressed([]ebiten.Key{k})
 		for _, elapsed := range []time.Duration{time.Second / 60, time.Second} {
-			r.observe(pressed, false)
+			r.observeReleases(pressed)
 			if r.ready(k, true, now.Add(elapsed)) {
 				t.Fatalf("IME consumed key %v was sent again", k)
 			}
 		}
 		// A release can occur while composition still owns the frame.
-		r.observe(func(ebiten.Key) bool { return false }, true)
+		r.consumePressed(nil)
 		if !r.ready(k, true, now.Add(2*time.Second)) {
 			t.Fatalf("fresh press %v was suppressed", k)
 		}
+	}
+}
+
+func TestIMEConsumedChordTracksOnlyCurrentSnapshot(t *testing.T) {
+	var r nativeKeyRepeater
+	now := time.Unix(1, 0)
+	r.ready(ebiten.KeyBackspace, true, now)
+	r.consumePressed([]ebiten.Key{ebiten.KeyBackspace, ebiten.KeyEnter})
+	if r.ready(ebiten.KeyBackspace, true, now.Add(time.Second)) || r.ready(ebiten.KeyEnter, true, now.Add(time.Second)) {
+		t.Fatal("IME-owned chord leaked to physical input")
+	}
+	r.consumePressed([]ebiten.Key{ebiten.KeyEnter})
+	if !r.ready(ebiten.KeyBackspace, true, now.Add(2*time.Second)) || r.ready(ebiten.KeyEnter, true, now.Add(2*time.Second)) {
+		t.Fatal("only the released key should be available for a fresh press")
 	}
 }
 
@@ -93,10 +129,10 @@ func TestKeyRepeaterObserveOnlyScansTrackedKeysWhenNotConsuming(t *testing.T) {
 	}
 	r.consumed = map[ebiten.Key]bool{ebiten.KeyEnter: true}
 	calls := 0
-	r.observe(func(k ebiten.Key) bool {
+	r.observeReleases(func(k ebiten.Key) bool {
 		calls++
 		return k == ebiten.KeyBackspace
-	}, false)
+	})
 	if calls != 2 {
 		t.Fatalf("expected only tracked keys to be queried, got %d calls", calls)
 	}

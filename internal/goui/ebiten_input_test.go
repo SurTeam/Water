@@ -54,7 +54,7 @@ func TestNativePhysicalKeysReachVTEncoder(t *testing.T) {
 		{ebiten.KeyBackspace, "", "\x7f"}, {ebiten.KeyC, "ctrl-", "\x03"},
 		{ebiten.KeyDelete, "", "\x1b[3~"}, {ebiten.KeyDelete, "ctrl-", "\x1b[3;5~"},
 		{ebiten.KeySpace, "ctrl-", "\x00"}} {
-		specs := nativeKeySpecs(tc.mods, false, 0, func(k ebiten.Key) int {
+		specs := nativeKeySpecs([]ebiten.Key{tc.physical}, tc.mods, false, 0, func(k ebiten.Key) int {
 			if k == tc.physical {
 				return 1
 			}
@@ -102,8 +102,20 @@ func TestNativeTextEventsRespectKittyAllKeys(t *testing.T) {
 	}
 }
 
+func TestNativeKeySpecsOnlyChecksSampledKeys(t *testing.T) {
+	pressed := []ebiten.Key{ebiten.KeyArrowLeft, ebiten.KeyBackspace}
+	var visited []ebiten.Key
+	specs := nativeKeySpecs(pressed, "", false, 0, func(k ebiten.Key) int {
+		visited = append(visited, k)
+		return 1
+	})
+	if !reflect.DeepEqual(visited, pressed) || !reflect.DeepEqual(specs, []string{"Left", "Backspace"}) {
+		t.Fatalf("visited %v, emitted %v", visited, specs)
+	}
+}
+
 func TestNativePrintableKeysUseAllKeysPath(t *testing.T) {
-	specs := nativeKeySpecs("", false, 8, func(k ebiten.Key) int {
+	specs := nativeKeySpecs([]ebiten.Key{ebiten.KeyA}, "", false, 8, func(k ebiten.Key) int {
 		if k == ebiten.KeyA {
 			return 1
 		}
@@ -132,7 +144,7 @@ func TestNativeKeyboardAllPhysicalKeysHaveDefinedRoles(t *testing.T) {
 		ebiten.KeyContextMenu: true, ebiten.KeyPause: true, ebiten.KeyPrintScreen: true,
 	}
 	for k := ebiten.Key(0); k <= ebiten.KeyMax; k++ {
-		specs := nativeKeySpecs("ctrl-", false, 0, func(physical ebiten.Key) int {
+		specs := nativeKeySpecs([]ebiten.Key{k}, "ctrl-", false, 0, func(physical ebiten.Key) int {
 			if physical == k {
 				return 1
 			}
@@ -152,7 +164,7 @@ func TestNativeKeyboardAllPhysicalKeysHaveDefinedRoles(t *testing.T) {
 		}
 		_, printable := nativeKeyName(k, "")
 		if printable {
-			plain := nativeKeySpecs("", false, 0, func(physical ebiten.Key) int {
+			plain := nativeKeySpecs([]ebiten.Key{k}, "", false, 0, func(physical ebiten.Key) int {
 				if physical == k {
 					return 1
 				}
@@ -185,7 +197,7 @@ func TestNativeKeyboardControlAltFunctionAndKeypadEncoding(t *testing.T) {
 		{ebiten.KeyF13, "", "\x1b[25~"}, {ebiten.KeyF20, "ctrl-", "\x1b[34;5~"},
 		{ebiten.KeyF24, "", "\x1b[45~"}, {ebiten.KeyArrowLeft, "ctrl-alt-shift-", "\x1b[1;8D"},
 	} {
-		specs := nativeKeySpecs(tc.mods, false, 0, func(k ebiten.Key) int {
+		specs := nativeKeySpecs([]ebiten.Key{tc.physical}, tc.mods, false, 0, func(k ebiten.Key) int {
 			if k == tc.physical {
 				return 1
 			}
@@ -215,7 +227,7 @@ func TestNativePhysicalKeysIncludeKeysBeforeDigitZero(t *testing.T) {
 		{ebiten.KeyA, "cmd-", "cmd-A"}, {ebiten.KeySpace, "ctrl-", "ctrl-Space"}} {
 		t.Run(tc.want, func(t *testing.T) {
 			for _, duration := range []int{1, 22, 25} {
-				got := nativeKeySpecs(tc.mods, false, 0, func(k ebiten.Key) int {
+				got := nativeKeySpecs([]ebiten.Key{tc.key}, tc.mods, false, 0, func(k ebiten.Key) int {
 					if k == tc.key {
 						return duration
 					}
@@ -234,7 +246,7 @@ func TestNativeKeysRespectCompositionAndRepeatDelay(t *testing.T) {
 		composing bool
 		duration  int
 	}{{true, 1}, {false, 2}, {false, 23}} {
-		got := nativeKeySpecs("", tc.composing, 0, func(k ebiten.Key) int {
+		got := nativeKeySpecs([]ebiten.Key{ebiten.KeyBackspace}, "", tc.composing, 0, func(k ebiten.Key) int {
 			if k == ebiten.KeyBackspace {
 				return tc.duration
 			}

@@ -1673,8 +1673,8 @@ func (w *EbitengineWindow) nativeKeys(c *WorkspaceClient) {
 		}
 	}
 	now := time.Now()
-	for _, spec := range nativeKeySpecs(mods, w.composition != "", kittyFlags, func(k ebiten.Key) int {
-		if w.keyRepeat.ready(k, ebiten.IsKeyPressed(k), now) {
+	for _, spec := range nativeKeySpecs(w.pressedKeys, mods, w.composition != "", kittyFlags, func(k ebiten.Key) int {
+		if w.keyRepeat.ready(k, true, now) {
 			return 1
 		}
 		return 0
@@ -1688,13 +1688,13 @@ func (w *EbitengineWindow) nativeKeys(c *WorkspaceClient) {
 	}
 }
 
-// Enumerate physical keys from zero: KeyDigit0 is after letters, arrows and
-// Backspace in Ebitengine's enum. Printable text normally comes through the IME.
+// Update sampled the pressed keys in native key order, including keys before
+// KeyDigit0 (letters, arrows, Backspace). Printable text normally comes through the IME.
 // Kitty's report-all-keys flag suppresses that text path, so printable keys
 // must then come from the physical event path instead.
-func nativeKeySpecs(mods string, composing bool, kittyFlags int, durationOf func(ebiten.Key) int) []string {
+func nativeKeySpecs(keys []ebiten.Key, mods string, composing bool, kittyFlags int, durationOf func(ebiten.Key) int) []string {
 	var specs []string
-	for k := ebiten.Key(0); k <= ebiten.KeyMax; k++ {
+	for _, k := range keys {
 		duration := durationOf(k)
 		if duration != 1 && (duration < 22 || (duration-22)%3 != 0) {
 			continue
