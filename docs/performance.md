@@ -11,7 +11,7 @@
 
 ## 当前调度与队列逻辑
 
-GUI 窗口使用可变期限 timer：空闲时每 1s 进行维护检查，仅在聚焦且可见窗口的活动终端光标可见并启用闪烁时追加相位期限（600ms 显示、400ms 隐藏）。隐藏、非活动或滚出视口的光标不驱动闪烁重绘。worker invalidation 立即唤醒；排队输入、持续按键或未呈现 revision 保留约 60Hz 重试，若重试期限触发时 `Draw` 已呈现最新 revision 则直接转回空闲期限，避免每次失效触发双帧。光标闪烁资格改变后重新设置期限。窗口失焦时绘制稳定的非活动光标。悬停命中变化、焦点/缩放/字体变更走单帧失效（`invalidateOutput`），不再为了悬停切换拉起 120ms 的 `FPSModeVsyncOn` 连续渲染。
+GUI 窗口使用可变期限 timer：空闲时每 1s 进行维护检查，仅在聚焦且可见窗口的活动终端光标可见并启用闪烁时追加相位期限（600ms 显示、400ms 隐藏）。隐藏、非活动或滚出视口的光标不驱动闪烁重绘。worker invalidation 立即唤醒；排队输入、持续按键或未呈现 revision 保留约 60Hz 重试，若重试期限触发时 `Draw` 已呈现最新 revision 则直接转回空闲期限，避免每次失效触发双帧。一次唤醒可能落在 Ebitengine 时钟的下一个 tick 之前，该帧只调用 `Draw`、不调用 `Update`，而输入与排队请求只在 `Update` 中处理；`Draw` 发现本帧没有 `Update`（零 tick 帧）时调用 `invalidateOutput`，让调度器按约 60Hz 重试直到 tick 落地，不把输入留给 1s 空闲维护期限。光标闪烁资格改变后重新设置期限。窗口失焦时绘制稳定的非活动光标。悬停命中变化、焦点/缩放/字体变更走单帧失效（`invalidateOutput`），不再为了悬停切换拉起 120ms 的 `FPSModeVsyncOn` 连续渲染。
 
 每帧在 `Update` 入口集中缓存 `focused`/`minimized`/`fullscreen`（稳态帧每 250ms 或尺寸/焦点变化时刷新 `minimized`/`fullscreen`），避免 `Update`/`Draw`/`layout`/IME 重复跨主线程同步查询；`Layout` 仅在窗口尺寸变化或每 500ms 刷新显示器缩放；`platform.Update` 与 `maybeFitWindowHeight` 在配置/尺寸/焦点变化或每 500ms 运行；通知与长运行扫描按连接状态/`StateRevision` 指纹变化或每 1s 运行；空闲期不再每 250ms 强制执行空 `layout(c, nil)`（设置保存与 Agent 设置完成已主动触发失效）。无按键时跳过全键盘扫描，`nativeKeyRepeater.observe` 非消费帧仅检查已追踪按键；终端未启用 `any` 鼠标追踪时跳过普通 `MouseMove` 的终端鼠标回调；`Draw` 在未修改帧早退时不唤醒 `snapshotWake`。
 

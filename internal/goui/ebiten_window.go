@@ -244,6 +244,7 @@ type EbitengineWindow struct {
 	keyRepeat               nativeKeyRepeater
 	layoutRevision          uint64
 	drawnRevision           uint64
+	tickSeen                bool
 	lastDrawnScreenSize     image.Point
 	lastLayout              time.Time
 	overlayBounds           image.Rectangle
@@ -695,6 +696,7 @@ func (w *EbitengineWindow) deliverFileDrop(c *WorkspaceClient) {
 
 func (w *EbitengineWindow) Update() error {
 	now := time.Now()
+	w.tickSeen = true
 	w.frameStartedAt = now
 	w.frameFocused = ebiten.IsFocused()
 	if !w.frameStateValid || w.size != w.lastFrameSize || w.frameFocused != w.lastFocus || now.Sub(w.lastWindowStateCheck) >= 250*time.Millisecond {
@@ -1105,6 +1107,17 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 	}
 	w.invisibleSince = time.Time{}
 	w.invisibleReclaimed = false
+	// A wake can produce a zero-tick frame: Ebitengine's clock is not due for
+	// the next Update yet, so Draw runs without Update. Update is the only path
+	// that drains queued control requests and applies frame input (keys, IME
+	// text commands, shortcuts). Without a follow-up wake that input would wait
+	// for the 1 s idle maintenance timer, which reads as a ~1 s freeze after
+	// typing or switching panes. Invalidate so the scheduler retries at display
+	// cadence until an Update tick lands.
+	if !w.tickSeen {
+		w.invalidateOutput()
+	}
+	w.tickSeen = false
 	screenSize := screen.Bounds().Size()
 	sizeChanged := screenSize != w.lastDrawnScreenSize
 	resizingOrDragging := (w.drag != nil && w.drag.edges != 0) || isNativeWindowDragging()
