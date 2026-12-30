@@ -36,6 +36,14 @@ func (c *CellData) GetWidth() int {
 	return int(c.Content >> ContentWidthShift)
 }
 
+var asciiCellStrings = func() [128]string {
+	var table [128]string
+	for i := 0; i < 128; i++ {
+		table[i] = string(byte(i))
+	}
+	return table
+}()
+
 // GetChars returns the string representation of the cell content.
 func (c *CellData) GetChars() string {
 	if c.Content&ContentIsCombinedMask != 0 {
@@ -43,6 +51,9 @@ func (c *CellData) GetChars() string {
 	}
 	cp := c.Content & ContentCodepointMask
 	if cp != 0 {
+		if cp < 128 {
+			return asciiCellStrings[cp]
+		}
 		return string(rune(cp))
 	}
 	return ""

@@ -13,12 +13,12 @@ import (
 // functions (complementing the Z3 AST-to-SMT proofs in scripts/formal/gui_test.go).
 func TestPacingProof(t *testing.T) {
 	t.Run("publicationPeriod", func(t *testing.T) {
-		const floor = time.Second / 60
+		const floor = time.Second / 240
 		const ceil = time.Second / 10
 		frames := []time.Duration{
 			-time.Second, -1, 0, 1,
-			time.Second / 240, time.Second / 144, time.Second / 120,
 			floor - 1, floor, floor + 1,
+			time.Second / 144, time.Second / 120, time.Second / 60,
 			time.Second / 30, time.Second / 20,
 			ceil - 1, ceil, ceil + 1, time.Second,
 		}
@@ -94,29 +94,29 @@ func TestPacingProof(t *testing.T) {
 		const interval = (time.Second + echoBypassRate - 1) / echoBypassRate
 		// Zero-value time consumes initial burst once and blocks repeats.
 		var zeroBucket tokenBucket
-		if !zeroBucket.take(time.Time{}) || zeroBucket.take(time.Time{}) {
+		if !zeroBucket.take(time.Time{}, 0) || zeroBucket.take(time.Time{}, 0) {
 			t.Fatal("zero-time initial token failed")
 		}
 		// Exact interval boundary & backward-clock resilience (denials never move last).
 		var b tokenBucket
 		start := time.Unix(1, 0)
-		if !b.take(start) {
+		if !b.take(start, 0) {
 			t.Fatal("initial burst refused")
 		}
 		for _, dt := range []time.Duration{-time.Second, -1, 0, time.Millisecond, interval - 1} {
-			if b.take(start.Add(dt)) {
+			if b.take(start.Add(dt), 0) {
 				t.Fatalf("granted early/backward at dt=%v", dt)
 			}
 		}
-		if !b.take(start.Add(interval)) {
+		if !b.take(start.Add(interval), 0) {
 			t.Fatal("not refilled at exact ceiling interval")
 		}
-		// Sustained multi-rate traces must never grant more than 60 times in any <1s span.
-		for _, step := range []time.Duration{time.Millisecond, time.Second / 120, time.Second / 60, interval - 1, interval} {
+		// Sustained multi-rate traces must never grant more than echoBypassRate times in any <1s span.
+		for _, step := range []time.Duration{time.Millisecond, time.Second / 240, time.Second / 120, time.Second / 60, interval - 1, interval} {
 			var rateBucket tokenBucket
 			var grants []time.Time
 			for now := start; now.Sub(start) < 2*time.Second; now = now.Add(step) {
-				if rateBucket.take(now) {
+				if rateBucket.take(now, 0) {
 					if len(grants) > 0 && now.Sub(grants[len(grants)-1]) < interval {
 						t.Fatalf("step=%v: consecutive grants closer than %v", step, interval)
 					}
@@ -133,6 +133,17 @@ func TestPacingProof(t *testing.T) {
 				}
 			}
 		}
+		// Period parameter bounds echo bypass to the display refresh cadence.
+		var displayBucket tokenBucket
+		if !displayBucket.take(start, time.Second/120) {
+			t.Fatal("initial 120Hz echo refused")
+		}
+		if displayBucket.take(start.Add(time.Second/240), time.Second/120) {
+			t.Fatal("120Hz echo granted ahead of display period")
+		}
+		if !displayBucket.take(start.Add(time.Second/120), time.Second/120) {
+			t.Fatal("120Hz echo not refilled at display period")
+		}
 	})
 
 	t.Run("frameScheduleDelay", func(t *testing.T) {
@@ -142,24 +153,27 @@ func TestPacingProof(t *testing.T) {
 			600 * time.Millisecond, 600*time.Millisecond + 1,
 			999 * time.Millisecond, time.Second - 1,
 		}
-		for _, phase := range phases {
-			now := time.Unix(10, int64(phase))
-			for _, pending := range []bool{false, true} {
-				for _, blinking := range []bool{false, true} {
-					got := frameScheduleDelay(now, pending, blinking)
-					var want time.Duration
-					switch {
-					case pending:
-						want = time.Second / 60
-					case !blinking:
-						want = time.Second
-					case phase < 600*time.Millisecond:
-						want = 600*time.Millisecond - phase
-					default:
-						want = time.Second - phase
-					}
-					if got != want || got <= 0 || got > time.Second {
-						t.Fatalf("phase=%v pending=%t blinking=%t: got=%v want=%v", phase, pending, blinking, got, want)
+		frames := []time.Duration{0, time.Second / 240, time.Second / 120, time.Second / 60, time.Second / 30, time.Second}
+		for _, frame := range frames {
+			for _, phase := range phases {
+				now := time.Unix(10, int64(phase))
+				for _, pending := range []bool{false, true} {
+					for _, blinking := range []bool{false, true} {
+						got := frameScheduleDelay(now, pending, blinking, frame)
+						var want time.Duration
+						switch {
+						case pending:
+							want = publicationPeriod(frame)
+						case !blinking:
+							want = time.Second
+						case phase < 600*time.Millisecond:
+							want = 600*time.Millisecond - phase
+						default:
+							want = time.Second - phase
+						}
+						if got != want || got <= 0 || got > time.Second {
+							t.Fatalf("frame=%v phase=%v pending=%t blinking=%t: got=%v want=%v", frame, phase, pending, blinking, got, want)
+						}
 					}
 				}
 			}
@@ -191,8 +205,10 @@ func TestPacingProof(t *testing.T) {
 
 	t.Run("outputPublicationDelay", func(t *testing.T) {
 		base := time.Unix(10, 0)
-		for _, frame := range []time.Duration{0, time.Second / 120, time.Second / 60, time.Second / 30, time.Second} {
+		for _, frame := range []time.Duration{0, time.Second / 240, time.Second / 120, time.Second / 60, time.Second / 30, time.Second} {
 			period := publicationPeriod(frame)
+			idleDelay := min(idleCoalesceIdle, period/3)
+			capDelay := min(idleCoalesceMax, period*2/3)
 			// Empty burst past window or zero published publishes immediately.
 			if got := outputPublicationDelay(time.Time{}, time.Time{}, time.Time{}, base, 0, frame); got != 0 {
 				t.Fatalf("frame=%v empty burst delayed by %v", frame, got)
@@ -201,9 +217,9 @@ func TestPacingProof(t *testing.T) {
 			if got := outputPublicationDelay(time.Time{}, base, base, base, idleCoalesceMaxBytes, frame); got != 0 {
 				t.Fatalf("frame=%v first bulk burst delayed by %v", frame, got)
 			}
-			// First small burst after idle waits idleCoalesceIdle.
-			if got := outputPublicationDelay(time.Time{}, base, base, base, 64, frame); got != idleCoalesceIdle {
-				t.Fatalf("frame=%v first small burst: got=%v want=%v", frame, got, idleCoalesceIdle)
+			// First small burst after idle waits idleDelay.
+			if got := outputPublicationDelay(time.Time{}, base, base, base, 64, frame); got != idleDelay {
+				t.Fatalf("frame=%v first small burst: got=%v want=%v", frame, got, idleDelay)
 			}
 			for _, elapsed := range []time.Duration{-time.Millisecond, 0, time.Millisecond, period - 1, period, period + 1, time.Second} {
 				now := base.Add(elapsed)
@@ -222,15 +238,15 @@ func TestPacingProof(t *testing.T) {
 						}
 						continue
 					}
-					for _, startOff := range []time.Duration{0, idleCoalesceIdle, idleCoalesceMax, idleCoalesceMax + time.Millisecond} {
+					for _, startOff := range []time.Duration{0, idleDelay, capDelay, capDelay + time.Millisecond} {
 						burstStart := now.Add(-startOff)
-						for _, lastOff := range []time.Duration{0, idleCoalesceIdle / 2, idleCoalesceIdle, idleCoalesceMax} {
+						for _, lastOff := range []time.Duration{0, idleDelay / 2, idleDelay, capDelay} {
 							if lastOff > startOff {
 								continue
 							}
 							burstLast := now.Add(-lastOff)
-							deadline := burstLast.Add(idleCoalesceIdle)
-							if capDeadline := burstStart.Add(idleCoalesceMax); capDeadline.Before(deadline) {
+							deadline := burstLast.Add(idleDelay)
+							if capDeadline := burstStart.Add(capDelay); capDeadline.Before(deadline) {
 								deadline = capDeadline
 							}
 							want := max(0, deadline.Sub(now))
@@ -238,8 +254,8 @@ func TestPacingProof(t *testing.T) {
 							if got != want {
 								t.Fatalf("small burst frame=%v elapsed=%v start=-%v last=-%v: got=%v want=%v", frame, elapsed, startOff, lastOff, got, want)
 							}
-							if got < 0 || got > idleCoalesceMax || got > period {
-								t.Fatalf("small burst delay %v out of bounds [0, %v]", got, min(idleCoalesceMax, period))
+							if got < 0 || got > capDelay || got > period {
+								t.Fatalf("small burst delay %v out of bounds [0, %v]", got, min(capDelay, period))
 							}
 						}
 					}

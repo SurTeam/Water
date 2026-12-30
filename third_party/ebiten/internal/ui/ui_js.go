@@ -881,6 +881,10 @@ func (m *Monitor) Name() string {
 	return ""
 }
 
+func (m *Monitor) RefreshRate() int {
+	return 0
+}
+
 func (m *Monitor) DeviceScaleFactor() float64 {
 	if !theUI.hiDPIEnabled {
 		return 1

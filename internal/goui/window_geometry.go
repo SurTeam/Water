@@ -3,6 +3,7 @@ package goui
 import (
 	"image"
 	"math"
+	"time"
 
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/hajimehoshi/ebiten/v2"
@@ -45,6 +46,14 @@ func (w *EbitengineWindow) InitialWindowSize() image.Point {
 func (w *EbitengineWindow) refreshDisplayScale() {
 	if monitor := ebiten.Monitor(); monitor != nil {
 		w.scale = monitor.DeviceScaleFactor()
+		if hz := monitor.RefreshRate(); hz > 0 {
+			clamped := int32(min(max(hz, 30), 240))
+			if prev := w.displayRefreshHz.Swap(clamped); prev != clamped {
+				// Seed or update the smoothed display period immediately when
+				// starting up or moving to a display with a different refresh rate.
+				w.frameIntervalNanos.Store(int64(time.Second / time.Duration(clamped)))
+			}
+		}
 	}
 	// macOS may temporarily expose no monitor while its display is asleep.
 	// Preserve the last scale until the monitor becomes available again.

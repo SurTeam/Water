@@ -2,7 +2,6 @@ package govt
 
 import (
 	"bytes"
-	"hash/fnv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -573,12 +572,17 @@ func (e *Emulator) snapshot(reuseRows bool) Snapshot {
 			}
 		}
 		cells := make([]Cell, term.Cols())
-		h := fnv.New64a()
+		const (
+			fnvOffset64 uint64 = 14695981039346656037
+			fnvPrime64  uint64 = 1099511628211
+		)
+		h := fnvOffset64
 		var raw xterm.CellData
 		for col := 0; col < term.Cols(); col++ {
 			line.LoadCell(col, &raw)
+			text := raw.GetChars()
 			cell := Cell{
-				Text:          raw.GetChars(),
+				Text:          text,
 				Width:         uint8(raw.GetWidth()),
 				FG:            colorFromAttrs(&raw.AttributeData, true),
 				BG:            colorFromAttrs(&raw.AttributeData, false),
@@ -594,17 +598,23 @@ func (e *Emulator) snapshot(reuseRows bool) Snapshot {
 				cell.URLID = raw.Extended.URLID()
 				cell.LinkURI = e.term.HyperlinkURI(cell.URLID)
 			}
-			if strings.ContainsRune(cell.Text, terminalImagePlaceholder) {
+			// terminalImagePlaceholder (U+10EEEE) is 4 UTF-8 bytes; skip scanning short strings.
+			if len(text) >= 4 && strings.ContainsRune(text, terminalImagePlaceholder) {
 				cell.Invisible = true
 			}
-			if cell.Width == 0 && cell.Text == "" {
+			if cell.Width == 0 && text == "" {
 				// xterm uses width zero for the trailing half of wide glyphs.
 			} else if cell.Width == 0 {
 				cell.Width = 1
 			}
 			cells[col] = cell
 
-			_, _ = h.Write([]byte(cell.Text))
+			// Inline FNV-1a 64-bit hash: exact same bytes as fnv.New64a() without
+			// per-cell string-to-[]byte conversions or interface dispatch.
+			for i := 0; i < len(text); i++ {
+				h ^= uint64(text[i])
+				h *= fnvPrime64
+			}
 			var packed [16]byte
 			packed[0] = byte(cell.Width)
 			packed[1] = byte(cell.FG.Mode)
@@ -619,9 +629,12 @@ func (e *Emulator) snapshot(reuseRows bool) Snapshot {
 			put32(packed[4:8], cell.FG.Value)
 			put32(packed[8:12], cell.BG.Value)
 			put32(packed[12:16], uint32(cell.URLID))
-			_, _ = h.Write(packed[:])
+			for _, b := range packed {
+				h ^= uint64(b)
+				h *= fnvPrime64
+			}
 		}
-		s.RowsData[row] = Row{Cells: cells, Hash: h.Sum64(), Wrapped: line.IsWrapped}
+		s.RowsData[row] = Row{Cells: cells, Hash: h, Wrapped: line.IsWrapped}
 		if reuseRows {
 			nextRows[line] = cachedFrameRow{revision: line.Revision(), row: s.RowsData[row]}
 		}

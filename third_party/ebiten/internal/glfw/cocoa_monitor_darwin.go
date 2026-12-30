@@ -49,9 +49,33 @@ func modeIsGood(mode uintptr) bool {
 	return true
 }
 
-// getFallbackRefreshRate queries the I/O registry for the display refresh rate.
+var sel_maximumFramesPerSecond = objc.RegisterName("maximumFramesPerSecond")
+
+// nsScreenMaximumFramesPerSecond returns NSScreen.maximumFramesPerSecond (macOS 12+)
+// for the given display, or 0 if unavailable. On Apple Silicon ProMotion displays,
+// CGDisplayModeGetRefreshRate returns 0 and IOFramebuffer does not exist, so this
+// reports the real 120Hz (or Low Power Mode 60Hz) refresh rate.
+func nsScreenMaximumFramesPerSecond(displayID uint32) float64 {
+	screen := nsScreenForDisplayID(displayID)
+	if screen == 0 {
+		return 0
+	}
+	if screen.Send(objc.RegisterName("respondsToSelector:"), sel_maximumFramesPerSecond) == 0 {
+		return 0
+	}
+	if fps := int(screen.Send(sel_maximumFramesPerSecond)); fps > 0 {
+		return float64(fps)
+	}
+	return 0
+}
+
+// getFallbackRefreshRate queries NSScreen.maximumFramesPerSecond (macOS 12+)
+// and then the I/O registry for the display refresh rate.
 // This is needed when CGDisplayModeGetRefreshRate returns 0 (e.g. on ProMotion displays).
 func getFallbackRefreshRate(displayID uint32) float64 {
+	if fps := nsScreenMaximumFramesPerSecond(displayID); fps > 0 {
+		return fps
+	}
 	refreshRate := 60.0
 
 	var it uint32
@@ -522,7 +546,13 @@ func (m *Monitor) platformGetVideoMode() *VidMode {
 	}
 	defer cfRelease(mode)
 
-	vm := vidmodeFromCGDisplayMode(mode, m.platform.fallbackRefreshRate)
+	fallback := m.platform.fallbackRefreshRate
+	if cgDisplayModeGetRefreshRate(mode) == 0.0 {
+		if fps := nsScreenMaximumFramesPerSecond(m.platform.displayID); fps > 0 {
+			fallback = fps
+		}
+	}
+	vm := vidmodeFromCGDisplayMode(mode, fallback)
 	return &vm
 }
 

@@ -229,6 +229,7 @@ type EbitengineWindow struct {
 	cursorBlink             atomic.Bool
 	frameWake               chan struct{}
 	frameActivity           atomic.Int64
+	displayRefreshHz        atomic.Int32
 	frameIntervalNanos      atomic.Int64
 	lastDrawAt              time.Time
 	lastEventDrawAt         time.Time
@@ -337,7 +338,8 @@ func (w *EbitengineWindow) invalidateOutput() {
 // idle (event-driven) window are ignored so they do not look like slow frames.
 func (w *EbitengineWindow) notePresentedFrame(now time.Time) {
 	if !w.lastDrawAt.IsZero() {
-		if interval := now.Sub(w.lastDrawAt); interval > 0 && interval < 4*time.Second/60 {
+		gapLimit := 4 * w.frameInterval()
+		if interval := now.Sub(w.lastDrawAt); interval > 0 && interval < gapLimit {
 			previous := w.frameIntervalNanos.Load()
 			if previous <= 0 {
 				w.frameIntervalNanos.Store(int64(interval))
@@ -370,6 +372,9 @@ func (w *EbitengineWindow) notePresentedFrame(now time.Time) {
 func (w *EbitengineWindow) frameInterval() time.Duration {
 	value := w.frameIntervalNanos.Load()
 	if value <= 0 {
+		if hz := w.displayRefreshHz.Load(); hz > 0 {
+			return min(max(time.Second/time.Duration(hz), time.Second/240), time.Second/30)
+		}
 		return time.Second / 60
 	}
 	return min(max(time.Duration(value), time.Second/240), time.Second/30)
@@ -522,7 +527,7 @@ func (w *EbitengineWindow) scheduleFrames() {
 				pending := len(w.queue) > 0 || w.continuousInput.Load() || w.frameRevision.Load() != w.presentedRevision.Load()
 				if !pending {
 					retrying = false
-					timer.Reset(frameScheduleDelay(time.Now(), false, w.cursorBlink.Load()))
+					timer.Reset(frameScheduleDelay(time.Now(), false, w.cursorBlink.Load(), w.frameInterval()))
 					continue
 				}
 			}
@@ -534,7 +539,7 @@ func (w *EbitengineWindow) scheduleFrames() {
 		// maintenance and transitions of an actually visible blinking cursor.
 		pending := len(w.queue) > 0 || w.continuousInput.Load() || w.frameRevision.Load() != w.presentedRevision.Load()
 		retrying = pending
-		timer.Reset(frameScheduleDelay(time.Now(), pending, w.cursorBlink.Load()))
+		timer.Reset(frameScheduleDelay(time.Now(), pending, w.cursorBlink.Load(), w.frameInterval()))
 	}
 }
 
@@ -1058,7 +1063,7 @@ func (w *EbitengineWindow) Draw(screen *ebiten.Image) {
 		w.lastEventDrawAt = drawNow
 	} else {
 		if !w.lastEventDrawAt.IsZero() {
-			if interval := drawNow.Sub(w.lastEventDrawAt); interval > 0 && interval < 4*time.Second/60 {
+			if interval := drawNow.Sub(w.lastEventDrawAt); interval > 0 && interval < 4*w.frameInterval() {
 				sampleNativeLatency("present.interval", interval)
 			}
 		}
@@ -1298,6 +1303,7 @@ func (w *EbitengineWindow) handleRequest(r nativeRequest) {
 		state["window_position"] = []int{wx, wy}
 		state["window_size"] = []int{ww, wh}
 		state["display_scale"] = w.scale
+		state["display_refresh_rate"] = int(w.displayRefreshHz.Load())
 		state["overlay_bounds"] = []int{w.overlayBounds.Min.X, w.overlayBounds.Min.Y, w.overlayBounds.Max.X, w.overlayBounds.Max.Y}
 		state["ime_caret_bounds"] = []int{w.inputCaret.Min.X, w.inputCaret.Min.Y, w.inputCaret.Max.X, w.inputCaret.Max.Y}
 		if monitor := ebiten.Monitor(); monitor != nil {

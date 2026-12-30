@@ -11,13 +11,11 @@ import (
 )
 
 // A fast byte stream does not require presenting every intermediate screen.
-// Keep this clock independent of display-rate pointer/keyboard interaction.
-//
-// Non-echo streams never publish faster than 60/s, but must not be slower than
-// the display either: on a 30Hz panel a fixed 60Hz window would queue a second
-// frame that can never be shown. The input echo has its own bounded bypass.
+// Keep this clock aligned with the active display refresh rate (up to 240Hz,
+// and never slower than 10Hz) so 120Hz ProMotion / 144Hz / 240Hz displays
+// present at native smoothness while 30Hz/60Hz panels never queue unseen frames.
 func publicationPeriod(frameInterval time.Duration) time.Duration {
-	period := time.Second / 60
+	period := time.Second / 240
 	if frameInterval > period {
 		period = frameInterval
 	}
@@ -25,10 +23,9 @@ func publicationPeriod(frameInterval time.Duration) time.Duration {
 }
 
 // echoBypassRate caps how many input echoes may publish ahead of the shared
-// window per connection. One per frame is not a bound on a 120/144Hz display,
-// so a token bucket keeps the bypass at 60/s while the window still serves
-// every non-echo stream.
-const echoBypassRate = 60
+// window per connection even if the measured frame period is smaller. Within
+// that ceiling, tokenBucket.take also respects the display publicationPeriod.
+const echoBypassRate = 240
 
 // tokenBucket is a bounded-rate gate with capacity one. It is owned by the
 // pump goroutine, so it needs no locking.
@@ -37,10 +34,11 @@ type tokenBucket struct {
 	used bool
 }
 
-func (b *tokenBucket) take(now time.Time) bool {
+func (b *tokenBucket) take(now time.Time, period time.Duration) bool {
 	// Round up to whole nanoseconds. Denials never move the refill time.
 	const interval = (time.Second + echoBypassRate - 1) / echoBypassRate
-	if b.used && now.Sub(b.last) < interval {
+	minInterval := max(interval, period)
+	if b.used && now.Sub(b.last) < minInterval {
 		return false
 	}
 	b.last, b.used = now, true
@@ -54,16 +52,14 @@ const (
 )
 
 // outputPublicationDelay returns how long pending output must wait before its
-// snapshot is built. Non-echo streams never publish faster than 60/s, but must
-// not be slower than the display either: on a 30Hz panel a fixed 60Hz window
-// would queue a second frame that can never be shown. The input echo has its
-// own bounded bypass.
+// snapshot is built. Non-echo streams follow the display's refresh cadence
+// (clamped to [240Hz, 10Hz]); the input echo has its own bounded bypass.
 //
 // While output is continuous (within published+period), the shared cadence
 // applies. Once that window has elapsed, bulk streams publish immediately so
 // they never incur an extra display-period stall; small idle bursts wait
-// briefly (4ms idle, capped at 8ms from burst start) so a program's frame
-// split across multiple PTY events coalesces before the first snapshot.
+// briefly (scaled to at most period/3 idle and period*2/3 cap, preserving
+// 4ms/8ms at 60Hz while staying sub-frame on 120Hz/240Hz displays).
 func outputPublicationDelay(published, burstStart, burstLast, now time.Time, burstBytes int64, frameInterval time.Duration) time.Duration {
 	period := publicationPeriod(frameInterval)
 	if !published.IsZero() {
@@ -77,8 +73,10 @@ func outputPublicationDelay(published, burstStart, burstLast, now time.Time, bur
 	if burstLast.Before(burstStart) {
 		burstLast = burstStart
 	}
-	deadline := burstLast.Add(idleCoalesceIdle)
-	if capDeadline := burstStart.Add(idleCoalesceMax); capDeadline.Before(deadline) {
+	idleDelay := min(idleCoalesceIdle, period/3)
+	capDelay := min(idleCoalesceMax, period*2/3)
+	deadline := burstLast.Add(idleDelay)
+	if capDeadline := burstStart.Add(capDelay); capDeadline.Before(deadline) {
 		deadline = capDeadline
 	}
 	return max(0, deadline.Sub(now))
@@ -98,11 +96,12 @@ func (w *EbitengineWindow) noteVisibleTerminals(c *WorkspaceClient) {
 	w.visibleTerminals.Store(&ids)
 }
 
-// Keep idle maintenance independent of display cadence. A visible blinking
+// Keep idle maintenance independent of display cadence. Pending retries follow
+// the active display period (clamped to [240Hz, 10Hz]), and a visible blinking
 // cursor adds only its next phase deadline (600ms on, 400ms off).
-func frameScheduleDelay(now time.Time, pending, blinking bool) time.Duration {
+func frameScheduleDelay(now time.Time, pending, blinking bool, frameInterval time.Duration) time.Duration {
 	if pending {
-		return time.Second / 60
+		return publicationPeriod(frameInterval)
 	}
 	delay := time.Second
 	if blinking {

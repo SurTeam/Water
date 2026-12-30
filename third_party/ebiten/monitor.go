@@ -50,6 +50,11 @@ func (m *MonitorType) Size() (int, int) {
 	return (*ui.Monitor)(m).Size()
 }
 
+// RefreshRate returns the monitor's refresh rate in Hz. It returns 0 when the rate is unknown.
+func (m *MonitorType) RefreshRate() int {
+	return (*ui.Monitor)(m).RefreshRate()
+}
+
 // Monitor returns the current monitor.
 //
 // Monitor can return nil when no monitor is available.

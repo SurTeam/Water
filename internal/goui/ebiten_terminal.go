@@ -117,13 +117,21 @@ func classifyTerminalImageLayers(images []govt.TerminalImage) (hasDeepUnderlay, 
 }
 
 type nativeTerminalTexture struct {
-	rows        map[int]nativeRowTexture
-	images      map[uint64]*ebiten.Image
-	style       nativeTerminalStyle
-	surface     *ebiten.Image
-	nextRow     int
-	asciiGlyphs [4]asciiGlyphTable
-	rowBgMode   nativeRowBgMode
+	rows          map[int]nativeRowTexture
+	images        map[uint64]*ebiten.Image
+	style         nativeTerminalStyle
+	surface       *ebiten.Image
+	nextRow       int
+	asciiGlyphs   [4]asciiGlyphTable
+	rowBgMode     nativeRowBgMode
+	// Scratch buffers reused across recycleNativeRows calls to avoid per-frame map/slice churn.
+	matchBuf      []int
+	unusedBuf     []int
+	usedBuf       []bool
+	unusedSlotBuf []bool
+	byHashBuf     map[uint64][]int
+	nextRowsBuf   map[int]nativeRowTexture
+	preparedBuf   map[int]preparedRow
 }
 
 // Match content before recycling any texture: scrolling moves unchanged rows
@@ -184,24 +192,103 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 			return
 		}
 	}
-	matches, unused := matchNativeRows(rows, cache.rows)
-	unusedSlot := make(map[int]bool, len(unused))
-	for _, index := range unused {
-		unusedSlot[index] = true
+	n := len(rows)
+	maxIdx := n
+	for y := range cache.rows {
+		if y+1 > maxIdx {
+			maxIdx = y + 1
+		}
 	}
-	next := make(map[int]nativeRowTexture, len(rows))
-	prepared := make(map[int]preparedRow, len(rows))
+	if cap(cache.matchBuf) < n {
+		cache.matchBuf = make([]int, n)
+	} else {
+		cache.matchBuf = cache.matchBuf[:n]
+	}
+	matches := cache.matchBuf
+	for y := range matches {
+		matches[y] = -1
+	}
+	if cap(cache.usedBuf) < maxIdx {
+		cache.usedBuf = make([]bool, maxIdx)
+	} else {
+		cache.usedBuf = cache.usedBuf[:maxIdx]
+		clear(cache.usedBuf)
+	}
+	used := cache.usedBuf
+	if cache.byHashBuf == nil {
+		cache.byHashBuf = make(map[uint64][]int, len(cache.rows))
+	} else {
+		for h, s := range cache.byHashBuf {
+			cache.byHashBuf[h] = s[:0]
+		}
+	}
+	byHash := cache.byHashBuf
+	for y, row := range cache.rows {
+		if row.dirty {
+			continue
+		}
+		if y >= 0 && y < n && rows[y].Hash == row.hash {
+			matches[y] = y
+			used[y] = true
+			continue
+		}
+		byHash[row.hash] = append(byHash[row.hash], y)
+	}
+	for y, row := range rows {
+		if matches[y] >= 0 {
+			continue
+		}
+		if indices := byHash[row.Hash]; len(indices) > 0 {
+			index := indices[len(indices)-1]
+			matches[y] = index
+			if index >= 0 && index < len(used) {
+				used[index] = true
+			}
+			byHash[row.Hash] = indices[:len(indices)-1]
+		}
+	}
+	if cap(cache.unusedSlotBuf) < maxIdx {
+		cache.unusedSlotBuf = make([]bool, maxIdx)
+	} else {
+		cache.unusedSlotBuf = cache.unusedSlotBuf[:maxIdx]
+		clear(cache.unusedSlotBuf)
+	}
+	unusedSlot := cache.unusedSlotBuf
+	unused := cache.unusedBuf[:0]
+	for y := range cache.rows {
+		if y < 0 || y >= len(used) || !used[y] {
+			unused = append(unused, y)
+			if y >= 0 && y < len(unusedSlot) {
+				unusedSlot[y] = true
+			}
+		}
+	}
+	sort.Ints(unused)
+	cache.unusedBuf = unused
+
+	next := cache.nextRowsBuf
+	if next == nil {
+		next = make(map[int]nativeRowTexture, n)
+	} else {
+		clear(next)
+	}
+	prepared := cache.preparedBuf
+	if prepared == nil {
+		prepared = make(map[int]preparedRow, n)
+	} else {
+		clear(prepared)
+	}
 	for y, index := range matches {
 		if index >= 0 {
 			next[y] = cache.rows[index]
 			if row, ok := v.cache[index]; ok {
 				prepared[y] = row
 			}
-		} else if unusedSlot[y] {
+		} else if y < len(unusedSlot) && unusedSlot[y] {
 			// Keep row y's own previous texture slot when updating in place so
 			// a rasterDeadline break displays the previous frame instead of
 			// flashing blank background rows.
-			delete(unusedSlot, y)
+			unusedSlot[y] = false
 			texture := cache.rows[y]
 			texture.dirty = true
 			next[y] = texture
@@ -213,7 +300,7 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 	}
 	remaining := unused[:0]
 	for _, index := range unused {
-		if unusedSlot[index] {
+		if index >= 0 && index < len(unusedSlot) && unusedSlot[index] {
 			remaining = append(remaining, index)
 		}
 	}
@@ -238,6 +325,8 @@ func recycleNativeRows(cache *nativeTerminalTexture, v *TerminalView, rows []gov
 			}
 		}
 	}
+	cache.nextRowsBuf = cache.rows
+	cache.preparedBuf = v.cache
 	cache.rows, v.cache = next, prepared
 }
 
@@ -481,7 +570,10 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		defer endComposite()
 	}
 	nativeRect(dst, r, v.Theme.Background)
-	visibleImages := map[uint64]bool{}
+	var visibleImages map[uint64]bool
+	if len(snap.Images) > 0 || len(cache.images) > 0 {
+		visibleImages = make(map[uint64]bool, len(snap.Images))
+	}
 	drawGraphic := func(graphic govt.TerminalImage) {
 		visibleImages[graphic.ID] = true
 		tex := cache.images[graphic.ID]
@@ -497,7 +589,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 		if source.Empty() {
 			source = tex.Bounds()
 		}
-		op := &ebiten.DrawImageOptions{}
+		var op ebiten.DrawImageOptions
 		destW, destH := graphic.Width*cw, graphic.Height*lh
 		if source.Dx() != destW || source.Dy() != destH {
 			op.Filter = ebiten.FilterLinear
@@ -513,7 +605,7 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			}
 			imageDst = dst.SubImage(clip).(*ebiten.Image)
 		}
-		imageDst.DrawImage(tex.SubImage(source).(*ebiten.Image), op)
+		imageDst.DrawImage(tex.SubImage(source).(*ebiten.Image), &op)
 	}
 	if hasDeepUnderlay {
 		for _, graphic := range snap.Images {
@@ -540,14 +632,15 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			}
 		}
 	}
+	var rowOp ebiten.DrawImageOptions
 	for y := 0; y < rowCount; y++ {
 		rendered := cache.rows[y]
 		if rendered.image == nil || (rendered.dirty && !rendered.painted) {
 			continue
 		}
-		op := &ebiten.DrawImageOptions{}
-		op.GeoM.Translate(float64(r.Min.X), float64(r.Min.Y+y*lh))
-		dst.DrawImage(rendered.image, op)
+		rowOp.GeoM.Reset()
+		rowOp.GeoM.Translate(float64(r.Min.X), float64(r.Min.Y+y*lh))
+		dst.DrawImage(rendered.image, &rowOp)
 		if left, right, ok := selectionColumnsForSnapshot(snap, selection, y); ok {
 			clr := v.Theme.Selection
 			clr.A = 100
@@ -559,10 +652,12 @@ func (w *EbitengineWindow) drawTerminal(c *WorkspaceClient, dst *ebiten.Image, t
 			drawGraphic(graphic)
 		}
 	}
-	for id, tex := range cache.images {
-		if !visibleImages[id] {
-			tex.Deallocate()
-			delete(cache.images, id)
+	if len(cache.images) > 0 {
+		for id, tex := range cache.images {
+			if !visibleImages[id] {
+				tex.Deallocate()
+				delete(cache.images, id)
+			}
 		}
 	}
 	if terminalCursorVisible(snap) {

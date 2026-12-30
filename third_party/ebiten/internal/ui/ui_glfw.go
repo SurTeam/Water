@@ -1433,9 +1433,13 @@ func (u *glfwBackend) updateGame() error {
 	})
 
 	// When a window is not focused or in another space, SwapBuffers might return immediately and CPU might be busy.
-	// Mitigate this by sleeping (#982, #2521).
+	// Mitigate this by sleeping (#982, #2521). Adapt to the current monitor's refresh rate so visible unfocused
+	// windows on high-refresh displays are not throttled to 60Hz.
 	if unfocused {
-		const wait = time.Second / 60
+		wait := time.Second / 60
+		if rr := u.RefreshRate(); rr > 0 {
+			wait = min(max(time.Second/time.Duration(rr), time.Second/240), time.Second/30)
+		}
 		now := time.Now()
 		if next := u.unfocusedNextWake.Add(wait); next.After(now) {
 			u.unfocusedNextWake = next

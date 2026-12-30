@@ -627,7 +627,7 @@ func (c *WorkspaceClient) Run() {
 					echoTerm, selected = term, credit
 				}
 			}
-			if echoTerm != nil && echoTokens.take(now) {
+			if echoTerm != nil && echoTokens.take(now, publicationPeriod(native.frameInterval())) {
 				term := echoTerm
 				delete(pending, term)
 				delete(bursts, term)

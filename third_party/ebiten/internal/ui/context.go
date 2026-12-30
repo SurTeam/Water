@@ -271,7 +271,11 @@ func (c *context) swapBuffersOrWait(needsSwapBuffers bool, graphicsDriver graphi
 	var waitTime time.Duration
 	if !needsSwapBuffers || occluded {
 		// When swapping buffers is skipped and Draw is called too early, sleep for a while to suppress CPU usages (#2890).
+		// On visible high-refresh displays, pace at the display refresh rate instead of capping at 60Hz.
 		waitTime = time.Second / 60
+		if !occluded && refreshRate > 0 {
+			waitTime = min(max(time.Second/time.Duration(refreshRate), time.Second/240), time.Second/30)
+		}
 	} else if vsyncEnabled {
 		// In some environments, e.g. Linux on Parallels, SwapBuffers doesn't wait for the vsync (#2952).
 		// In the case when the display has high refresh rates like 240 [Hz], the wait time should be small.

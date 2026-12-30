@@ -663,14 +663,21 @@ func (v *TerminalView) prepareRowInto(row govt.Row, prepared preparedRow) prepar
 	var currentTextMergeable bool
 	var currentBG *backgroundRun
 	var joined strings.Builder
+	flushJoined := func() {
+		if currentText != nil && joined.Len() > 0 {
+			currentText.text = joined.String()
+			joined.Reset()
+		}
+	}
 	// Size text builders for content, not trailing empty grid padding.
 	textEnd := len(row.Cells)
-	for textEnd > 0 && !terminalCellNeedsText(row.Cells[textEnd-1], v.Hyperlinks) {
+	for textEnd > 0 && !terminalCellNeedsTextPtr(&row.Cells[textEnd-1], v.Hyperlinks) {
 		textEnd--
 	}
 
-	for column, cell := range row.Cells {
-		fg, bg := v.resolveColors(cell)
+	for column := range row.Cells {
+		cell := &row.Cells[column]
+		fg, bg := v.resolveColorsPtr(cell)
 		if bg != v.Theme.Background {
 			if currentBG != nil && currentBG.color == bg &&
 				currentBG.startColumn+currentBG.spanColumns == column {
@@ -689,9 +696,9 @@ func (v *TerminalView) prepareRowInto(row govt.Row, prepared preparedRow) prepar
 
 		// Empty grid cells have no font ink. Backgrounds were handled above;
 		// decorated blanks still need a run so underline/strike/link survives.
-		if !terminalCellNeedsText(cell, v.Hyperlinks) {
+		if !terminalCellNeedsTextPtr(cell, v.Hyperlinks) {
+			flushJoined()
 			currentText = nil
-			joined.Reset()
 			continue
 		}
 		text := cell.Text
@@ -713,7 +720,8 @@ func (v *TerminalView) prepareRowInto(row govt.Row, prepared preparedRow) prepar
 		if width < 1 {
 			width = 1
 		}
-		mergeable := v.Ligatures && width == 1 && !terminalCellGlyph(text)
+		asciiSingle := width == 1 && len(text) == 1 && text[0] < utf8.RuneSelf
+		mergeable := v.Ligatures && (asciiSingle || (width == 1 && !terminalCellGlyph(text)))
 		if v.Ligatures && mergeable && currentText != nil && currentTextMergeable && currentText.style == style &&
 			currentText.startColumn+currentText.spanColumns == column {
 			// A changing log line must not copy every growing prefix. Builder
@@ -723,15 +731,18 @@ func (v *TerminalView) prepareRowInto(row govt.Row, prepared preparedRow) prepar
 				joined.WriteString(currentText.text)
 			}
 			joined.WriteString(text)
-			currentText.text = joined.String()
 			currentText.spanColumns += width
 		} else {
-			joined.Reset()
+			flushJoined()
+			drawCols := 1
+			if !asciiSingle {
+				drawCols = v.glyphDrawColumns(row.Cells, column)
+			}
 			prepared.text = append(prepared.text, textRun{
 				startColumn: column,
 				spanColumns: width,
 				wide:        width == 2,
-				drawColumns: v.glyphDrawColumns(row.Cells, column),
+				drawColumns: drawCols,
 				text:        text,
 				style:       style,
 			})
@@ -739,6 +750,7 @@ func (v *TerminalView) prepareRowInto(row govt.Row, prepared preparedRow) prepar
 			currentTextMergeable = mergeable
 		}
 	}
+	flushJoined()
 	return prepared
 }
 
@@ -749,9 +761,17 @@ func (v *TerminalView) glyphDrawColumns(cells []govt.Cell, column int) int {
 	return govt.CellDrawingColumns(cells, column)
 }
 
+func terminalCellNeedsTextPtr(cell *govt.Cell, hyperlinks bool) bool {
+	return cell.Width != 0 && !cell.Invisible && (cell.Text != "" || cell.Underline || cell.Strikethrough || (hyperlinks && cell.LinkURI != ""))
+}
+
 func (v *TerminalView) resolveColors(cell govt.Cell) (color.NRGBA, color.NRGBA) {
-	fg := resolveColor(cell.FG, v.Theme.Foreground, v.Theme)
-	bg := resolveColor(cell.BG, v.Theme.Background, v.Theme)
+	return v.resolveColorsPtr(&cell)
+}
+
+func (v *TerminalView) resolveColorsPtr(cell *govt.Cell) (color.NRGBA, color.NRGBA) {
+	fg := resolveColor(cell.FG, v.Theme.Foreground, &v.Theme)
+	bg := resolveColor(cell.BG, v.Theme.Background, &v.Theme)
 	if cell.Inverse {
 		if cell.BG.Mode == govt.ColorDefault {
 			bg = v.Theme.InverseForeground
@@ -764,7 +784,7 @@ func (v *TerminalView) resolveColors(cell govt.Cell) (color.NRGBA, color.NRGBA) 
 	return fg, bg
 }
 
-func resolveColor(c govt.Color, fallback color.NRGBA, theme TerminalTheme) color.NRGBA {
+func resolveColor(c govt.Color, fallback color.NRGBA, theme *TerminalTheme) color.NRGBA {
 	switch c.Mode {
 	case govt.ColorPalette:
 		if c.Value < 256 {

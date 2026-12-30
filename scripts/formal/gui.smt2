@@ -6,12 +6,13 @@
 (declare-const busy Bool)
 (declare-const closing Bool)
 (define-fun zero () (_ BitVec 64) (_ bv0 64))
-(define-fun fast () (_ BitVec 64) (_ bv16666666 64))
+(define-fun fast () (_ BitVec 64) (_ bv4166666 64))
+(define-fun sixty () (_ BitVec 64) (_ bv16666666 64))
 (define-fun slow () (_ BitVec 64) (_ bv100000000 64))
 (define-fun oneSec () (_ BitVec 64) (_ bv1000000000 64))
 (define-fun blinkOn () (_ BitVec 64) (_ bv600000000 64))
 
-; 1. publicationPeriod: clamped to [60Hz, 10Hz] across all int64 inputs.
+; 1. publicationPeriod: clamped to [240Hz, 10Hz] across all int64 inputs.
 (push 1)
 (assert (bvslt frame fast))
 (check-sat) ; fast-clamp branch reachable
@@ -55,11 +56,11 @@
 (define-fun waitTime () (_ BitVec 64) (echoWaitBudget frame delay))
 (define-fun twice () (_ BitVec 64) (bvadd delay delay))
 (push 1)
-(assert (and (= frame fast) feasible (= waitTime cap)))
+(assert (and (= frame sixty) feasible (= waitTime cap)))
 (check-sat) ; 60Hz cap-limited branch reachable
 (pop 1)
 (push 1)
-(assert (and (= frame fast) feasible (= waitTime twice)))
+(assert (and (= frame sixty) feasible (= waitTime twice)))
 (check-sat) ; 60Hz latency-limited branch reachable
 (pop 1)
 (push 1)
@@ -139,11 +140,12 @@
 (check-sat)
 (pop 1)
 
-; 6. frameScheduleDelay: all 64-bit UnixNano timestamps (incl. negative/MinInt64).
+; 6. frameScheduleDelay: all 64-bit UnixNano timestamps (incl. negative/MinInt64)
+; and arbitrary frame intervals (pending retries follow publicationPeriod).
 (declare-const nowNano (_ BitVec 64))
 (declare-const pending Bool)
 (declare-const blinking Bool)
-(define-fun sched () (_ BitVec 64) (frameScheduleDelay nowNano pending blinking))
+(define-fun sched () (_ BitVec 64) (frameScheduleDelay nowNano pending blinking frame))
 (define-fun phase () (_ BitVec 64) (bvsrem nowNano oneSec))
 (push 1)
 (assert pending)
@@ -169,7 +171,7 @@
 (assert (not (and
   (bvsgt sched zero)
   (bvsle sched oneSec)
-  (=> pending (= sched fast))
+  (=> pending (= sched (publicationPeriod frame)))
   (=> (and (not pending) (not blinking)) (= sched oneSec))
   (=> (and (not pending) blinking (bvsge nowNano zero) (bvslt phase blinkOn))
       (and (= sched (bvsub blinkOn phase)) (bvsle sched blinkOn)))
@@ -178,24 +180,24 @@
 (check-sat)
 (pop 1)
 
-; 7. tokenBucket.take ceiling-interval rate bound: tight 60/s bound in <= 1s.
+; 7. tokenBucket.take ceiling-interval rate bound: tight 240/s bound in <= 1s.
 (declare-const grants (_ BitVec 64))
 (declare-const span (_ BitVec 64))
 (push 1)
-(assert (and (= grants (_ bv60 64))
+(assert (and (= grants (_ bv240 64))
              (bvsge span (bvmul (bvsub grants (_ bv1 64)) echoBypassInterval))
              (bvsle span oneSec)))
-(check-sat) ; 60 grants within 1s reachable
+(check-sat) ; 240 grants within 1s reachable
 (pop 1)
 (push 1)
 (assert (not (and
   (bvsgt echoBypassInterval zero)
-  (bvsge (bvmul (_ bv60 64) echoBypassInterval) oneSec)
-  (bvslt (bvmul (_ bv59 64) echoBypassInterval) oneSec)
+  (bvsge (bvmul (_ bv240 64) echoBypassInterval) oneSec)
+  (bvslt (bvmul (_ bv239 64) echoBypassInterval) oneSec)
   (=> (and (bvsge grants (_ bv1 64)) (bvsle grants (_ bv1000000 64))
            (bvsge span (bvmul (bvsub grants (_ bv1 64)) echoBypassInterval))
            (bvsle span oneSec))
-      (bvsle grants (_ bv60 64))))))
+      (bvsle grants (_ bv240 64))))))
 (check-sat)
 (pop 1)
 

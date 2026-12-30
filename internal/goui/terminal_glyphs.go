@@ -10,6 +10,9 @@ import (
 // Block elements describe fractions of a terminal cell, not font glyphs.
 // Their edges must meet even when line height exceeds the font's ink bounds.
 func terminalBlockRects(value string, width, height int) ([]image.Rectangle, bool) {
+	if len(value) == 0 || value[0] < utf8.RuneSelf {
+		return nil, false
+	}
 	r, n := utf8.DecodeRuneInString(value)
 	if n != len(value) || r < '\u2580' || r > '\u259f' {
 		return nil, false
@@ -55,7 +58,19 @@ func terminalBlockRects(value string, width, height int) ([]image.Rectangle, boo
 	}
 }
 
+func isAllASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 func terminalEmoji(value string) bool {
+	if len(value) == 0 || (len(value) == 1 && value[0] < utf8.RuneSelf) || isAllASCII(value) {
+		return false
+	}
 	if strings.ContainsRune(value, '\ufe0e') {
 		return false
 	}
@@ -64,17 +79,26 @@ func terminalEmoji(value string) bool {
 }
 
 func terminalCellGlyph(value string) bool {
+	if len(value) == 1 && value[0] < utf8.RuneSelf {
+		return false
+	}
 	r, _ := utf8.DecodeRuneInString(value)
 	return r >= utf8.RuneSelf && (unicode.IsSymbol(r) || r >= 0x2800 && r <= 0x28ff) ||
 		terminalEmoji(value) || terminalPrivateIcon(value)
 }
 
 func terminalPrivateIcon(value string) bool {
+	if len(value) == 0 || value[0] < utf8.RuneSelf {
+		return false
+	}
 	r, _ := utf8.DecodeRuneInString(value)
 	return unicode.Is(unicode.Co, r)
 }
 
 func terminalDrawingRects(value string, width, height int) ([]image.Rectangle, bool) {
+	if len(value) == 0 || value[0] < utf8.RuneSelf {
+		return nil, false
+	}
 	if rects, ok := terminalBlockRects(value, width, height); ok {
 		return rects, true
 	}

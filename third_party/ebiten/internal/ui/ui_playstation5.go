@@ -153,6 +153,10 @@ func (m *Monitor) Bounds() image.Rectangle {
 	return image.Rectangle{}
 }
 
+func (m *Monitor) RefreshRate() int {
+	return 0
+}
+
 func (m *Monitor) Name() string {
 	return ""
 }

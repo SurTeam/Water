@@ -12,8 +12,11 @@ import (
 func CellDrawingColumns(cells []Cell, column int) int {
 	cell := cells[column]
 	columns := max(1, int(cell.Width))
+	if columns != 1 || len(cell.Text) == 0 || cell.Text[0] < utf8.RuneSelf || column+1 >= len(cells) {
+		return columns
+	}
 	r, _ := utf8.DecodeRuneInString(cell.Text)
-	if columns != 1 || !unicode.Is(unicode.Co, r) || column+1 >= len(cells) {
+	if !unicode.Is(unicode.Co, r) {
 		return columns
 	}
 	next := cells[column+1]

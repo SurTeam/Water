@@ -143,3 +143,36 @@ func TestKeyRepeaterObserveOnlyScansTrackedKeysWhenNotConsuming(t *testing.T) {
 		t.Fatal("released consumed key was not cleared")
 	}
 }
+
+func TestDisplayRefreshRateAdaptsFrameIntervalAndCadence(t *testing.T) {
+	w := &EbitengineWindow{}
+	// Default before any monitor or presentation measurement is 60Hz.
+	if got, want := w.frameInterval(), time.Second/60; got != want {
+		t.Fatalf("default frameInterval=%v want=%v", got, want)
+	}
+	// ProMotion 120Hz monitor seeds frameInterval, publicationPeriod, and pending schedule delay.
+	w.displayRefreshHz.Store(120)
+	if got, want := w.frameInterval(), time.Second/120; got != want {
+		t.Fatalf("120Hz frameInterval=%v want=%v", got, want)
+	}
+	if got, want := publicationPeriod(w.frameInterval()), time.Second/120; got != want {
+		t.Fatalf("120Hz publicationPeriod=%v want=%v", got, want)
+	}
+	if got, want := frameScheduleDelay(time.Unix(10, 0), true, false, w.frameInterval()), time.Second/120; got != want {
+		t.Fatalf("120Hz pending schedule delay=%v want=%v", got, want)
+	}
+	// 240Hz monitor adapts up to 240Hz.
+	w.displayRefreshHz.Store(240)
+	if got, want := w.frameInterval(), time.Second/240; got != want {
+		t.Fatalf("240Hz frameInterval=%v want=%v", got, want)
+	}
+	// Out-of-range refresh rates clamp to [30Hz, 240Hz].
+	w.displayRefreshHz.Store(480)
+	if got, want := w.frameInterval(), time.Second/240; got != want {
+		t.Fatalf("480Hz clamped frameInterval=%v want=%v", got, want)
+	}
+	w.displayRefreshHz.Store(15)
+	if got, want := w.frameInterval(), time.Second/30; got != want {
+		t.Fatalf("15Hz clamped frameInterval=%v want=%v", got, want)
+	}
+}

@@ -315,6 +315,10 @@ type Monitor struct {
 	cache atomic.Pointer[monitorCache]
 }
 
+func (m *Monitor) RefreshRate() int {
+	return 0
+}
+
 // monitorCache is the monitor values and the tick they expire at. As there is no common way to
 // detect monitor changes in Android and iOS, the values are invalidated regularly.
 type monitorCache struct {
