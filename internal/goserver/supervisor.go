@@ -57,7 +57,7 @@ func (s *Server) EnableSupervisor() error {
 		}
 	}
 	s.supervisorBaseSocket = socket
-	current, legacySockets, legacyOwners, err := ensureSupervisor(socket, s.sharedSupervisor)
+	current, legacySockets, legacyOwners, err := ensureSupervisor(socket, s.sharedSupervisor, false)
 	if err != nil {
 		return err
 	}
@@ -67,6 +67,10 @@ func (s *Server) EnableSupervisor() error {
 	s.supervisorSocket = current
 	s.legacySupervisorSockets = legacySockets
 	return nil
+}
+
+func (s *Server) supervisorEnabled() bool {
+	return s.supervisorSocket != "" || len(s.legacySupervisorSockets) > 0 || s.supervisorBaseSocket != ""
 }
 
 // EnableSupervisorFromEnv enables the supervisor unless WATER_PTY_SUPERVISOR is
@@ -80,23 +84,22 @@ func (s *Server) EnableSupervisorFromEnv() error {
 }
 
 // refreshSupervisorGeneration re-runs the macOS binary-replacement check for a
-// server that stayed alive across an in-place upgrade. New shells move to a
-// supervisor started from the current binary; existing pane ids stay on their
-// previous supervisors so recovery can still resume them.
+// server that stayed alive across an in-place upgrade, and materializes the
+// current-generation supervisor on demand before spawning a new shell.
 func (s *Server) refreshSupervisorGeneration() error {
-	if s.supervisorSocket == "" || os.Getenv("WATER_PTY_SUPERVISOR") == "off" {
+	if !s.supervisorEnabled() || os.Getenv("WATER_PTY_SUPERVISOR") == "off" {
 		return nil
 	}
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
-	if s.supervisorSocket == "" {
+	if !s.supervisorEnabled() {
 		return nil
 	}
 	base := s.supervisorBaseSocket
 	if base == "" {
 		base = s.supervisorSocket
 	}
-	current, legacySockets, legacyOwners, err := ensureSupervisor(base, s.sharedSupervisor)
+	current, legacySockets, legacyOwners, err := ensureSupervisor(base, s.sharedSupervisor, true)
 	if err != nil {
 		return err
 	}
@@ -136,8 +139,10 @@ type probedSupervisor struct {
 // ensureSupervisor discovers all live supervisor generations belonging to base,
 // selects or starts the supervisor for new shells, reaps empty stale
 // generations, and maps each live legacy pane id to its newest owning
-// supervisor so multi-upgrade restarts never lose running PTYs.
-func ensureSupervisor(base string, shared bool) (current string, legacySockets []string, legacyOwners map[string]string, err error) {
+// supervisor so multi-upgrade restarts never lose running PTYs. When
+// startIfMissing is false and live legacy supervisors exist, starting a new
+// empty generation is deferred until a fresh shell is actually spawned.
+func ensureSupervisor(base string, shared bool, startIfMissing bool) (current string, legacySockets []string, legacyOwners map[string]string, err error) {
 	executable, execErr := supervisorExecutable()
 	var currentGen string
 	if execErr == nil {
@@ -242,6 +247,13 @@ func ensureSupervisor(base string, shared bool) (current string, legacySockets [
 			legacyOwners = nil
 		}
 		return current, legacySockets, legacyOwners, nil
+	}
+
+	if !startIfMissing && len(legacySockets) > 0 {
+		if len(legacyOwners) == 0 {
+			legacyOwners = nil
+		}
+		return "", legacySockets, legacyOwners, nil
 	}
 
 	next := base
@@ -629,7 +641,7 @@ func (s *Server) pruneOrphanedLegacyTerminals(adopted map[string]map[string]stru
 
 // detachSupervisorOnClose releases terminals without terminating their programs.
 func (s *Server) detachSupervisor() {
-	if s.supervisorSocket == "" {
+	if s.supervisorSocket == "" && len(s.legacySupervisorSockets) == 0 {
 		return
 	}
 	s.registry.DetachSupervisor()

@@ -6,9 +6,11 @@ import (
 	"os"
 	"time"
 
+	"github.com/SurTeam/Water/internal/gobuild"
 	"github.com/SurTeam/Water/internal/goclient"
 	"github.com/SurTeam/Water/internal/goconfig"
 	"github.com/SurTeam/Water/internal/gomodel"
+	"github.com/SurTeam/Water/internal/goplatform"
 	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/SurTeam/Water/internal/goremote"
 	"github.com/SurTeam/Water/internal/goui"
@@ -224,6 +226,63 @@ func shutdownLocalServer(w *goui.EbitengineWindow, session *goclient.Session) er
 		}
 	}
 	return nil
+}
+
+func localServerNeedsRestart(session *goclient.Session, executable string) bool {
+	if session == nil || goupdate.PreserveServer() {
+		return false
+	}
+	pid := session.Server.ServerPID
+	if pid <= 0 || pid == os.Getpid() {
+		return false
+	}
+	if !goprotocol.HasCapability(session.Server.Capabilities, "recovery/v1") {
+		return false
+	}
+	if session.Server.ServerRevision != gobuild.ServerRevision {
+		return true
+	}
+	replaced, err := goplatform.RunningBinaryReplaced(pid, executable)
+	return err == nil && replaced
+}
+
+// restartOutdatedLocalServer restarts a reused local server when its binary
+// was replaced on disk or its server revision differs from the newly launched
+// GUI. The recovery shutdown preserves live PTY supervisor processes so the
+// replacement server reattaches existing panes during RestorePending.
+func restartOutdatedLocalServer(session *goclient.Session, entry goui.ConnectionEntry, configPath string, variant string) (*goclient.Session, error) {
+	exe, err := os.Executable()
+	if err != nil || !localServerNeedsRestart(session, exe) {
+		return session, nil
+	}
+	if err := preflightLocalServerRestart(exe, variant); err != nil {
+		return session, nil
+	}
+	path := goclient.RecoveryPath(configPath, variant, recoveryEndpoint(entry))
+	endpoint := recoveryEndpoint(entry)
+	p, err := goclient.PrepareRecovery(session, path, variant, endpoint, true)
+	if err != nil {
+		// For example, another GUI window is connected or an existing recovery
+		// artifact is pending. Keep reusing the live server instead of blocking.
+		return session, nil
+	}
+	if err := session.CallTimeout("recovery.shutdown", map[string]any{"token": p.Token}, nil, 3*time.Second); err != nil {
+		_ = session.CallTimeout("recovery.cancel", map[string]any{"token": p.Token}, nil, time.Second)
+		return session, nil
+	}
+	if err := goclient.WaitForShutdown(goclient.New(entry.SocketPath), p.Layout.SourceInstance, 5*time.Second); err != nil {
+		return nil, err
+	}
+	_ = session.Close()
+	freshCfg, err := goconfig.Load(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("reload config after server shutdown; recovery saved at %s: %w", path, err)
+	}
+	newSession, _, _, err := connectOrStartWithRecovery(entry.SocketPath, configPath, freshCfg, variant, true)
+	if err != nil {
+		return nil, fmt.Errorf("start replacement; recovery saved at %s: %w", path, err)
+	}
+	return newSession, nil
 }
 
 func pendingRecovery(configPath, variant string, entry goui.ConnectionEntry) bool {

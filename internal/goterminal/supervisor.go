@@ -26,15 +26,20 @@ func (r *Registry) AttachSupervisor(socket string) error {
 	return r.AttachSupervisors(socket, nil)
 }
 
-// AttachSupervisors sends new shells to current. Programs already running under
-// prior generations keep their owning supervisor; only a recovery resume of
-// those ids goes to legacyOwners[id].
+// AttachSupervisors sends new shells to current (which may be empty while
+// startup defers launching a new generation until a fresh shell is needed).
+// Programs already running under prior generations keep their owning
+// supervisor; only a recovery resume of those ids goes to legacyOwners[id].
 func (r *Registry) AttachSupervisors(current string, legacyOwners map[string]string) error {
-	client, err := gosupervisor.Dial(current)
-	if err != nil {
-		return err
+	if current != "" {
+		client, err := gosupervisor.Dial(current)
+		if err != nil {
+			return err
+		}
+		_ = client.Close()
+	} else if len(legacyOwners) == 0 {
+		return errors.New("no supervisor socket available")
 	}
-	_ = client.Close()
 	owners := make(map[string]string, len(legacyOwners))
 	for id, sock := range legacyOwners {
 		if id != "" && sock != "" && sock != current {
@@ -45,6 +50,17 @@ func (r *Registry) AttachSupervisors(current string, legacyOwners map[string]str
 	r.supervisor = &Supervisor{socket: current, legacyOwners: owners}
 	r.mu.Unlock()
 	return nil
+}
+
+// HasLegacyOwner reports whether key currently maps to a live legacy supervisor.
+func (r *Registry) HasLegacyOwner(key uuid.UUID) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.supervisor == nil || len(r.supervisor.legacyOwners) == 0 {
+		return false
+	}
+	sock, ok := r.supervisor.legacyOwners[key.String()]
+	return ok && sock != ""
 }
 
 // ForgetLegacySupervisor removes stale resume routes pointing at a reaped
@@ -197,6 +213,9 @@ func (r *Registry) SpawnSupervised(key uuid.UUID, program string, args []string,
 	r.mu.RUnlock()
 	if supervisor == nil {
 		return nil, false, errors.New("terminal registry has no supervisor")
+	}
+	if targetSocket == "" {
+		return nil, false, errors.New("no active supervisor socket for new terminal")
 	}
 	// A second spawn for a live supervised terminal must return the existing
 	// mirror, otherwise the replacement would hide the publisher and the pane

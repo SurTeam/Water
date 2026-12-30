@@ -211,7 +211,14 @@ func (s *Server) restoreLayout(d gomodel.RecoveryLayout) error {
 		var terminal *goterminal.Terminal
 		var resumed bool
 		var spawnErr error
-		if s.supervisorSocket != "" {
+		if s.supervisorEnabled() {
+			// Only materialize a new-generation supervisor if this pane cannot
+			// resume from an existing live legacy supervisor.
+			if s.supervisorSocket == "" && !s.registry.HasLegacyOwner(pane.ID) {
+				if err := s.refreshSupervisorGeneration(); err != nil {
+					return fmt.Errorf("restore pane %s: %w", pane.ID, err)
+				}
+			}
 			// A supervised pane may still be running from the previous server:
 			// resume it instead of restarting the program inside it.
 			terminal, resumed, spawnErr = s.registry.SpawnSupervisedPane(pane.ID, program, args, n.Size, n.CWD, true, goterminal.RecoverySeed{InputModes: n.InputModes, AgentOSC: n.AgentOSC.Sequence()})
@@ -242,7 +249,7 @@ func (s *Server) restoreLayout(d gomodel.RecoveryLayout) error {
 	for _, t := range terms {
 		_, _ = s.watchTerminal(t.term, t.pane, t.meta)
 	}
-	if s.supervisorSocket != "" {
+	if s.supervisorEnabled() {
 		go s.pruneOrphanedLegacyTerminals(adopted)
 	}
 	return nil

@@ -223,10 +223,12 @@ func (s *Server) Close() error {
 	s.once.Do(func() {
 		close(s.closing)
 		s.web.stop()
-		if s.supervisorSocket != "" {
+		if s.supervisorSocket != "" || len(s.legacySupervisorSockets) > 0 {
 			// Only a validated recovery shutdown leaves programs for a successor.
 			if !s.preserveSupervisor.Load() {
-				err = s.shutdownSupervisor(s.supervisorSocket)
+				if s.supervisorSocket != "" {
+					err = s.shutdownSupervisor(s.supervisorSocket)
+				}
 				for _, legacy := range s.legacySupervisorSockets {
 					err = errors.Join(err, s.shutdownSupervisor(legacy))
 				}

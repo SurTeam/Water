@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/SurTeam/Water/internal/gobuild"
+	"github.com/SurTeam/Water/internal/goclient"
 	"github.com/SurTeam/Water/internal/goprotocol"
 )
 
@@ -88,5 +89,52 @@ func TestLocalRestartPreflightAcceptsMergedMainBinary(t *testing.T) {
 		t.Fatal("local restart preflight accepted release merged binary for dev variant")
 	} else if !strings.Contains(err.Error(), merged+" --internal-server") {
 		t.Fatalf("preflight diagnostic missing merged binary failure: %v", err)
+	}
+}
+
+func TestLocalServerNeedsRestart(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPID := os.Getpid() + 1
+	current := &goclient.Session{
+		Server: goprotocol.ServerInfo{
+			Descriptor: goprotocol.Descriptor{
+				ServerRevision: gobuild.ServerRevision,
+				Capabilities:   goprotocol.ServerCapabilities(),
+			},
+			ServerPID: otherPID,
+		},
+	}
+	if localServerNeedsRestart(nil, self) {
+		t.Fatal("nil session must not restart")
+	}
+	if localServerNeedsRestart(&goclient.Session{Server: goprotocol.ServerInfo{Descriptor: current.Server.Descriptor, ServerPID: os.Getpid()}}, self) {
+		t.Fatal("embedded in-process server must not restart")
+	}
+	noRecovery := &goclient.Session{
+		Server: goprotocol.ServerInfo{
+			Descriptor: goprotocol.Descriptor{
+				ServerRevision: "stale-revision",
+				Capabilities:   []string{"terminal-stream/v1"},
+			},
+			ServerPID: otherPID,
+		},
+	}
+	if localServerNeedsRestart(noRecovery, self) {
+		t.Fatal("server without recovery/v1 must not auto-restart")
+	}
+	outdated := &goclient.Session{
+		Server: goprotocol.ServerInfo{
+			Descriptor: goprotocol.Descriptor{
+				ServerRevision: "stale-revision",
+				Capabilities:   goprotocol.ServerCapabilities(),
+			},
+			ServerPID: otherPID,
+		},
+	}
+	if !localServerNeedsRestart(outdated, self) {
+		t.Fatal("server with different revision must restart")
 	}
 }

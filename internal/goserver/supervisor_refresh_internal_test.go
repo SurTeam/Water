@@ -211,16 +211,36 @@ func TestMultiGenerationSupervisorResumesAcrossGenerationsAndReapsEmpty(t *testi
 		_ = srv.Close()
 	}()
 
-	// Empty stale gen0 on base must be shut down immediately, freeing base for the new supervisor.
+	// Empty stale gen0 on base must be shut down immediately, without eagerly
+	// starting an empty replacement supervisor while live legacy panes exist.
 	waitSupervisorDone(t, gen0, "gen0")
-	if got := SupervisorSocketForServer(srv); got != base {
-		t.Fatalf("current supervisor socket = %q, want freed base %q", got, base)
+	if got := SupervisorSocketForServer(srv); got != "" {
+		t.Fatalf("current supervisor socket = %q, want empty (deferred until fresh spawn)", got)
+	}
+	startedMu.Lock()
+	startedCount := len(started)
+	startedMu.Unlock()
+	if startedCount != 0 {
+		t.Fatalf("expected 0 eagerly started supervisors, got %d", startedCount)
 	}
 
 	// Restore layout containing panes from BOTH gen1 and gen2: both must resume with unchanged PIDs.
 	layout := makeRecoveryLayout(tmpDir, pane1, pane2)
 	if err := srv.restoreLayout(layout); err != nil {
 		t.Fatalf("restoreLayout: %v", err)
+	}
+	startedMu.Lock()
+	startedCount = len(started)
+	startedMu.Unlock()
+	if startedCount != 0 {
+		t.Fatalf("expected 0 supervisors started during pure legacy resume, got %d", startedCount)
+	}
+	// Refreshing for a fresh shell must materialize the new generation on the freed base socket.
+	if err := srv.refreshSupervisorGeneration(); err != nil {
+		t.Fatalf("refreshSupervisorGeneration: %v", err)
+	}
+	if got := SupervisorSocketForServer(srv); got != base {
+		t.Fatalf("current supervisor socket after refresh = %q, want freed base %q", got, base)
 	}
 
 	tid1, ok := srv.model.TerminalForPane(pane1)

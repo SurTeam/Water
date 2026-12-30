@@ -176,7 +176,14 @@ func runWindowWithConnections(socket, configPath string, cfg goconfig.AppConfig,
 	multi.SetServerOperator(operations.operate)
 	localEntry := goui.ConnectionEntry{ID: uuid.New(), Name: "Local", Kind: "local", Status: "connected", SocketPath: socket}
 
-	localSession, _, _, localErr := connectOrStartWithRecovery(socket, configPath, cfg, buildVariant, pendingRecovery(configPath, buildVariant, localEntry))
+	localSession, _, localStarted, localErr := connectOrStartWithRecovery(socket, configPath, cfg, buildVariant, pendingRecovery(configPath, buildVariant, localEntry))
+	if localErr == nil && !localStarted && !pendingRecovery(configPath, buildVariant, localEntry) && !isIsolatedTestLaunch() {
+		if replacedSession, err := restartOutdatedLocalServer(localSession, localEntry, configPath, buildVariant); err == nil {
+			localSession = replacedSession
+		} else if replacedSession == nil {
+			localErr = err
+		}
+	}
 	w.SetUpdateRestartAllowed(true)
 	if localErr == nil {
 		w.SetQuitServerHandler(func() error {

@@ -930,9 +930,11 @@ func (s *Server) spawnInPane(paneID uuid.UUID, program string, args []string, si
 	}
 	var t *goterminal.Terminal
 	var err error
-	if s.supervisorSocket != "" {
+	if s.supervisorEnabled() {
 		// A preserved server may still be attached to a pre-update supervisor
-		// whose binary was replaced on disk. Re-check before creating shells.
+		// whose binary was replaced on disk, or may have deferred starting the
+		// current generation while resuming legacy panes. Materialize/refresh
+		// before creating new shells.
 		if refreshErr := s.refreshSupervisorGeneration(); refreshErr != nil {
 			return nil, refreshErr
 		}
