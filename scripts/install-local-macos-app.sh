@@ -11,6 +11,7 @@ set -euo pipefail
 # Environment:
 #   WATER_APP_VARIANT   release (default) or dev
 #   WATER_APP_VERSION   product version (default: VERSION)
+#   WATER_PYTHON        Python 3 interpreter (used by the build and GUI discovery)
 #   CODESIGN_IDENTITY   explicit codesign identity (default: auto-detect SurTeamCode)
 #   INSTALL_DIR         target Applications directory (default: /Applications)
 
@@ -36,7 +37,7 @@ for arg in "$@"; do
     --relaunch) relaunch=1 ;;
     --skip-build) skip_build=1 ;;
     -h|--help)
-      sed -n '4,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '4,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -123,6 +124,69 @@ rm -rf "$staging_app" "$backup_app"
 ditto "$built_app" "$staging_app"
 codesign --verify --deep --strict "$staging_app"
 
+target_exec="${target_app}/Contents/MacOS/${gui_binary}"
+
+# Use the original executable path and individual argv entries. The merged binary
+# also hosts server, PTY, CLI, MCP and updater roles; never signal by process name.
+if [[ "$relaunch" == "1" ]]; then
+  python_bin="${WATER_PYTHON:-${HOME}/.venv/bin/python}"
+  if [[ ! -x "$python_bin" ]]; then python_bin="$(command -v python3)"; fi
+fi
+
+list_gui_pids() {
+  "$python_bin" "$root_dir/scripts/local-macos-gui-pids.py" "$target_exec"
+}
+
+wait_for_gui_exit() {
+  local attempts="$1" remaining_pids i
+  for ((i=0; i<attempts; i++)); do
+    remaining_pids="$(list_gui_pids)" || return 2
+    [[ -z "$remaining_pids" ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+stop_gui() {
+  local remaining_pids
+  remaining_pids="$(list_gui_pids)" || return 1
+  [[ -z "$remaining_pids" ]] && return 0
+  echo "Requesting running $app_name GUI to quit (preserving water-server and terminals)..."
+  # Address existing GUI PIDs, not an app name/path which may launch it or
+  # select a different copy via LaunchServices.
+  osascript -l JavaScript -e 'ObjC.import("AppKit");
+    function run(pids) {
+      pids.forEach(function(pid) {
+        var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(pid));
+        if (app && !app.isNil()) app.terminate;
+      });
+    }' $remaining_pids >/dev/null 2>&1 || true
+  if wait_for_gui_exit 25; then return 0; fi
+  remaining_pids="$(list_gui_pids)" || return 1
+  if [[ -n "$remaining_pids" ]]; then
+    echo "$remaining_pids" | xargs kill -TERM >/dev/null 2>&1 || true
+    if wait_for_gui_exit 20; then return 0; fi
+  fi
+  remaining_pids="$(list_gui_pids)" || return 1
+  if [[ -n "$remaining_pids" ]]; then
+    echo "Force-stopping unresponsive $app_name GUI (preserving water-server and terminals)..."
+    echo "$remaining_pids" | xargs kill -KILL >/dev/null 2>&1 || true
+    if wait_for_gui_exit 10; then return 0; fi
+  fi
+  remaining_pids="$(list_gui_pids)" || return 1
+  [[ -z "$remaining_pids" ]]
+}
+
+# Stage and verify first, but quit the running GUI before renaming or deleting
+# the bundle it was launched from. Never replace or launch if exit was not
+# verified; a failed discovery is not evidence that no GUI is running.
+if [[ "$relaunch" == "1" ]]; then
+  if ! stop_gui; then
+    echo "error: could not verify that all running $app_name GUI processes exited; installation aborted" >&2
+    exit 1
+  fi
+fi
+
 if [[ -d "$target_app" ]]; then
   mv "$target_app" "$backup_app"
 fi
@@ -138,56 +202,11 @@ rm -rf "$backup_app"
 echo "Installed $target_app"
 codesign -dv "$target_app" 2>&1 | grep -E '^(Executable|Identifier|Authority|Signature)=' || true
 
-target_exec="${target_app}/Contents/MacOS/${gui_binary}"
-
-list_gui_pids() {
-  local pid cmd args first_arg
-  while read -r pid cmd; do
-    [[ -z "$pid" || -z "$cmd" ]] && continue
-    if [[ "$cmd" != "$target_exec" && "$cmd" != "$target_exec "* ]]; then
-      continue
-    fi
-    args="${cmd#"$target_exec"}"
-    read -r first_arg _ <<<"$args" || first_arg=""
-    case "$first_arg" in
-      ""|-psn_*|--foreground|--control-socket|--control-socket=*|--socket|--socket=*|--config|--config=*|--ssh|--ssh=*)
-        echo "$pid"
-        ;;
-    esac
-  done < <(ps -axo pid=,command= 2>/dev/null || true)
-}
-
 if [[ "$relaunch" == "1" ]]; then
-  if [[ -n "$(list_gui_pids || true)" ]]; then
-    echo "Requesting running $app_name GUI to quit (preserving water-server and terminals)..."
-    osascript -e 'with timeout of 2 seconds' -e "tell application \"$app_name\" to quit" -e 'end timeout' >/dev/null 2>&1 || true
-    for _ in $(seq 1 25); do
-      if [[ -z "$(list_gui_pids || true)" ]]; then
-        break
-      fi
-      sleep 0.1
-    done
-    remaining_pids="$(list_gui_pids || true)"
-    if [[ -n "$remaining_pids" ]]; then
-      echo "$remaining_pids" | xargs kill -TERM >/dev/null 2>&1 || true
-      for _ in $(seq 1 20); do
-        if [[ -z "$(list_gui_pids || true)" ]]; then
-          break
-        fi
-        sleep 0.1
-      done
-    fi
-    remaining_pids="$(list_gui_pids || true)"
-    if [[ -n "$remaining_pids" ]]; then
-      echo "Force-stopping unresponsive $app_name GUI (preserving water-server and terminals)..."
-      echo "$remaining_pids" | xargs kill -KILL >/dev/null 2>&1 || true
-      for _ in $(seq 1 10); do
-        if [[ -z "$(list_gui_pids || true)" ]]; then
-          break
-        fi
-        sleep 0.1
-      done
-    fi
+  remaining_pids="$(list_gui_pids)"
+  if [[ -n "$remaining_pids" ]]; then
+    echo "error: $app_name GUI started during installation; refusing to launch a second GUI" >&2
+    exit 1
   fi
   open -a "$target_app"
   echo "Relaunched $target_app"

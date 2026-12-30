@@ -28,7 +28,8 @@ macOS app 的 `Contents/Resources/Licenses` 、Linux archive 和 Windows ZIP 的
 - 需要真实签名时显式设置 `CODESIGN_IDENTITY` 和 `CODESIGN_REQUIRED=1`；本地 ad-hoc/unsigned 产物只能作为构建或签名交接中间物。
 - `SurTeamCode.p12` 只作为本地导入材料，放在仓库外并限制权限；`.env`、密码、p12、明文 identity 不得进入源码、workflow、日志或 shell tracing。Actions 只使用 `SURTEAM_CODE_P12_BASE64`、`SURTEAM_SIGN_PASS` 和可选的 `SURTEAM_SIGNING_IDENTITY`。
 - 本地与 Action 均必须签合并主二进制（`water`/`water-dev`；若旧版交接归档含独立 helper 则一并签名）和 app bundle，并执行 `codesign --verify --deep --strict`；失败不得发布。主二进制与 app bundle 必须统一使用应用自身的 `--identifier "$bundle_id"` 和 `assets/macos/entitlements.plist`（CI signing-only workflow 内联等价 entitlements），并与 `assets/macos/Info.plist.template` 中的标准终端 `NS*UsageDescription` 配合，使脱离 LaunchServices 归属的 detached server/PTY supervisor 进程在 macOS TCC 中与系统设置里的 `Water` 权限条目保持一致。Action 使用临时 keychain，`always()` 清理 keychain 和 p12。`CODESIGN_SKIP=1` 与 `CODESIGN_REQUIRED` 互斥。
-- macOS 本机无需经过 GitHub Release 即可直接本地升级：运行 `bash scripts/install-local-macos-app.sh`（可加 `--relaunch` 优雅重启 GUI）会自动使用本机 keychain 中的 `SurTeamCode` 证书（拒绝 ad-hoc 降级）构建、验签并原子替换 `/Applications/Water.app`，同时保留运行中的本地 server（`--internal-server`）与 PTY supervisor（`--pty-supervisor`）会话。
+- macOS 本机无需经过 GitHub Release 即可直接本地升级：运行 `bash scripts/install-local-macos-app.sh`（可加 `--relaunch` 优雅重启 GUI）会自动使用本机 keychain 中的 `SurTeamCode` 证书（拒绝 ad-hoc 降级）构建、验签并原子替换 `/Applications/Water.app`，同时保留运行中的本地 server（`--internal-server`）与 PTY supervisor（`--pty-supervisor`）会话。 `--relaunch` 在 staging 验签后、替换前按当前用户、目标 App 的可执行文件及完整 argv 定位并退出该 App 的 GUI；无法确认 GUI 已退出则中止安装，替换后再次确认没有 GUI 才打开新版本。该过程使用构建脚本已有的 Python 3（可用 `WATER_PYTHON` 指定）。
+- macOS 合并二进制的多个进程不一定是多个 GUI：单窗口、默认本地服务与一个 PTY supervisor 通常对应三个 `water`（或三个 `water-dev`）进程。用 `ps -axww -o pid=,ppid=,command= | grep -E '/[w]ater(-dev|-server|-srv-dev|-pty|-pty-dev)?( |$)' ` 查看完整角色和参数。GUI 重启会复用正常运行的 server；升级后新建终端时，旧 PTY supervisor 可能继续保存其原有的存活 pane，新 supervisor 服务新建 pane，旧非共享 supervisor 在最后一个存活 pane 关闭或退出后由 server 回收。不能按进程名批量杀进程，也不能仅凭进程总数判断 GUI 残留。
 
 
 ## Build
