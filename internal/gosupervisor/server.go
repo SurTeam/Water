@@ -4,8 +4,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"github.com/SurTeam/Water/internal/gopty"
 	"io"
 	"net"
 	"os"
@@ -15,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SurTeam/Water/internal/goplatform"
+	"github.com/SurTeam/Water/internal/gopty"
 	"github.com/google/uuid"
 )
 
@@ -59,6 +59,7 @@ type Server struct {
 	generation map[string]uint64
 	terms      map[string]*terminal
 	ln         net.Listener
+	release    func()
 	done       chan struct{}
 	once       sync.Once
 }
@@ -158,19 +159,11 @@ func (s *Server) Listen(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if conn, err := net.DialTimeout("unix", path, 200*time.Millisecond); err == nil {
-		_ = conn.Close()
-		return fmt.Errorf("supervisor socket already served: %s", path)
-	}
-	_ = os.Remove(path)
-	ln, err := net.Listen("unix", path)
+	ln, release, err := goplatform.ListenOwnedSocket(path)
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		_ = ln.Close()
-		return err
-	}
+	s.release = release
 	s.ln = ln
 	go s.accept()
 	return nil
@@ -196,6 +189,9 @@ func (s *Server) Close() error {
 	var err error
 	s.once.Do(func() {
 		close(s.done)
+		if s.release != nil {
+			defer s.release()
+		}
 		if s.ln != nil {
 			err = s.ln.Close()
 		}

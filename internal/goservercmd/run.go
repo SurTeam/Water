@@ -16,10 +16,10 @@ import (
 	"github.com/SurTeam/Water/internal/gobridge"
 	"github.com/SurTeam/Water/internal/gobuild"
 	"github.com/SurTeam/Water/internal/goconfig"
+	"github.com/SurTeam/Water/internal/godaemon"
 	"github.com/SurTeam/Water/internal/goplatform"
 	"github.com/SurTeam/Water/internal/goprotocol"
 	"github.com/SurTeam/Water/internal/goserver"
-	"github.com/SurTeam/Water/internal/gosupervisor"
 )
 
 // ServerFlag is the internal multi-call flag used when the main Water binary
@@ -114,25 +114,14 @@ func Run(args []string, internalServer bool) {
 	}
 
 	if ptySupervisor {
-		stopMemory := configureDaemonMemory(true)
-		defer stopMemory()
-		// Internal role: hold PTYs so a restarted server can resume programs.
-		supervisor := gosupervisor.NewServer()
-		sig := make(chan os.Signal, 2)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-		if err := supervisor.Listen(socket); err != nil {
+		if err := godaemon.RunSupervisor(socket); err != nil {
 			fmt.Fprintln(os.Stderr, "water-server: pty supervisor:", err)
 			os.Exit(1)
 		}
-		select {
-		case <-sig:
-		case <-supervisor.Done():
-		}
-		_ = supervisor.Close()
 		return
 	}
 
-	stopMemory := configureDaemonMemory(false)
+	stopMemory := godaemon.ConfigureMemory(false)
 	defer stopMemory()
 
 	cfg, err := goconfig.Load(configPath)
@@ -146,26 +135,27 @@ func Run(args []string, internalServer bool) {
 
 	srv := goserver.NewWithConfig(socket, cfg)
 	srv.ConfigPath = configPath
-	// Own panes through a PTY supervisor so a later server instance can resume the
-	// programs instead of restarting them. Failure to start it is reported but
-	// must not prevent the server from serving terminals itself.
-	if err := srv.EnableSupervisorFromEnv(); err != nil {
-		fmt.Fprintln(os.Stderr, "water-server: pty supervisor unavailable, terminals run in-process:", err)
-	}
 	srv.Build = buildVariant
 	srv.Version = serverVersion
-	if err := srv.Initialize(initialWorkspace, initialTerminal); err != nil {
-		fmt.Fprintln(os.Stderr, "water-server: initialize:", err)
-		os.Exit(1)
-	}
-
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	signal.Ignore(syscall.SIGHUP)
-	go func() { <-sig; _ = srv.Close() }()
-
-	fmt.Fprintf(os.Stderr, "water-server(go): %s\n", socket)
-	if err := srv.ListenAndServe(); err != nil {
+	// Claim the server socket before creating backend state: a losing starter
+	// must not spawn a supervisor or a pane for an already-owned endpoint.
+	if err := srv.ListenAndServeWithStartup(func() error {
+		if err := srv.EnableSupervisorFromEnv(); err != nil {
+			if errors.Is(err, goserver.ErrSupervisorEndpointUncertain) {
+				return fmt.Errorf("water-server: live PTY ownership not verified; retry startup without creating terminals: %w", err)
+			}
+			fmt.Fprintln(os.Stderr, "water-server: pty supervisor unavailable, terminals run in-process:", err)
+		}
+		if err := srv.Initialize(initialWorkspace, initialTerminal); err != nil {
+			return fmt.Errorf("water-server: initialize: %w", err)
+		}
+		sig := make(chan os.Signal, 2)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		signal.Ignore(syscall.SIGHUP)
+		go func() { <-sig; _ = srv.Close() }()
+		fmt.Fprintf(os.Stderr, "water-server(go): %s\n", socket)
+		return nil
+	}); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

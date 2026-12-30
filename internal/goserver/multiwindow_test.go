@@ -2,6 +2,7 @@ package goserver
 
 import (
 	"github.com/SurTeam/Water/internal/goclient"
+	"github.com/SurTeam/Water/internal/goplatform"
 	"github.com/google/uuid"
 	"net"
 	"os"
@@ -166,4 +167,24 @@ func TestFocusedWindowOwnsPTYResize(t *testing.T) {
 	resize(b, 60)
 	resize(a, 110)
 	check(60)
+}
+
+func TestCompetingServerCannotInitializeBackend(t *testing.T) {
+	path := filepath.Join("/tmp", "water-start-"+uuid.NewString()+".sock")
+	t.Cleanup(func() { os.Remove(path + ".lock") })
+	owner, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	if err := goplatform.LockFile(owner, true); err != nil {
+		t.Fatal(err)
+	}
+	defer goplatform.UnlockFile(owner)
+	s := New(path)
+	ran := false
+	err = s.ListenAndServeWithStartup(func() error { ran = true; return nil })
+	if err == nil || ran {
+		t.Fatalf("competing server initialized backend: ran=%v err=%v", ran, err)
+	}
 }

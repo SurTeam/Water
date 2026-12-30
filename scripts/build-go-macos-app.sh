@@ -9,6 +9,7 @@ set -euo pipefail
 #   CODESIGN_IDENTITY   codesign identity (default: - for ad-hoc)
 #   CODESIGN_REQUIRED   require a non-ad-hoc identity (default: 0)
 #   CODESIGN_SKIP       leave the bundle unsigned (default: 0)
+#   WATER_LOCAL_PREVIOUS_APP   existing app path for stable local PTY helper builds
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
@@ -33,11 +34,13 @@ case "$variant" in
     app_name="Water Dev"
     bundle_id="dev.water.terminal.dev"
     gui_installed_name="water-dev"
+    pty_installed_name="water-pty-dev"
     ;;
   release)
     app_name="Water"
     bundle_id="dev.water.terminal"
     gui_installed_name="water"
+    pty_installed_name="water-pty"
     ;;
   *)
     echo "error: WATER_APP_VARIANT must be dev or release" >&2
@@ -69,6 +72,13 @@ go build -trimpath -ldflags="$ldflags" -o "$build_dir/water" ./cmd/water
 rm -rf "$app_dir"
 mkdir -p "$macos_dir" "$resources_dir"
 install -m 755 "$build_dir/water" "$macos_dir/$gui_installed_name"
+# A local GUI-only rebuild must not replace the executable that owns live PTYs.
+# Build a headless helper independent of GUI/product/VCS metadata. A real
+# backend-code/toolchain change still generates new code, deliberately.
+if [[ -n "${WATER_LOCAL_PREVIOUS_APP:-}" ]]; then
+  CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$build_dir/pty-helper" ./cmd/water-pty
+  install -m 755 "$build_dir/pty-helper" "$macos_dir/$pty_installed_name"
+fi
 install -m 644 "$root_dir/assets/macos/Water.icns" "$resources_dir/Water.icns"
 bash "$root_dir/scripts/package-licenses.sh" "$resources_dir/Licenses"
 
@@ -109,9 +119,29 @@ elif [[ "$codesign_identity" == "-" ]]; then
   # Detached server/PTY processes launched from the merged binary disclaim
   # LaunchServices ownership, so the binary must carry the app bundle
   # identifier and TCC entitlements to match System Settings.
+  if [[ -x "$macos_dir/$pty_installed_name" ]]; then
+    codesign --force --sign - --identifier "$bundle_id" --entitlements "$entitlements" "$macos_dir/$pty_installed_name" >/dev/null
+  fi
   codesign --force --sign - --identifier "$bundle_id" --entitlements "$entitlements" "$macos_dir/$gui_installed_name" >/dev/null
   codesign --force --sign - --entitlements "$entitlements" "$app_dir" >/dev/null
 else
+  if [[ -x "$macos_dir/$pty_installed_name" ]]; then
+    pty_helper="$macos_dir/$pty_installed_name"
+    codesign --force --options runtime --timestamp --identifier "$bundle_id" --entitlements "$entitlements" --sign "$codesign_identity" "$pty_helper" >/dev/null
+    # Signing timestamps can differ even for identical code. Compare the code
+    # directory identity and signing chain, and reuse only a valid helper with
+    # identical code and signer, preserving its original bytes and mtime.
+    previous_helper="$WATER_LOCAL_PREVIOUS_APP/Contents/MacOS/$pty_installed_name"
+    if [[ -f "$previous_helper" && ! -L "$previous_helper" ]] &&
+        codesign --verify --strict "$previous_helper" >/dev/null 2>&1; then
+      previous_identity="$(codesign -dv --verbose=4 "$previous_helper" 2>&1 | grep -E '^(CDHash|Identifier|TeamIdentifier|Authority)=')"
+      current_identity="$(codesign -dv --verbose=4 "$pty_helper" 2>&1 | grep -E '^(CDHash|Identifier|TeamIdentifier|Authority)=')"
+      if [[ "$previous_identity" == "$current_identity" && "$current_identity" == *"CDHash="* ]]; then
+        cp -p "$previous_helper" "$pty_helper"
+        echo "Reused unchanged signed PTY helper"
+      fi
+    fi
+  fi
   codesign --force --options runtime --timestamp --identifier "$bundle_id" --entitlements "$entitlements" --sign "$codesign_identity" "$macos_dir/$gui_installed_name" >/dev/null
   codesign --force --options runtime --timestamp --entitlements "$entitlements" --sign "$codesign_identity" "$app_dir" >/dev/null
 fi

@@ -29,8 +29,21 @@ func TestRefreshSupervisorGenerationNoopWhenCurrent(t *testing.T) {
 	if err := server.UseSupervisor(socket); err != nil {
 		t.Fatal(err)
 	}
-	if err := server.refreshSupervisorGeneration(); err != nil {
+	pane := uuid.New()
+	pid := spawnTestSupervisedPane(t, socket, pane, t.TempDir())
+	for i := 0; i < 5; i++ {
+		if err := server.refreshSupervisorGeneration(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client, err := gosupervisor.Dial(socket)
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer client.Close()
+	terms, err := client.List()
+	if err != nil || len(terms) != 1 || terms[0].PID != pid || terms[0].Exited {
+		t.Fatalf("unchanged supervisor did not retain pane %s pid %d: %v %v", pane, pid, terms, err)
 	}
 	if got := SupervisorSocketForServer(server); got != socket {
 		t.Fatalf("supervisor socket = %q, want %q", got, socket)

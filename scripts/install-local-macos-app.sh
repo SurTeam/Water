@@ -52,11 +52,13 @@ case "$variant" in
     app_name="Water"
     bundle_id="dev.water.terminal"
     gui_binary="water"
+    pty_binary="water-pty"
     ;;
   dev)
     app_name="Water Dev"
     bundle_id="dev.water.terminal.dev"
     gui_binary="water-dev"
+    pty_binary="water-pty-dev"
     ;;
   *)
     echo "error: WATER_APP_VARIANT must be release or dev" >&2
@@ -92,6 +94,7 @@ if [[ "$skip_build" == "0" ]]; then
   WATER_APP_VARIANT="$variant" \
     CODESIGN_IDENTITY="$codesign_identity" \
     CODESIGN_REQUIRED=1 \
+    WATER_LOCAL_PREVIOUS_APP="$target_app" \
     bash "$root_dir/scripts/build-go-macos-app.sh"
 fi
 
@@ -121,6 +124,20 @@ trap cleanup EXIT
 
 rm -rf "$staging_app" "$backup_app"
 ditto "$built_app" "$staging_app"
+# If local builds produced byte-identical signed PTY helpers, retain the
+# installed inode across the bundle swap. This also preserves its mtime so
+# the running supervisor is not falsely considered a new generation.
+old_pty="$target_app/Contents/MacOS/$pty_binary"
+new_pty="$staging_app/Contents/MacOS/$pty_binary"
+if [[ -f "$old_pty" && ! -L "$old_pty" && -f "$new_pty" && ! -L "$new_pty" ]] &&
+    cmp -s "$old_pty" "$new_pty"; then
+  if ! ln "$old_pty" "$new_pty.reuse"; then
+    echo "error: unable to preserve unchanged PTY helper inode; installation aborted" >&2
+    exit 1
+  fi
+  mv -f "$new_pty.reuse" "$new_pty"
+  echo "Preserved unchanged PTY helper executable"
+fi
 codesign --verify --deep --strict "$staging_app"
 
 if [[ -d "$target_app" ]]; then

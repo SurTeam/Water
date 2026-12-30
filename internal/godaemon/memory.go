@@ -1,4 +1,4 @@
-package goservercmd
+package godaemon
 
 import (
 	"os"
@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// configureDaemonMemory keeps the long-lived headless server and PTY supervisor
+// ConfigureMemory keeps the long-lived headless server and PTY supervisor
 // processes lean in RSS while respecting explicit user GOGC/GOMEMLIMIT settings.
-func configureDaemonMemory(ptySupervisor bool) func() {
+func ConfigureMemory(ptySupervisor bool) func() {
 	if os.Getenv("GOGC") == "" {
 		if ptySupervisor {
 			debug.SetGCPercent(35)

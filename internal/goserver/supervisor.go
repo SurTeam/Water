@@ -20,6 +20,11 @@ import (
 	"github.com/google/uuid"
 )
 
+// ErrSupervisorEndpointUncertain means a previously available endpoint
+// cannot safely be classified or attached. Starting in-process shells in this
+// situation could discard live PTYs that should remain recoverable.
+var ErrSupervisorEndpointUncertain = errors.New("PTY supervisor endpoint is uncertain")
+
 var (
 	checkBinaryReplaced = goplatform.RunningBinaryReplaced
 	startSupervisorFunc = startSupervisor
@@ -62,7 +67,7 @@ func (s *Server) EnableSupervisor() error {
 		return err
 	}
 	if err := s.registry.AttachSupervisors(current, legacyOwners); err != nil {
-		return err
+		return fmt.Errorf("%w: attach supervisor: %v", ErrSupervisorEndpointUncertain, err)
 	}
 	s.supervisorSocket = current
 	s.legacySupervisorSockets = legacySockets
@@ -130,7 +135,6 @@ type probedSupervisor struct {
 	startedAt   time.Time
 	socketMtime time.Time
 	liveIDs     []string
-	listOK      bool
 }
 
 // ensureSupervisor discovers all live supervisor generations belonging to base,
@@ -149,15 +153,24 @@ func ensureSupervisor(base string, shared bool) (current string, legacySockets [
 	for _, sock := range candidates {
 		client, dialErr := gosupervisor.Dial(sock)
 		if dialErr != nil {
+			// A timeout, permission error or busy listener is not evidence
+			// that a supervisor is dead. Never start another over its socket.
 			if goplatform.ConnectionRefused(dialErr) {
-				removeStaleSocketFile(sock)
+				goplatform.RemoveStaleOwnedSocket(sock)
+				continue
 			}
-			continue
+			if errors.Is(dialErr, os.ErrNotExist) {
+				continue
+			}
+			return "", nil, nil, fmt.Errorf("%w: probe %s: %v", ErrSupervisorEndpointUncertain, sock, dialErr)
 		}
 		execPath, pid, execInfoErr := client.Executable()
 		replaced := supervisorReplacedInfo(execPath, pid, execInfoErr, executable, execErr)
 		terms, listErr := client.List()
 		_ = client.Close()
+		if listErr != nil {
+			return "", nil, nil, fmt.Errorf("%w: list %s: %v", ErrSupervisorEndpointUncertain, sock, listErr)
+		}
 
 		var startedAt, socketMtime time.Time
 		if info, statErr := os.Stat(sock); statErr == nil {
@@ -173,11 +186,9 @@ func ensureSupervisor(base string, shared bool) (current string, legacySockets [
 		}
 
 		var liveIDs []string
-		if listErr == nil {
-			for _, term := range terms {
-				if !term.Exited {
-					liveIDs = append(liveIDs, term.ID)
-				}
+		for _, term := range terms {
+			if !term.Exited {
+				liveIDs = append(liveIDs, term.ID)
 			}
 		}
 		probed = append(probed, probedSupervisor{
@@ -187,7 +198,6 @@ func ensureSupervisor(base string, shared bool) (current string, legacySockets [
 			startedAt:   startedAt,
 			socketMtime: socketMtime,
 			liveIDs:     liveIDs,
-			listOK:      listErr == nil,
 		})
 	}
 
@@ -221,7 +231,7 @@ func ensureSupervisor(base string, shared bool) (current string, legacySockets [
 			occupied[p.socket] = true
 			continue
 		}
-		if p.listOK && len(p.liveIDs) == 0 && !(shared && p.socket == base) {
+		if len(p.liveIDs) == 0 && !(shared && p.socket == base) {
 			if shutdownSupervisorSocket(p.socket) == nil {
 				continue
 			}
@@ -255,6 +265,9 @@ func ensureSupervisor(base string, shared bool) (current string, legacySockets [
 		}
 	}
 	if err := startSupervisorFunc(next, executable); err != nil {
+		if len(occupied) != 0 {
+			return "", nil, nil, fmt.Errorf("%w: replacement supervisor: %v", ErrSupervisorEndpointUncertain, err)
+		}
 		return "", nil, nil, err
 	}
 	if len(legacyOwners) == 0 {
@@ -341,21 +354,11 @@ func hasLiveTerminals(terms []gosupervisor.ListedTerminal) bool {
 	return false
 }
 
-func removeStaleSocketFile(path string) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return
-	}
-	if info.Mode()&os.ModeSocket != 0 {
-		_ = os.Remove(path)
-	}
-}
-
 func shutdownSupervisorSocket(socket string) error {
 	client, err := gosupervisor.Dial(socket)
 	if err != nil {
 		if goplatform.ConnectionRefused(err) {
-			removeStaleSocketFile(socket)
+			goplatform.RemoveStaleOwnedSocket(socket)
 			return nil
 		}
 		if errors.Is(err, os.ErrNotExist) {
@@ -367,7 +370,6 @@ func shutdownSupervisorSocket(socket string) error {
 	if err := client.Shutdown(); err != nil {
 		return err
 	}
-	removeStaleSocketFile(socket)
 	return nil
 }
 
@@ -450,8 +452,14 @@ func supervisorReplacedInfo(executable string, pid int, execInfoErr error, curre
 		return true
 	}
 	if currentErr == nil && currentExecutable != "" && executable != currentExecutable {
-		// The running process reports the path it was started from. An in-place
-		// upgrade replaces the file this server would start now.
+		// A different helper path is a migration, not the running executable.
+		// Keep live panes on the old supervisor and start the new helper.
+		// Resolve equivalent symlink spellings before treating it as a change.
+		previous, oldErr := filepath.EvalSymlinks(executable)
+		current, newErr := filepath.EvalSymlinks(currentExecutable)
+		if oldErr != nil || newErr != nil || previous != current {
+			return true
+		}
 		executable = currentExecutable
 	}
 	replaced, err := checkBinaryReplaced(pid, executable)
@@ -520,7 +528,7 @@ func (s *Server) maybeReapLegacySupervisor(socket string, exclude ...uuid.UUID) 
 			client, err := gosupervisor.Dial(socket)
 			if err != nil {
 				if goplatform.ConnectionRefused(err) {
-					removeStaleSocketFile(socket)
+					goplatform.RemoveStaleOwnedSocket(socket)
 					s.dropLegacySupervisor(socket)
 				} else if errors.Is(err, os.ErrNotExist) {
 					s.dropLegacySupervisor(socket)
@@ -544,7 +552,6 @@ func (s *Server) maybeReapLegacySupervisor(socket string, exclude ...uuid.UUID) 
 				return
 			}
 			if err := client.Shutdown(); err == nil {
-				removeStaleSocketFile(socket)
 				s.dropLegacySupervisor(socket)
 			}
 			_ = client.Close()
@@ -583,7 +590,7 @@ func (s *Server) pruneOrphanedLegacyTerminals(adopted map[string]map[string]stru
 		client, err := gosupervisor.Dial(sock)
 		if err != nil {
 			if goplatform.ConnectionRefused(err) {
-				removeStaleSocketFile(sock)
+				goplatform.RemoveStaleOwnedSocket(sock)
 				s.dropLegacySupervisor(sock)
 			} else if errors.Is(err, os.ErrNotExist) {
 				s.dropLegacySupervisor(sock)
@@ -613,7 +620,6 @@ func (s *Server) pruneOrphanedLegacyTerminals(adopted map[string]map[string]stru
 		if keptLive == 0 {
 			if !s.preserveSupervisor.Load() && !s.registry.HasLiveTerminalOnSupervisor(sock) {
 				if err := client.Shutdown(); err == nil {
-					removeStaleSocketFile(sock)
 					s.dropLegacySupervisor(sock)
 				}
 			}

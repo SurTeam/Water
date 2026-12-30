@@ -51,12 +51,12 @@ type Server struct {
 	supervisorSocket        string
 	legacySupervisorSockets []string
 	preserveSupervisor      atomic.Bool
-	lifecycleMu            sync.Mutex
-	sharedSupervisor       bool
-	model                  *gomodel.Model
-	listener               net.Listener
-	closing                chan struct{}
-	once                   sync.Once
+	lifecycleMu             sync.Mutex
+	sharedSupervisor        bool
+	model                   *gomodel.Model
+	listener                net.Listener
+	closing                 chan struct{}
+	once                    sync.Once
 
 	opsMu   sync.RWMutex
 	ops     map[uuid.UUID]OperationSnapshot
@@ -145,6 +145,12 @@ func (s *Server) Initialize(initialWorkspace, initialTerminal bool) error {
 }
 
 func (s *Server) ListenAndServe() error {
+	return s.ListenAndServeWithStartup(nil)
+}
+
+// ListenAndServeWithStartup claims the endpoint before starting a supervisor or
+// initializing terminals. A competing process must not create backend state.
+func (s *Server) ListenAndServeWithStartup(startup func() error) error {
 	if s.SocketPath == "" {
 		return errors.New("socket path is required")
 	}
@@ -157,6 +163,11 @@ func (s *Server) ListenAndServe() error {
 	}
 	s.listener = ln
 	defer cleanup()
+	if startup != nil {
+		if err := startup(); err != nil {
+			return err
+		}
+	}
 	if s.Config.Web.Enabled {
 		if err := s.web.start(); err != nil {
 			return err
@@ -183,7 +194,7 @@ func (s *Server) shutdownSupervisor(socket string) error {
 	client, err := gosupervisor.Dial(socket)
 	if err != nil {
 		if goplatform.ConnectionRefused(err) {
-			removeStaleSocketFile(socket)
+			goplatform.RemoveStaleOwnedSocket(socket)
 			return nil
 		}
 		if errors.Is(err, os.ErrNotExist) {
@@ -205,14 +216,12 @@ func (s *Server) shutdownSupervisor(socket string) error {
 			if err := client.Shutdown(); err != nil {
 				return err
 			}
-			removeStaleSocketFile(socket)
 		}
 		return nil
 	}
 	if err := client.Shutdown(); err != nil {
 		return err
 	}
-	removeStaleSocketFile(socket)
 	return nil
 }
 
